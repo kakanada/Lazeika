@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <title>Node admin</title>
+  <style>
+    body{font-family:system-ui,sans-serif;margin:0;background:#111;color:#eee}
+    main{max-width:860px;margin:40px auto;padding:0 16px}
+    input,button,textarea{padding:8px;margin:4px 0;width:100%;background:#1b1b1b;color:#eee;border:1px solid #333}
+    button{cursor:pointer;background:#2d6cdf;border:0;width:auto;padding:8px 16px}
+    table{width:100%;border-collapse:collapse} td,th{border-bottom:1px solid #333;padding:6px;text-align:left}
+    .card{background:#1a1a1a;padding:16px;margin:16px 0;border-radius:8px}
+  </style>
+</head>
+<body>
+<main>
+  <h1>Admin</h1>
+  <div id="login" class="card">
+    <input id="pass" type="password" placeholder="admin password"/>
+    <button onclick="login()">Sign in</button>
+    <p id="err"></p>
+  </div>
+  <div id="app" hidden>
+    <div class="card">
+      <h3>Settings</h3>
+      <label>Display name</label><input id="display_name"/>
+      <label>Domains (comma)</label><input id="domains"/>
+      <label>IPs (comma)</label><input id="ips"/>
+      <label>Profiles</label><input id="profiles"/>
+      <label><input type="checkbox" id="allow_relay"/> allow relay</label>
+      <label><input type="checkbox" id="allow_exit"/> allow exit</label>
+      <button onclick="saveSettings()">Save</button>
+    </div>
+    <div class="card">
+      <h3>New client</h3>
+      <input id="cuser" placeholder="username"/>
+      <input id="cpass" placeholder="password"/>
+      <input id="cnote" placeholder="note"/>
+      <input id="cslots" type="number" value="2"/>
+      <button onclick="createClient()">Create + issue slots</button>
+      <pre id="newkeys"></pre>
+    </div>
+    <div class="card">
+      <h3>Clients</h3>
+      <div id="clients"></div>
+    </div>
+    <div class="card">
+      <h3>Active chains</h3>
+      <pre id="chains"></pre>
+    </div>
+  </div>
+</main>
+<script>
+async function api(path, opt){
+  const r = await fetch(path, Object.assign({credentials:'include'}, opt||{}));
+  if(!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+async function login(){
+  try {
+    await api('/admin/api/login', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({password: pass.value})});
+    login.style.display='none'; app.hidden=false; refresh();
+  } catch(e){ err.textContent=e.message; }
+}
+async function refresh(){
+  const s = await api('/admin/api/settings');
+  display_name.value=s.display_name||''; domains.value=s.domains||''; ips.value=s.ips||'';
+  profiles.value=s.profiles||''; allow_relay.checked=!!s.allow_relay; allow_exit.checked=!!s.allow_exit;
+  const cs = await api('/admin/api/clients');
+  clients.innerHTML = '<table><tr><th>id</th><th>user</th><th>note</th></tr>'+cs.map(c=>`<tr><td>${c.id}</td><td>${c.username}</td><td>${c.note||''}</td></tr>`).join('')+'</table>';
+  chains.textContent = JSON.stringify(await api('/admin/api/chains'), null, 2);
+}
+async function saveSettings(){
+  await api('/admin/api/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({
+    display_name: display_name.value, domains: domains.value, ips: ips.value, profiles: profiles.value,
+    allow_relay: allow_relay.checked, allow_exit: allow_exit.checked
+  })});
+}
+async function createClient(){
+  const r = await api('/admin/api/clients', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({
+    username:cuser.value, password:cpass.value, note:cnote.value, slots: Number(cslots.value)
+  })});
+  newkeys.textContent = JSON.stringify(r, null, 2);
+  refresh();
+}
+</script>
+</body>
+</html>

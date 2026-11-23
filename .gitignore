@@ -1,0 +1,14 @@
+/bin/
+/dist/
+/data/
+*.exe
+*.dll
+*.log
+.env
+.management.key
+secrets/
+client-data/
+server-data/
+wintun.dll
+.idea/
+.vscode/

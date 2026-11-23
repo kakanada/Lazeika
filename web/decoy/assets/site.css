@@ -1,0 +1,10 @@
+:root { --bg:#0f1419; --fg:#e8eef4; --muted:#9aa8b5; --acc:#3d8bfd; }
+* { box-sizing: border-box; }
+body { margin:0; font-family: Georgia, serif; background:var(--bg); color:var(--fg); }
+header, footer { padding: 16px 8vw; display:flex; justify-content:space-between; align-items:center; }
+nav a { color:var(--muted); margin-left:18px; text-decoration:none; }
+.hero { padding: 12vh 8vw 6vh; max-width: 52rem; }
+.hero h1 { font-size: 2.6rem; line-height:1.2; }
+.grid { display:grid; gap:24px; grid-template-columns: repeat(auto-fit, minmax(220px,1fr)); padding: 0 8vw 10vh; }
+article { background:#171e26; padding:20px; border-radius:12px; }
+p { color:var(--muted); }

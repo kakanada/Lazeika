@@ -1,0 +1,146 @@
+# Список для вставки в домены цепочки. Строки с # клиент пропускает.
+# Собрано 25 ноября 2026 из открытых списков, не из полного реестра.
+# Источники: community.antifilter.download (срез 24.11.2026),
+# reestr.rublacklist.net (описание DPI/ТСПУ; сама выдача API закрыта),
+# обзор заблокированных сервисов на октябрь 2026, ежедневная проверка
+# доступности из сетей РФ на 23.11.2026.
+# Это не все 650+ тысяч записей реестра. Здесь обычные сервисы:
+# их режет ТСПУ или реестр, либо сайт сам не пускает посетителей из РФ.
+# Поддомен вроде cdn.instagram.com уже покрывается родительским доменом.
+
+# --- ТСПУ и реестровые ограничения доступа из РФ ---
+
+# YouTube, с февраля 2026 блокировка, до этого замедление ТСПУ
+youtube.com
+youtu.be
+youtube-nocookie.com
+youtubekids.com
+ytimg.com
+ggpht.com
+googlevideo.com
+youtubei.googleapis.com
+
+# Instagram, Facebook, Threads, Messenger
+instagram.com
+cdninstagram.com
+facebook.com
+facebook.net
+fb.com
+fbcdn.net
+fbsbx.com
+fb.me
+messenger.com
+threads.net
+threads.com
+
+# X (Twitter)
+x.com
+twitter.com
+twimg.com
+t.co
+pscp.tv
+
+# LinkedIn
+linkedin.com
+licdn.com
+lnkd.in
+
+# Discord
+discord.com
+discord.gg
+discordapp.com
+discordapp.net
+discord.media
+discordcdn.com
+
+# WhatsApp
+whatsapp.com
+whatsapp.net
+whatsapp.biz
+wa.me
+
+# Viber
+viber.com
+
+# Signal
+signal.org
+whispersystems.org
+
+# Telegram, ограничения 2025–2026. Приложения ходят и по IP, домены покрывают сайт и ссылки
+telegram.org
+t.me
+telegram.me
+telesco.pe
+
+# Spotify
+spotify.com
+scdn.co
+spotifycdn.com
+spotifycdn.net
+
+# Snapchat
+snapchat.com
+snap.com
+sc-cdn.net
+
+# Twitch
+twitch.tv
+ttvnw.net
+jtvnw.net
+
+# Patreon
+patreon.com
+patreonusercontent.com
+
+# Крупные медиа, доступ к которым из РФ ограничен
+bbc.com
+bbc.co.uk
+bbci.co.uk
+dw.com
+meduza.io
+svoboda.org
+currenttime.tv
+theins.ru
+tvrain.tv
+novayagazeta.eu
+zona.media
+holod.media
+
+# --- Сайт сам не пускает посетителей из РФ ---
+
+# ChatGPT и OpenAI
+chatgpt.com
+openai.com
+oaistatic.com
+oaiusercontent.com
+sora.com
+
+# Claude
+claude.ai
+anthropic.com
+claudeusercontent.com
+
+# Grok
+grok.com
+x.ai
+
+# GitHub Copilot. Сам github.com сюда не включён
+githubcopilot.com
+
+# Gemini. Домен google.com целиком не включён
+generativelanguage.googleapis.com
+ai.google.dev
+
+# Другие нейросети и чаты, которые отвечают отказом на адреса из РФ
+perplexity.ai
+midjourney.com
+character.ai
+poe.com
+
+# Netflix
+netflix.com
+nflxvideo.net
+nflximg.net
+nflxso.net
+nflxext.com
+nflxdn.net

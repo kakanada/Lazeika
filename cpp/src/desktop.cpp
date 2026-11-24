@@ -911,7 +911,8 @@ QStringList textLines(QPlainTextEdit* e) {
     QStringList out;
     for (QString s : e->toPlainText().split('\n')) {
         s = s.trimmed();
-        if (!s.isEmpty()) out << s;
+        if (s.isEmpty() || s.startsWith("#")) continue;
+        out << s;
     }
     return out;
 }

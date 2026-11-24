@@ -4,6 +4,8 @@
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <title>myproxy — админ</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css"/>
+  <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231a140c'/%3E%3Ccircle cx='8' cy='16' r='3' fill='%23e0a15a'/%3E%3Ccircle cx='16' cy='9' r='3' fill='%23e0a15a'/%3E%3Ccircle cx='24' cy='16' r='3' fill='%23f4efe6'/%3E%3Cpath d='M11 14.2 13.4 11.2M18.6 11.2 21 14.2' stroke='%23e0a15a' stroke-width='1.7' fill='none' stroke-linecap='round'/%3E%3C/svg%3E"/>
   <style>
     :root { --bg:#0e1116; --panel:#171c24; --line:#2c3542; --text:#e7edf4; --muted:#93a0ae; --acc:#d6a15a; --acc-ink:#1a140c; --bad:#e06c6c; --ok:#7dcea0; --field:#10151c; --nav:#12171e; --on:#243041; --pill:#243041; }
@@ -23,7 +25,7 @@
     nav b { display:block; letter-spacing:.08em; font-size:12px; color:var(--acc); margin-bottom:18px; }
     nav button { display:block; width:100%; text-align:left; margin:4px 0; background:transparent; color:var(--text); }
     nav button.on { background:var(--on); }
-    main { padding:28px 32px 48px; max-width:980px; }
+    main { padding:28px 32px 48px; max-width:1280px; }
     .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:16px 18px; margin:0 0 16px; }
     .row { display:flex; gap:12px; align-items:end; }
     .row > * { flex:1; }
@@ -37,9 +39,19 @@
     .checks label { display:flex; gap:8px; align-items:center; color:var(--text); font-size:14px; }
     h1 { font-size:22px; margin:0 0 14px; }
     .hidden { display:none; }
-    canvas#rate { width:100%; height:180px; display:block; background:var(--field); border:1px solid var(--line); border-radius:10px; }
+    canvas#rate { width:100%; height:210px; display:block; background:var(--field); border:1px solid var(--line); border-radius:10px; }
     .leg.down { color:#2f9e62; }
     .leg.up { color:var(--acc); }
+    .client-split { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin:0 0 14px; align-items:stretch; }
+    .client-split .card { margin:0; min-width:0; }
+    .map-box { height:260px; border-radius:10px; overflow:hidden; background:var(--field); border:1px solid var(--line); }
+    .map-empty { height:260px; display:flex; align-items:center; justify-content:center; text-align:center; padding:16px; border:1px dashed var(--line); border-radius:10px; color:var(--muted); }
+    .pill.ok { background:#1e3a2a; color:#b7ebc9; }
+    .pill.wait { background:#3a321c; color:#f0d7a4; }
+    html[data-theme="light"] .pill.ok { background:#e5f6ec; color:#1d6b3a; }
+    html[data-theme="light"] .pill.wait { background:#f8efd8; color:#8a5a12; }
+    html[data-theme="light"] .pill.bad { background:#fde8e6; color:#9d2c2c; }
+    .leaflet-container { font:12px/1.3 "Segoe UI", sans-serif; background:#d7e3df; }
   </style>
 </head>
 <body>
@@ -68,7 +80,9 @@
           <p id="dash-host"></p>
           <p id="dash-sys"></p>
           <p id="dash-flow"></p>
-          <canvas id="rate" width="900" height="180"></canvas>
+          <p id="dash-peak" class="muted"></p>
+          <p id="dash-people"></p>
+          <canvas id="rate" width="900" height="210"></canvas>
           <p class="muted"><span class="leg down">загрузка</span> · <span class="leg up">выгрузка</span> · окно 5 минут, справа текущая скорость</p>
           <table id="dash-chains"><tbody></tbody></table>
         </div>
@@ -114,6 +128,8 @@
           <p><button onclick="createClient()">Создать и выдать ключи</button></p>
           <pre id="newkeys" class="hidden"></pre>
         </div>
+        <label>Найти клиента</label>
+        <input id="cfilter" placeholder="логин или заметка" oninput="paintClients(lastClients)"/>
         <div id="clients"></div>
       </section>
       <section id="tab-chains" class="hidden">
@@ -123,6 +139,8 @@
       </section>
       <section id="tab-log" class="hidden">
         <h1>Журнал</h1>
+        <label>Фильтр журнала</label>
+        <input id="logfilter" placeholder="часть сообщения" oninput="paintLog()"/>
         <div class="card"><pre id="log"></pre></div>
       </section>
     </main>
@@ -140,6 +158,7 @@ function tab(name) {
   document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b.dataset.tab===name));
   ["dash","node","clients","chains","log"].forEach(n => document.getElementById("tab-"+n).classList.toggle("hidden", n!==name));
   if (name==="dash" || name==="chains" || name==="log" || name==="clients" || name==="node") refresh();
+  if (name==="clients") setTimeout(() => { Object.values(maps).forEach(m => m.map.invalidateSize()); paintClients(lastClients); }, 60);
 }
 async function doLogin() {
   try {
@@ -179,7 +198,8 @@ function drawRates(series) {
   if (!canvas) return;
   const dpr = window.devicePixelRatio || 1;
   const w = canvas.clientWidth || 640;
-  const h = 180;
+  const h = 210;
+  const bottom = 22;
   if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
     canvas.width = Math.floor(w * dpr);
     canvas.height = Math.floor(h * dpr);
@@ -189,16 +209,35 @@ function drawRates(series) {
   g.clearRect(0, 0, w, h);
   const N = 300;
   const pts = series || [];
+  const plotH = h - bottom - 8;
+  const xOf = (slot) => 4 + (slot / (N - 1)) * (w - 8);
   let max = 1;
   for (const p of pts) max = Math.max(max, p[0] || 0, p[1] || 0);
-  g.strokeStyle = "rgba(147,160,174,.35)";
+  g.strokeStyle = "rgba(147,160,174,.28)";
   g.lineWidth = 1;
   for (let i = 1; i <= 3; i++) {
-    const y = 8 + ((h - 16) * i) / 4;
+    const y = 8 + (plotH * i) / 4;
     g.beginPath();
     g.moveTo(4, y);
     g.lineTo(w - 4, y);
     g.stroke();
+  }
+  const marks = [[N - 1, "сейчас"], [N - 1 - 60, "−1 мин"], [N - 1 - 120, "−2 мин"], [N - 1 - 180, "−3 мин"], [N - 1 - 240, "−4 мин"], [0, "−5 мин"]];
+  g.strokeStyle = "rgba(147,160,174,.55)";
+  g.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--muted").trim() || "#93a0ae";
+  g.font = "11px Segoe UI";
+  g.textBaseline = "bottom";
+  for (const [slot, label] of marks) {
+    const x = xOf(slot);
+    g.beginPath();
+    g.moveTo(x, 6);
+    g.lineTo(x, 8 + plotH);
+    g.stroke();
+    const tw = g.measureText(label).width;
+    let tx = slot === 0 ? x : x - tw / 2;
+    if (slot >= N - 1) tx = x - tw;
+    tx = Math.max(2, Math.min(tx, w - tw - 2));
+    g.fillText(label, tx, h - 2);
   }
   function line(idx, color) {
     g.beginPath();
@@ -208,8 +247,8 @@ function drawRates(series) {
     for (let i = 0; i < N; i++) {
       const at = pts.length - N + i;
       if (at < 0) continue;
-      const x = 4 + (i / (N - 1)) * (w - 8);
-      const y = h - 8 - ((pts[at][idx] || 0) / max) * (h - 16);
+      const x = xOf(i);
+      const y = 8 + plotH - ((pts[at][idx] || 0) / max) * plotH;
       if (!started) { g.moveTo(x, y); started = true; }
       else g.lineTo(x, y);
     }
@@ -217,6 +256,169 @@ function drawRates(series) {
   }
   line(1, "#2f9e62");
   line(0, getComputedStyle(document.documentElement).getPropertyValue("--acc").trim() || "#d6a15a");
+}
+const maps = {};
+const geoCache = {};
+let lastClients = [];
+let lastLog = [];
+function stateClass(state) {
+  if (state === "подключено") return "pill ok";
+  if (state === "переподключается") return "pill wait";
+  if (state === "ожидает") return "pill wait";
+  return "pill bad";
+}
+function agoText(unix) {
+  if (!unix) return "ещё не подключался";
+  const s = Math.max(0, Math.round(Date.now() / 1000 - unix));
+  if (s < 60) return s + " с назад";
+  if (s < 3600) return Math.floor(s / 60) + " мин назад";
+  return Math.floor(s / 3600) + " ч назад";
+}
+function isPrivate(ip) {
+  if (!ip || ip === "0.0.0.0" || ip === "::1") return true;
+  if (ip.startsWith("10.") || ip.startsWith("127.") || ip.startsWith("192.168.") || ip.startsWith("169.254.")) return true;
+  const m = /^172\.(\d+)\./.exec(ip);
+  return !!(m && Number(m[1]) >= 16 && Number(m[1]) <= 31);
+}
+function jsArg(s) { return "'" + String(s).replace(/\\/g, "\\\\").replace(/'/g, "\\'") + "'"; }
+function copyPre(btn) {
+  const pre = btn.previousElementSibling;
+  if (pre) navigator.clipboard.writeText(pre.textContent);
+}
+function zoomFor20km(map, lat) {
+  const w = map.getSize().x || map.getContainer().clientWidth || 400;
+  const cos = Math.max(0.05, Math.cos(lat * Math.PI / 180));
+  const z = Math.log2(w * 156543.03392 * cos / 20000);
+  return Math.max(1, Math.min(18, z));
+}
+async function lookupGeo(ip) {
+  if (geoCache[ip] && !geoCache[ip].pending) return geoCache[ip].place || null;
+  if (geoCache[ip] && geoCache[ip].pending) return null;
+  geoCache[ip] = {pending:true};
+  try {
+    const r = await fetch("https://ipwho.is/" + encodeURIComponent(ip));
+    const j = await r.json();
+    const place = j && j.success ? {lat:j.latitude, lon:j.longitude, city:j.city || "", country:j.country || ""} : null;
+    geoCache[ip] = {place};
+    paintClients(lastClients);
+    return place;
+  } catch (e) {
+    geoCache[ip] = {place:null};
+    return null;
+  }
+}
+function placeText(ip) {
+  const hit = geoCache[ip];
+  if (!hit || hit.pending || !hit.place) return "";
+  return [hit.place.city, hit.place.country].filter(Boolean).join(", ");
+}
+function ensureMap(c) {
+  const row = document.getElementById("client-" + c.id);
+  if (!row) return;
+  const box = row.querySelector(".map-box");
+  const empty = row.querySelector(".map-empty");
+  const show = c.state === "подключено" && c.ip && !isPrivate(c.ip);
+  if (!show) {
+    empty.textContent = "Нет подключения";
+    empty.classList.remove("hidden");
+    box.classList.add("hidden");
+    return;
+  }
+  if (document.getElementById("tab-clients").classList.contains("hidden")) return;
+  const known = geoCache[c.ip];
+  if (!known) lookupGeo(c.ip);
+  if (!window.L) {
+    empty.textContent = "Карта не загрузилась";
+    empty.classList.remove("hidden");
+    box.classList.add("hidden");
+    return;
+  }
+  if (!known || known.pending) {
+    empty.textContent = "Определяю место…";
+    empty.classList.remove("hidden");
+    box.classList.add("hidden");
+    return;
+  }
+  if (!known.place) {
+    empty.textContent = "Место для " + c.ip + " не определилось";
+    empty.classList.remove("hidden");
+    box.classList.add("hidden");
+    return;
+  }
+  empty.classList.add("hidden");
+  box.classList.remove("hidden");
+  const g = known.place;
+  let rec = maps[c.id];
+  if (!rec) {
+    const map = L.map(box, {zoomControl:true, scrollWheelZoom:true, zoomSnap:0});
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {maxZoom:19, attribution:"© OpenStreetMap"}).addTo(map);
+    const marker = L.circleMarker([g.lat, g.lon], {radius:8, color:"#9a6230", weight:2, fillColor:"#d6a15a", fillOpacity:0.95}).addTo(map);
+    rec = maps[c.id] = {map, marker, ip:c.ip};
+    setTimeout(() => {
+      map.invalidateSize();
+      map.setView([g.lat, g.lon], zoomFor20km(map, g.lat));
+    }, 40);
+  } else if (rec.ip !== c.ip) {
+    rec.ip = c.ip;
+    rec.marker.setLatLng([g.lat, g.lon]);
+    rec.map.setView([g.lat, g.lon], zoomFor20km(rec.map, g.lat));
+  } else rec.map.invalidateSize();
+}
+function paintClients(cs) {
+  lastClients = cs || [];
+  const q = ((document.getElementById("cfilter") || {}).value || "").trim().toLowerCase();
+  const host = document.getElementById("clients");
+  if (!host) return;
+  const online = lastClients.filter(c => c.state === "подключено").length;
+  const back = lastClients.filter(c => c.state === "переподключается").length;
+  const people = document.getElementById("dash-people");
+  if (people) people.textContent = `Клиентов ${lastClients.length} · подключено ${online} · переподключается ${back}`;
+  if (!lastClients.length) {
+    host.innerHTML = `<div class="card muted">Клиентов пока нет</div>`;
+    return;
+  }
+  const seen = new Set();
+  for (const c of lastClients) {
+    const id = String(c.id);
+    seen.add(id);
+    let row = document.getElementById("client-" + id);
+    if (!row) {
+      row = document.createElement("div");
+      row.className = "client-split";
+      row.id = "client-" + id;
+      row.innerHTML = `<div class="card client-main"></div><div class="card client-side"><div class="client-info"></div><div class="map-box hidden"></div><div class="map-empty">Нет подключения</div></div>`;
+      host.appendChild(row);
+    }
+    const match = !q || (c.username || "").toLowerCase().includes(q) || (c.note || "").toLowerCase().includes(q);
+    row.classList.toggle("hidden", !match);
+    const main = row.querySelector(".client-main");
+    const sig = id + "|" + (c.slots || []).map(s => s.public_id).join(",");
+    if (main.dataset.sig !== sig && !main.contains(document.activeElement)) {
+      main.dataset.sig = sig;
+      main.innerHTML = `<b>${esc(c.username)}</b> <span class="muted">${esc(c.note || "")}</span>
+        <p><button class="ghost" onclick="deleteClient(${c.id}, ${jsArg(c.username || "")})">Удалить пользователя</button></p>
+        <div class="row"><div><label>Добавить слотов</label><input id="add-${c.id}" type="number" value="1" min="1"/></div>
+        <div><button class="ghost" onclick="addSlots(${c.id})">Выдать</button></div></div>
+        ${(c.slots || []).map(sl => `<p class="muted">${esc(sl.public_id)} <button class="ghost" onclick="deleteSlot('${esc(sl.public_id)}')">Удалить слот</button></p><pre>${esc(sl.key || "")}</pre><button class="ghost" onclick="copyPre(this)">Копировать ключ</button>`).join("")}`;
+    }
+    const where = placeText(c.ip);
+    row.querySelector(".client-info").innerHTML = `<span class="${stateClass(c.state)}">${esc(c.state || "не подключено")}</span>
+      <p>Загрузка ${fmtBytes(c.down_bytes)} · ${fmtRate(c.down_bps)}<br>Выгрузка ${fmtBytes(c.up_bytes)} · ${fmtRate(c.up_bps)}</p>
+      <p class="muted">${c.ip ? esc(c.ip) : "адреса ещё нет"}${where ? " · " + esc(where) : ""}<br>${agoText(c.last_seen)}</p>`;
+    ensureMap(c);
+  }
+  host.querySelectorAll(".client-split").forEach(row => {
+    const id = row.id.slice(7);
+    if (!seen.has(id)) {
+      if (maps[id]) { maps[id].map.remove(); delete maps[id]; }
+      row.remove();
+    }
+  });
+}
+function paintLog() {
+  const q = ((document.getElementById("logfilter") || {}).value || "").trim().toLowerCase();
+  const text = lastLog.filter(e => !q || String(e.msg || "").toLowerCase().includes(q)).map(e => `${e.t} [${e.level}] ${e.msg}`).join("\n");
+  if (log.textContent !== text) log.textContent = text;
 }
 async function refresh() {
   try {
@@ -227,6 +429,9 @@ async function refresh() {
     document.getElementById("dash-host").textContent = `${d.display_name || ""} · ${d.domains || ""} · ${d.ips || ""} · порт ${d.public_port || ""}`;
     document.getElementById("dash-sys").textContent = `ЦП ${Math.max(0, Math.round(d.cpu||0))}% · ОЗУ ${mem}% (${kb(d.mem_used_kb)} из ${kb(d.mem_total_kb)}) · диск ${disk}% (${kb(Math.round((d.disk_used||0)/1024))} из ${kb(Math.round((d.disk_total||0)/1024))})`;
     document.getElementById("dash-flow").textContent = `Цепочек ${d.chain_count || (d.chains||[]).length} · загрузка ${fmtRate(d.down_bps)} · выгрузка ${fmtRate(d.up_bps)} · всего прошло ${fmtBytes(d.down_bytes)} / ${fmtBytes(d.up_bytes)}`;
+    let peakUp = 0, peakDown = 0;
+    for (const p of (d.series || [])) { peakUp = Math.max(peakUp, p[0] || 0); peakDown = Math.max(peakDown, p[1] || 0); }
+    document.getElementById("dash-peak").textContent = `Пик за 5 минут: загрузка ${fmtRate(peakDown)} · выгрузка ${fmtRate(peakUp)}`;
     drawRates(d.series || []);
     const rows = (d.chains||[]).map(c => `<tr><td>${esc((c.id||"").slice(0,12))}</td><td>${c.exit?"выход":"транзит"}</td><td>${flowCell(c)}</td><td>${rateCell(c)}</td></tr>`).join("");
     document.querySelector("#dash-chains tbody").innerHTML = `<tr><th>цепочка</th><th>роль</th><th>прошло</th><th>скорость</th></tr>${rows || `<tr><td class="muted">нет активных</td></tr>`}`;
@@ -244,27 +449,13 @@ async function refresh() {
     const on = new Set((s.profiles||"").split(",").map(x => x.trim()));
     profiles.forEach(p => { const el = document.getElementById("p_"+p); if (el) el.checked = on.has(p); });
   }
-  const editingClients = document.activeElement && document.activeElement.closest && document.activeElement.closest("#clients");
-  const cs = editingClients ? null : (await api("/admin/api/clients") || []);
-  if (cs) {
-  clients.innerHTML = cs.map(c => `<div class="card"><b>${esc(c.username)}</b> <span class="muted">${esc(c.note||"")}</span>
-    <p><button class="ghost" onclick="deleteClient(${c.id}, '${esc(c.username)}')">Удалить пользователя</button></p>
-    <div class="row"><div><label>Добавить слотов</label><input id="add-${c.id}" type="number" value="1" min="1"/></div>
-    <div><button class="ghost" onclick="addSlots(${c.id})">Выдать</button></div></div>
-    ${(c.slots||[]).map(sl => `<p class="muted">${esc(sl.public_id)} <button class="ghost" onclick="deleteSlot('${esc(sl.public_id)}')">Удалить слот</button></p><pre>${esc(sl.key)}</pre><button class="ghost" onclick="copyText(this)">Копировать ключ</button>`).join("")}
-  </div>`).join("") || `<div class="card muted">Клиентов пока нет</div>`;
-  document.querySelectorAll("#clients pre").forEach((pre) => {
-    const btn = pre.nextElementSibling;
-    if (btn) btn.onclick = () => navigator.clipboard.writeText(pre.textContent);
-  });
-  }
+  paintClients(await api("/admin/api/clients") || []);
   const ch = await api("/admin/api/chains") || [];
   chains.querySelector("tbody").innerHTML = `<tr><th>id</th><th>роль</th><th>профиль</th><th>дальше</th><th>прошло</th><th>скорость</th></tr>` + ch.map(c =>
-    `<tr><td>${c.id.slice(0,12)}</td><td>${c.exit?"выход":"транзит"} ${c.degraded?'<span class="pill bad">деградация</span>':''}</td><td>${esc(c.profile||"")}</td><td>${esc(c.next||"—")}</td><td>${flowCell(c)}</td><td>${rateCell(c)}</td></tr>`
+    `<tr><td title="${esc(c.id)}">${c.id.slice(0,12)}</td><td>${c.exit?"выход":"транзит"} ${c.degraded?'<span class="pill bad">деградация</span>':''}</td><td>${esc(c.profile||"")}</td><td>${esc(c.next||"—")}</td><td>${flowCell(c)}</td><td>${rateCell(c)}</td></tr>`
   ).join("") || `<tr><td class="muted">Клиенты ещё не объявили цепочек</td></tr>`;
-  const lg = await api("/admin/api/log") || [];
-  const text = lg.map(e => `${e.t} [${e.level}] ${e.msg}`).join("\n");
-  if (log.textContent !== text) log.textContent = text;
+  lastLog = await api("/admin/api/log") || [];
+  paintLog();
 }
 async function changePass() {
   try {

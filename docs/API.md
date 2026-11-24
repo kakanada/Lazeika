@@ -17,7 +17,7 @@
 | POST | `/admin/api/login` | `{"password":"..."}` | `200 {"ok":"1"}` и кука, либо `401`, либо `429` |
 | POST | `/admin/api/password` | `{"old":"...","new":"..."}` | смена пароля, новый не короче 8 символов |
 | GET, POST | `/admin/api/settings` | поля `domains`, `ips`, `profiles`, `allow_relay`, `allow_exit`, `public_port`, `display_name` | текущие настройки узла |
-| GET, POST | `/admin/api/clients` | `{"username","password","note","slots"}` | список или новый клиент и его ключи |
+| GET, POST | `/admin/api/clients` | `{"username","password","note","slots"}` | список или новый клиент. У клиента есть `state` (`подключено`, `переподключается`, `ожидает`, `не подключено`), `ip`, `last_seen`, общий `up_bytes`/`down_bytes` и текущие `up_bps`/`down_bps` |
 | GET | `/admin/api/dashboard` | — | загрузка узла, скорости и ряд `series` из 300 точек (5 минут, раз в секунду): `[выгрузка, загрузка]` в байтах/с, новее справа |
 | GET | `/admin/api/chains` | — | цепочки на узле: `up_bytes`/`down_bytes` сколько прошло, `up_bps`/`down_bps` скорость выгрузки и загрузки |
 | GET | `/admin/api/log` | — | кольцевой журнал узла |

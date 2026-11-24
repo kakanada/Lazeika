@@ -31,6 +31,7 @@
 #include <memory>
 #include <mutex>
 #include <deque>
+#include <set>
 #include <sstream>
 #include <thread>
 
@@ -162,6 +163,15 @@ struct App {
     std::chrono::steady_clock::time_point rate_at{};
     struct RatePoint { uint64_t up = 0, down = 0; };
     std::deque<RatePoint> series;
+    struct SlotLive {
+        std::string ip;
+        int conns = 0;
+        int64_t last_unix = 0;
+        bool ever = false;
+        uint64_t up = 0;
+        uint64_t down = 0;
+    };
+    std::map<std::string, SlotLive> slots_live;
     std::vector<std::string> log;
     void add_log(const std::string& m) {
         std::lock_guard<std::mutex> g(mu);
@@ -411,8 +421,44 @@ struct HttpOut {
 
 std::string client_view_json(const ClientRow& c) {
     auto slots = G->store.slots_for(c.id);
+    bool any_live = false, any_recent = false, any_ever = false;
+    std::string ip;
+    int64_t best_last = -1;
+    uint64_t up = 0, down = 0, up_bps = 0, down_bps = 0;
+    int64_t now = (int64_t)std::time(nullptr);
+    {
+        std::lock_guard<std::mutex> g(G->mu);
+        for (auto& sl : slots) {
+            auto it = G->slots_live.find(sl.public_id);
+            if (it == G->slots_live.end()) continue;
+            auto& live = it->second;
+            up += live.up;
+            down += live.down;
+            if (live.ever) any_ever = true;
+            if (live.conns > 0) any_live = true;
+            if (live.ever && now - live.last_unix <= 45) any_recent = true;
+            if (!live.ip.empty() && live.last_unix >= best_last) {
+                best_last = live.last_unix;
+                ip = live.ip;
+            }
+        }
+        for (auto& kv : G->chains) {
+            for (auto& sl : slots) {
+                if (kv.second.slot != sl.public_id) continue;
+                up_bps += kv.second.up_bps;
+                down_bps += kv.second.down_bps;
+            }
+        }
+    }
+    std::string state = "ожидает";
+    if (any_live) state = "подключено";
+    else if (any_recent) state = "переподключается";
+    else if (any_ever) state = "не подключено";
     std::ostringstream o;
-    o << "{\"id\":" << c.id << ",\"username\":\"" << c.username << "\",\"note\":\"" << c.note << "\",\"slots\":[";
+    o << "{\"id\":" << c.id << ",\"username\":\"" << c.username << "\",\"note\":\"" << c.note
+      << "\",\"state\":\"" << state << "\",\"ip\":\"" << ip << "\",\"last_seen\":" << (best_last < 0 ? 0 : best_last)
+      << ",\"up_bytes\":" << up << ",\"down_bytes\":" << down << ",\"up_bps\":" << up_bps << ",\"down_bps\":" << down_bps
+      << ",\"slots\":[";
     for (size_t i = 0; i < slots.size(); i++) {
         if (i) o << ',';
         uint8_t sec[32];
@@ -789,9 +835,34 @@ nghttp2_ssize h2_pull(nghttp2_session*, int32_t stream_id, uint8_t* buf, size_t 
 struct H2Conn {
     SSL* ssl = nullptr;
     int fd = -1;
+    std::string peer;
+    std::set<std::string> slots_seen;
     nghttp2_session* session = nullptr;
     std::map<int32_t, H2Stream> streams;
 };
+
+void touch_slot(H2Conn* c, const std::string& slot) {
+    if (!c || slot.empty()) return;
+    bool first = c->slots_seen.insert(slot).second;
+    std::lock_guard<std::mutex> g(G->mu);
+    auto& live = G->slots_live[slot];
+    if (!c->peer.empty() && c->peer != "0.0.0.0") live.ip = c->peer;
+    live.ever = true;
+    live.last_unix = (int64_t)std::time(nullptr);
+    if (first) live.conns++;
+}
+
+void release_conn(H2Conn* c) {
+    if (!c) return;
+    std::lock_guard<std::mutex> g(G->mu);
+    int64_t now = (int64_t)std::time(nullptr);
+    for (const auto& slot : c->slots_seen) {
+        auto it = G->slots_live.find(slot);
+        if (it == G->slots_live.end()) continue;
+        if (it->second.conns > 0) it->second.conns--;
+        it->second.last_unix = now;
+    }
+}
 
 nghttp2_ssize h2_pull(nghttp2_session* session, int32_t stream_id, uint8_t* buf, size_t len, uint32_t* flags, nghttp2_data_source*, void* ud) {
     auto* c = static_cast<H2Conn*>(ud);
@@ -835,12 +906,21 @@ void note_traffic(const std::string& id, uint64_t up, uint64_t down) {
     if (!up && !down) return;
     std::lock_guard<std::mutex> g(G->mu);
     auto it = G->chains.find(id);
+    std::string slot;
     if (it != G->chains.end()) {
         it->second.up_bytes += up;
         it->second.down_bytes += down;
+        slot = it->second.slot;
     }
     G->total_up += up;
     G->total_down += down;
+    if (!slot.empty()) {
+        auto& live = G->slots_live[slot];
+        live.up += up;
+        live.down += down;
+        live.ever = true;
+        live.last_unix = (int64_t)std::time(nullptr);
+    }
 }
 
 void sample_rates() {
@@ -947,6 +1027,7 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                         if (open_auth(sec, f.chain, b64, slot_name)) {
                             std::string cid = hex_encode(f.chain.data(), 16);
                             std::string prev = an.str("prev_chain");
+                            touch_slot(c, pub);
                             bool last = idx == (int)hops->a.size() - 1;
                             App::Chain ch;
                             ch.id = f.chain;
@@ -1215,6 +1296,7 @@ void serve_h2(SSL* ssl, int fd) {
     H2Conn conn;
     conn.ssl = ssl;
     conn.fd = fd;
+    conn.peer = req_ip;
     nghttp2_session_callbacks* cb = nullptr;
     nghttp2_session_callbacks_new(&cb);
     nghttp2_session_callbacks_set_on_header_callback(cb, h2_on_header);
@@ -1310,6 +1392,7 @@ void serve_h2(SSL* ssl, int fd) {
         if (nghttp2_session_want_read(conn.session) == 0 && nghttp2_session_want_write(conn.session) == 0) break;
     }
 done:
+    release_conn(&conn);
     for (auto& kv : conn.streams) {
         if (kv.second.up >= 0) ::close(kv.second.up);
         kv.second.link.reset();

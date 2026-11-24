@@ -11,6 +11,11 @@
 #include <QCoreApplication>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QCloseEvent>
+#include <QMenu>
+#include <QSystemTrayIcon>
+#include <QCursor>
+#include <QAction>
 #include <QDir>
 #include <QFile>
 #include <QFormLayout>
@@ -36,6 +41,7 @@
 #include <QFileInfo>
 #include <QHostAddress>
 #include <QHostInfo>
+#include <QNetworkInformation>
 #include <QNetworkProxy>
 #include <QElapsedTimer>
 #include <QPainter>
@@ -55,6 +61,8 @@
 #include <cstring>
 #include <ctime>
 #include <functional>
+#include <thread>
+#include <atomic>
 #include <mutex>
 #include <vector>
 
@@ -148,6 +156,7 @@ struct State {
     bool insecure = true;
     bool api_touch = false;
     bool announce_now = false;
+    bool fast_retry = false;
     bool enabled = false;
     QString status = "выключено";
     QStringList log;
@@ -514,7 +523,11 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
         markPhase(c, old_ready ? Face::Stale : Face::Off, old_ready ? "меняет цепочку" : "ошибка подключения");
         c.status = old_ready ? "держу прежнюю: " + why : why;
         logm(QString("announce FAIL %1 id=%2: %3").arg(c.name, c.id_hex.left(16), why));
-        return old_ready;
+        {
+            std::lock_guard<std::mutex> g(S->mu);
+            S->fast_retry = true;
+        }
+        return false;
     };
     mpx::QtPipe pipe;
     if (!pipe.connect_host(first_domain, first_port.toUShort(), insecure)) return fail(pipe.error().isEmpty() ? "нет связи с первым звеном" : pipe.error());
@@ -608,6 +621,7 @@ void announce_all() {
         S->status = "соберите цепочку";
         return;
     }
+    bool stuck = false;
     for (auto& c : chains) {
         if (!c.enabled) continue;
         if (!c.ready || c.force_gen != c.applied_gen) {
@@ -623,9 +637,10 @@ void announce_all() {
                     }
                 }
         }
-        announce_chain(c, servers, peer, insecure, bypass);
+        if (!announce_chain(c, servers, peer, insecure, bypass)) stuck = true;
     }
     std::lock_guard<std::mutex> g(S->mu);
+    S->fast_retry = stuck;
     bool any = false, bad = false, deg = false;
     for (auto& src : chains) {
         for (auto& dst : S->chains) {
@@ -667,12 +682,13 @@ class AnnThread : public QThread {
             {
                 std::lock_guard<std::mutex> g(S->mu);
                 wait = S->reannounce;
-                bool pending = false;
-                for (const auto& c : S->chains)
-                    if (c.enabled && !c.hops.empty() && (!c.ready || c.force_gen != c.applied_gen)) pending = true;
-                if (pending) wait = 5;
+                bool pending = S->fast_retry;
+                if (!pending)
+                    for (const auto& c : S->chains)
+                        if (c.enabled && !c.hops.empty() && (!c.ready || c.force_gen != c.applied_gen)) pending = true;
+                if (pending) wait = 3;
             }
-            if (wait < 5) wait = 5;
+            if (wait < 3) wait = 3;
             for (int i = 0; i < wait * 10 && !isInterruptionRequested(); i++) {
                 QThread::msleep(100);
                 std::lock_guard<std::mutex> g(S->mu);
@@ -716,6 +732,44 @@ void restoreSystemProxy() {
     InternetSetOptionW(nullptr, INTERNET_OPTION_REFRESH, nullptr, 0);
     f.close();
     QFile::remove(proxyBackupPath());
+}
+
+void noteNetworkChange() {
+    if (!S) return;
+#ifdef _WIN32
+    static std::atomic<unsigned long long> lastKick{0};
+    unsigned long long now = GetTickCount64();
+    unsigned long long prev = lastKick.load();
+    if (now - prev < 1500) return;
+    if (!lastKick.compare_exchange_strong(prev, now)) return;
+    using Flush = BOOL (WINAPI*)();
+    HMODULE dns = GetModuleHandleW(L"dnsapi.dll");
+    if (!dns) dns = LoadLibraryW(L"dnsapi.dll");
+    if (dns)
+        if (auto flush = reinterpret_cast<Flush>(GetProcAddress(dns, "DnsFlushResolverCache"))) flush();
+#endif
+    {
+        std::lock_guard<std::mutex> g(S->mu);
+        S->announce_now = true;
+        S->fast_retry = true;
+    }
+    logm("сеть изменилась, поднимаю соединения заново");
+}
+
+void watchNetwork() {
+#ifdef _WIN32
+    std::thread([] {
+        while (true) {
+            if (NotifyAddrChange(nullptr, nullptr) == NO_ERROR) noteNetworkChange();
+            else Sleep(2000);
+        }
+    }).detach();
+#else
+    if (QNetworkInformation::loadDefaultBackend()) {
+        if (auto* net = QNetworkInformation::instance())
+            QObject::connect(net, &QNetworkInformation::reachabilityChanged, QCoreApplication::instance(), [](auto) { noteNetworkChange(); });
+    }
+#endif
 }
 
 void installCaptureProxy() {
@@ -1686,19 +1740,7 @@ public:
             if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) f.write(dark ? "dark" : "light");
             applyTheme();
         });
-        connect(connectBtn, &QPushButton::clicked, this, [this] {
-            pullOptions();
-            save_state();
-            std::lock_guard<std::mutex> g(S->mu);
-            S->enabled = !S->enabled;
-            if (!S->enabled) {
-                S->status = "выключено";
-                for (auto& c : S->chains) markPhase(c, Face::Off, "не подключена");
-            } else {
-                for (auto& c : S->chains)
-                    if (!c.ready) markPhase(c, Face::Init, "ожидает инициализации");
-            }
-        });
+        connect(connectBtn, &QPushButton::clicked, this, [this] { toggleConnect(); });
         connect(peer, &QLineEdit::editingFinished, this, [this] { pullOptions(); save_state(); });
         connect(reann, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { pullOptions(); save_state(); });
         connect(bypassGlobal, &QCheckBox::toggled, this, [this](bool) { pullOptions(); save_state(); });
@@ -1709,9 +1751,67 @@ public:
 #ifdef _WIN32
         installCaptureProxy();
         undoFirefoxOverride();
+        watchNetwork();
         connect(qApp, &QApplication::aboutToQuit, this, [] { restoreSystemProxy(); });
 #endif
+        if (QNetworkInformation::loadDefaultBackend()) {
+            if (auto* net = QNetworkInformation::instance())
+                connect(net, &QNetworkInformation::reachabilityChanged, this, [](auto) { noteNetworkChange(); });
+        }
+        setupTray();
         startTimer(400);
+    }
+
+    void toggleConnect() {
+        pullOptions();
+        save_state();
+        bool on = false;
+        {
+            std::lock_guard<std::mutex> g(S->mu);
+            S->enabled = !S->enabled;
+            on = S->enabled;
+            S->announce_now = on;
+            if (!on) {
+                S->status = "выключено";
+                for (auto& c : S->chains) markPhase(c, Face::Off, "не подключена");
+            } else {
+                for (auto& c : S->chains)
+                    if (!c.ready) markPhase(c, Face::Init, "ожидает инициализации");
+            }
+        }
+        if (actPower) actPower->setText(on ? "Отключить" : "Подключить");
+        connectBtn->setText(on ? "Отключить" : "Подключить");
+    }
+
+    void setupTray() {
+        tray = new QSystemTrayIcon(QIcon(":/myproxy.ico"), this);
+        tray->setToolTip("myproxy работает в фоне");
+        auto* menu = new QMenu(this);
+        actPower = menu->addAction("Подключить");
+        connect(actPower, &QAction::triggered, this, [this] { toggleConnect(); });
+        menu->addAction("Открыть", this, [this] {
+            showNormal();
+            raise();
+            activateWindow();
+        });
+        menu->addSeparator();
+        menu->addAction("Закрыть", qApp, &QCoreApplication::quit);
+        tray->setContextMenu(menu);
+        connect(tray, &QSystemTrayIcon::activated, this, [this, menu](QSystemTrayIcon::ActivationReason reason) {
+            if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick)
+                menu->popup(QCursor::pos());
+        });
+        tray->show();
+    }
+
+    void closeEvent(QCloseEvent* event) override {
+        if (!tray) {
+            QMainWindow::closeEvent(event);
+            return;
+        }
+        event->ignore();
+        hide();
+        tray->showMessage("myproxy", "Работает в панели задач. Полное закрытие — пункт «Закрыть» у иконки.", QSystemTrayIcon::Information, 2500);
     }
 
     QFrame* card() {
@@ -2318,6 +2418,7 @@ public:
             bits << c.name + ": " + c.status;
         }
         serverLine->setText(bits.isEmpty() ? "Серверы в список слева. Цепочка собирается справа и на сервер не записывается, пока вы её не объявите." : bits.join("    "));
+        if (actPower) actPower->setText(on ? "Отключить" : "Подключить");
         if (serverMap) {
             QVector<QPair<QString, QString>> targets;
             QSet<QString> seenIp;
@@ -2358,6 +2459,8 @@ public:
     QPushButton* mapBtn = nullptr;
     QPushButton* themeBtn = nullptr;
     QPushButton* connectBtn = nullptr;
+    QSystemTrayIcon* tray = nullptr;
+    QAction* actPower = nullptr;
     QVBoxLayout* chainLay = nullptr;
     AnnThread* ann = nullptr;
     bool dark = true;
@@ -2393,13 +2496,19 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
         installCaptureProxy();
         undoFirefoxOverride();
+        watchNetwork();
 #endif
+        if (QNetworkInformation::loadDefaultBackend()) {
+            if (auto* net = QNetworkInformation::instance())
+                QObject::connect(net, &QNetworkInformation::reachabilityChanged, &app, [](auto) { noteNetworkChange(); });
+        }
         AnnThread ann;
         ann.start();
         return app.exec();
     }
     QNetworkProxy::setApplicationProxy(QNetworkProxy::NoProxy);
     QApplication app(argc, argv);
+    app.setQuitOnLastWindowClosed(false);
     app.setWindowIcon(QIcon(":/myproxy.ico"));
     QCoreApplication::setOrganizationName("myproxy");
     QCoreApplication::setApplicationName("myproxy");

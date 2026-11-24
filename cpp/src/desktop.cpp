@@ -38,6 +38,12 @@
 #include <QHostInfo>
 #include <QNetworkProxy>
 #include <QPainter>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QWheelEvent>
+#include <QtMath>
+#include <cmath>
 #include <QHash>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -582,7 +588,7 @@ void announce_all() {
     std::vector<ChainCfg> chains;
     std::vector<ServerInfo> servers;
     QString peer;
-    bool insecure = true, bypass = true, on = false, due = false;
+    bool insecure = true, bypass = true, on = false;
     {
         std::lock_guard<std::mutex> g(S->mu);
         on = S->enabled;
@@ -591,21 +597,9 @@ void announce_all() {
         peer = S->peer;
         insecure = S->insecure;
         bypass = S->bypass_global;
-        if (on && S->rotate_sec >= 30) {
-            auto now = std::chrono::steady_clock::now();
-            if (S->last_rotate.time_since_epoch().count() == 0) S->last_rotate = now;
-            else if (now - S->last_rotate >= std::chrono::seconds(S->rotate_sec)) due = true;
-        }
     }
     publish_hop_ips(chains);
     if (!on) return;
-    if (due) {
-        for (auto& c : chains) {
-            if (c.hops.size() < 2) continue;
-            std::reverse(c.hops.begin(), c.hops.end());
-            c.sig.clear();
-        }
-    }
     if (chains.empty()) {
         std::lock_guard<std::mutex> g(S->mu);
         S->status = "соберите цепочку";
@@ -629,7 +623,7 @@ void announce_all() {
         announce_chain(c, servers, peer, insecure, bypass);
     }
     std::lock_guard<std::mutex> g(S->mu);
-    bool any = false, bad = false, deg = false, flipped = false;
+    bool any = false, bad = false, deg = false;
     for (auto& src : chains) {
         for (auto& dst : S->chains) {
             if (dst.uid != src.uid) continue;
@@ -648,20 +642,10 @@ void announce_all() {
             if (dst.force_gen < src.force_gen) dst.force_gen = src.force_gen;
             dst.status = src.status;
             dst.hops = src.hops;
-            if (due && src.ready && src.hops.size() >= 2) {
-                dst.hops = src.hops;
-                flipped = true;
-            }
         }
         if (src.ready) any = true;
         if (src.degraded) deg = true;
         if (!src.ready) bad = true;
-    }
-    if (flipped) {
-        S->last_rotate = std::chrono::steady_clock::now();
-        S->layout_changed = true;
-        S->log << "порядок звеньев сменён: клиент заходит с другого сервера";
-        while (S->log.size() > 400) S->log.removeFirst();
     }
     if (any && deg) S->status = "деградирована";
     else if (any) S->status = "Цепочка готова";
@@ -759,6 +743,12 @@ void installCaptureProxy() {
         std::lock_guard<std::mutex> g(S->mu);
         for (const auto& s : S->servers)
             for (const QString& d : s.domains) skip << d;
+        for (const auto& c : S->chains)
+            for (const auto& h : c.hops) {
+                if (!h.domain.isEmpty()) skip << h.domain;
+                for (const auto& ch : h.choices)
+                    if (!ch.domain.isEmpty()) skip << ch.domain;
+            }
     }
     std::wstring over = skip.join(";").toStdWString();
     RegSetValueExW(key, L"ProxyOverride", 0, REG_SZ, (BYTE*)over.c_str(), DWORD((over.size() + 1) * 2));
@@ -1240,6 +1230,224 @@ public:
     }
 };
 
+class ServerMap : public QWidget {
+public:
+    explicit ServerMap(QWidget* parent = nullptr) : QWidget(parent) {
+        setMinimumHeight(220);
+        setMouseTracking(true);
+        connect(&net_, &QNetworkAccessManager::finished, this, [this](QNetworkReply* reply) {
+            reply->deleteLater();
+            QString ip = reply->property("geo").toString();
+            if (!ip.isEmpty()) {
+                pending_.remove(ip);
+                QByteArray body = reply->readAll();
+                if (body.contains("\"success\":true")) {
+                    auto num = [&](const char* key, double& out) {
+                        int p = body.indexOf(key);
+                        if (p < 0) return false;
+                        p = body.indexOf(':', p);
+                        if (p < 0) return false;
+                        out = body.mid(p + 1).trimmed().toDouble();
+                        return true;
+                    };
+                    double lat = 0, lon = 0;
+                    if (num("\"latitude\"", lat) && num("\"longitude\"", lon)) geo_.insert(ip, {lat, lon});
+                }
+                rebuild();
+                return;
+            }
+            QString tile = reply->property("tile").toString();
+            if (tile.isEmpty()) return;
+            auto& slot = tiles_[tile];
+            slot.busy = false;
+            if (reply->error() == QNetworkReply::NoError) slot.img.loadFromData(reply->readAll());
+            update();
+        });
+    }
+    void setTargets(const QVector<QPair<QString, QString>>& targets) {
+        QString sig;
+        for (const auto& t : targets) sig += t.first + "=" + t.second + ";";
+        if (sig == wantSig_) return;
+        wantSig_ = sig;
+        want_ = targets;
+        for (const auto& t : want_)
+            if (!geo_.contains(t.first) && !pending_.contains(t.first)) {
+                pending_.insert(t.first);
+                QNetworkRequest req(QUrl("https://ipwho.is/" + t.first));
+                req.setHeader(QNetworkRequest::UserAgentHeader, "myproxy");
+                auto* reply = net_.get(req);
+                reply->setProperty("geo", t.first);
+            }
+        rebuild();
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.fillRect(rect(), QColor("#d7e3df"));
+        if (pins_.isEmpty()) {
+            p.setPen(QColor("#5e574c"));
+            p.drawText(rect().adjusted(16, 16, -16, -16), Qt::AlignCenter | Qt::TextWordWrap,
+                       want_.isEmpty() ? "Нет активных серверов" : "Определяю, где стоят серверы…");
+            return;
+        }
+        const int z = zoom_;
+        const double n = std::pow(2.0, z);
+        const double scale = n * 256.0;
+        double left = mercX(centerLon_) * scale - width() / 2.0;
+        double top = mercY(centerLat_) * scale - height() / 2.0;
+        int x0 = (int)std::floor(left / 256.0);
+        int y0 = (int)std::floor(top / 256.0);
+        int x1 = (int)std::floor((left + width()) / 256.0);
+        int y1 = (int)std::floor((top + height()) / 256.0);
+        int limit = (int)n;
+        for (int tx = x0; tx <= x1; tx++) {
+            for (int ty = y0; ty <= y1; ty++) {
+                if (ty < 0 || ty >= limit) continue;
+                int wx = ((tx % limit) + limit) % limit;
+                QString key = QString("%1/%2/%3").arg(z).arg(wx).arg(ty);
+                auto it = tiles_.find(key);
+                if (it == tiles_.end()) {
+                    Tile tile;
+                    tile.busy = true;
+                    tiles_.insert(key, tile);
+                    QNetworkRequest req(QUrl("https://tile.openstreetmap.org/" + key + ".png"));
+                    req.setHeader(QNetworkRequest::UserAgentHeader, "myproxy");
+                    req.setRawHeader("Accept", "image/png");
+                    auto* reply = net_.get(req);
+                    reply->setProperty("tile", key);
+                } else if (!it->img.isNull()) {
+                    p.drawImage(QPointF(tx * 256.0 - left, ty * 256.0 - top), it->img);
+                }
+            }
+        }
+        for (const auto& pin : pins_) {
+            double x = mercX(pin.lon) * scale - left;
+            double y = mercY(pin.lat) * scale - top;
+            p.setBrush(QColor("#d6a15a"));
+            p.setPen(QPen(QColor("#9a6230"), 2));
+            p.drawEllipse(QPointF(x, y), 7, 7);
+            p.setPen(QColor("#1b160f"));
+            p.drawText(QRectF(x + 10, y - 18, 180, 36), Qt::AlignLeft | Qt::AlignVCenter | Qt::TextWordWrap, pin.label);
+        }
+    }
+    void wheelEvent(QWheelEvent* e) override {
+        int dir = e->angleDelta().y() > 0 ? 1 : -1;
+        int nz = qBound(2, zoom_ + dir, 18);
+        if (nz == zoom_) return;
+        double lat = 0, lon = 0;
+        screenToLatLon(e->position().toPoint(), lat, lon);
+        zoom_ = nz;
+        double scale = std::pow(2.0, zoom_) * 256.0;
+        QPoint pt = e->position().toPoint();
+        double cx = mercX(lon) - (pt.x() - width() / 2.0) / scale;
+        double cy = mercY(lat) - (pt.y() - height() / 2.0) / scale;
+        centerLon_ = cx * 360.0 - 180.0;
+        centerLat_ = invMercY(cy);
+        update();
+    }
+    void mousePressEvent(QMouseEvent* e) override {
+        if (e->button() != Qt::LeftButton) return;
+        dragging_ = true;
+        last_ = e->pos();
+    }
+    void mouseMoveEvent(QMouseEvent* e) override {
+        if (!dragging_) return;
+        QPoint d = e->pos() - last_;
+        last_ = e->pos();
+        double scale = std::pow(2.0, zoom_) * 256.0;
+        centerLon_ -= d.x() / scale * 360.0;
+        centerLat_ = invMercY(mercY(centerLat_) - d.y() / scale);
+        update();
+    }
+    void mouseReleaseEvent(QMouseEvent* e) override {
+        if (e->button() == Qt::LeftButton) dragging_ = false;
+    }
+
+private:
+    struct Pin { double lat = 0, lon = 0; QString label; };
+    struct Tile { QImage img; bool busy = false; };
+    static double mercX(double lon) { return (lon + 180.0) / 360.0; }
+    static double mercY(double lat) {
+        double s = std::sin(qDegreesToRadians(lat));
+        s = qBound(-0.9999, s, 0.9999);
+        return 0.5 - std::log((1 + s) / (1 - s)) / (4 * 3.14159265358979323846);
+    }
+    static double invMercY(double y) {
+        y = qBound(0.0, y, 1.0);
+        return qRadiansToDegrees(std::atan(std::sinh(3.14159265358979323846 * (1 - 2 * y))));
+    }
+    void screenToLatLon(QPoint pt, double& lat, double& lon) const {
+        double scale = std::pow(2.0, zoom_) * 256.0;
+        double left = mercX(centerLon_) * scale - width() / 2.0;
+        double top = mercY(centerLat_) * scale - height() / 2.0;
+        lon = (left + pt.x()) / scale * 360.0 - 180.0;
+        lat = invMercY((top + pt.y()) / scale);
+    }
+    int zoomFor(double lat) const {
+        double w = qMax(200, width());
+        double cosv = qMax(0.05, std::cos(qDegreesToRadians(lat)));
+        double z = std::log(w * 156543.03392 * cosv / 20000.0) / std::log(2.0);
+        return qBound(2, (int)std::lround(z), 18);
+    }
+    void rebuild() {
+        QVector<Pin> next;
+        QString sig;
+        for (const auto& t : want_) {
+            auto it = geo_.constFind(t.first);
+            if (it == geo_.constEnd()) continue;
+            Pin pin;
+            pin.lat = it->first;
+            pin.lon = it->second;
+            pin.label = t.second;
+            next.push_back(pin);
+            sig += t.first + ";";
+        }
+        pins_ = next;
+        if (sig != fitSig_ && !pins_.isEmpty()) {
+            fitSig_ = sig;
+            fit();
+        }
+        update();
+    }
+    void fit() {
+        if (pins_.isEmpty()) return;
+        double minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
+        for (const auto& pin : pins_) {
+            minLat = qMin(minLat, pin.lat);
+            maxLat = qMax(maxLat, pin.lat);
+            minLon = qMin(minLon, pin.lon);
+            maxLon = qMax(maxLon, pin.lon);
+        }
+        centerLat_ = (minLat + maxLat) / 2;
+        centerLon_ = (minLon + maxLon) / 2;
+        if (pins_.size() == 1) {
+            zoom_ = zoomFor(centerLat_);
+            return;
+        }
+        zoom_ = zoomFor(centerLat_);
+        for (int z = zoom_; z >= 2; --z) {
+            zoom_ = z;
+            double scale = std::pow(2.0, z) * 256.0;
+            double dx = std::abs(mercX(maxLon) - mercX(minLon)) * scale;
+            double dy = std::abs(mercY(maxLat) - mercY(minLat)) * scale;
+            if (dx < width() - 80 && dy < height() - 80) break;
+        }
+    }
+    QNetworkAccessManager net_;
+    QHash<QString, QPair<double, double>> geo_;
+    QSet<QString> pending_;
+    QHash<QString, Tile> tiles_;
+    QVector<QPair<QString, QString>> want_;
+    QVector<Pin> pins_;
+    QString wantSig_, fitSig_;
+    double centerLat_ = 55.75;
+    double centerLon_ = 37.62;
+    int zoom_ = 4;
+    bool dragging_ = false;
+    QPoint last_;
+};
+
 class Win : public QMainWindow {
 public:
     Win() {
@@ -1263,8 +1471,10 @@ public:
         top->addLayout(titles, 1);
         themeBtn = new QPushButton("Светлая тема");
         themeBtn->setObjectName("ghost");
+        themeBtn->setToolTip("Переключить светлую и тёмную тему окна.");
         connectBtn = new QPushButton("Подключить");
         connectBtn->setObjectName("primary");
+        connectBtn->setToolTip("Включить обход по собранным цепочкам или остановить его и вернуть прямой выход.");
         top->addWidget(themeBtn, 0, Qt::AlignTop);
         top->addWidget(connectBtn, 0, Qt::AlignTop);
         lay->addLayout(top);
@@ -1279,9 +1489,10 @@ public:
         serverLine->setWordWrap(true);
         statusLay->addWidget(state);
         statusLay->addWidget(serverLine);
-        lay->addWidget(statusCard);
 
         auto* body = new QHBoxLayout;
+        auto* left = new QVBoxLayout;
+        left->addWidget(statusCard);
         auto* serverCard = card();
         auto* serverLay = new QVBoxLayout(serverCard);
         serverLay->setContentsMargins(14, 12, 14, 12);
@@ -1298,8 +1509,10 @@ public:
         import->setFixedHeight(88);
         auto* imp = new QPushButton("Добавить сервер");
         imp->setObjectName("ghost");
+        imp->setToolTip("Прочитать ключ слота из поля выше и добавить сервер в список. Сам по себе он в цепочку не встаёт.");
         auto* drop = new QPushButton("Убрать сервер");
         drop->setObjectName("ghost");
+        drop->setToolTip("Убрать выбранный сервер из списка. Звенья, где он уже стоит, остаются, пока вы их не поменяете.");
         serverLay->addWidget(serverTitle);
         serverLay->addWidget(serverHint);
         serverLay->addWidget(servers, 1);
@@ -1308,7 +1521,8 @@ public:
         serverBtns->addWidget(imp);
         serverBtns->addWidget(drop);
         serverLay->addLayout(serverBtns);
-        body->addWidget(serverCard, 2);
+        left->addWidget(serverCard, 1);
+        body->addLayout(left, 2);
 
         auto* chainCard = card();
         auto* chainOuter = new QVBoxLayout(chainCard);
@@ -1318,6 +1532,7 @@ public:
         chainTitle->setObjectName("cardTitle");
         auto* addChain = new QPushButton("Новая цепочка");
         addChain->setObjectName("ghost");
+        addChain->setToolTip("Добавить пустую цепочку. Серверы в неё попадают только когда вы сами добавляете звенья.");
         chainHead->addWidget(chainTitle);
         chainHead->addStretch(1);
         chainHead->addWidget(addChain);
@@ -1348,9 +1563,9 @@ public:
         reann->setRange(15, 600);
         reann->setValue(60);
         reann->setSuffix(" с");
-        bypassGlobal = new QCheckBox("Разрешить обход упавших серверов");
+        bypassGlobal = new QCheckBox("Разрешить обход");
         bypassGlobal->setChecked(true);
-        rotateEvery = new QCheckBox("Каждые 3 минуты менять, с какого сервера начинается цепочка");
+        bypassGlobal->setToolTip("Если сервер в звене не отвечает, клиент может пропустить его и выйти раньше, в пределах лимитов этого звена.");
         optLay->addWidget(new QLabel("Порт узлов"));
         optLay->addWidget(peer);
         optLay->addSpacing(12);
@@ -1358,8 +1573,9 @@ public:
         optLay->addWidget(reann);
         optLay->addSpacing(12);
         optLay->addWidget(bypassGlobal);
-        optLay->addWidget(rotateEvery);
         optLay->addStretch(1);
+        peer->setToolTip("Порт, на котором узлы принимают клиента, если в ключе порт не указан.");
+        reann->setToolTip("Как часто заново объявлять цепочку. Если в звене несколько серверов, каждый раз берётся следующий.");
         lay->addWidget(opt);
 
         auto* logCard = card();
@@ -1370,10 +1586,23 @@ public:
         logBox = new QPlainTextEdit;
         logBox->setObjectName("field");
         logBox->setReadOnly(true);
-        logBox->setFixedHeight(120);
         logLay->addWidget(logTitle);
         logLay->addWidget(logBox);
-        lay->addWidget(logCard);
+        auto* bottom = new QHBoxLayout;
+        bottom->addWidget(logCard, 1);
+        auto* mapCard = card();
+        auto* mapLay = new QVBoxLayout(mapCard);
+        mapLay->setContentsMargins(14, 10, 14, 10);
+        auto* mapTitle = new QLabel("Серверы на карте");
+        mapTitle->setObjectName("cardTitle");
+        serverMap = new ServerMap;
+        serverMap->setToolTip("Конечные серверы, через которые сейчас идут цепочки. Карту можно двигать и масштабировать колесом.");
+        mapLay->addWidget(mapTitle);
+        mapLay->addWidget(serverMap, 1);
+        bottom->addWidget(mapCard, 1);
+        bottom->setStretch(0, 1);
+        bottom->setStretch(1, 1);
+        lay->addLayout(bottom);
 
         setCentralWidget(root);
         QFile themeFile(dataDir() + "/theme.txt");
@@ -1409,7 +1638,6 @@ public:
         connect(peer, &QLineEdit::editingFinished, this, [this] { pullOptions(); save_state(); });
         connect(reann, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { pullOptions(); save_state(); });
         connect(bypassGlobal, &QCheckBox::toggled, this, [this](bool) { pullOptions(); save_state(); });
-        connect(rotateEvery, &QCheckBox::toggled, this, [this](bool) { pullOptions(); save_state(); });
         ann = new AnnThread;
         ann->start();
         startLocalApi();
@@ -1472,7 +1700,7 @@ public:
         S->peer = peer->text().trimmed();
         S->reannounce = reann->value();
         S->bypass_global = bypassGlobal->isChecked();
-        S->rotate_sec = rotateEvery->isChecked() ? 180 : 0;
+        S->rotate_sec = 0;
     }
 
     void syncWidgets() {
@@ -1480,7 +1708,6 @@ public:
         peer->setText(S->peer);
         reann->setValue(S->reannounce);
         bypassGlobal->setChecked(S->bypass_global);
-        rotateEvery->setChecked(S->rotate_sec >= 30);
     }
 
     void refillServers() {
@@ -1685,7 +1912,9 @@ public:
         snapshot.hops[index].sync();
         showChoices();
         auto* addSrv = new QPushButton("Добавить сервер в это звено");
+        addSrv->setToolTip("Добавить ещё один сервер в это звено. На каждом объявлении берётся следующий по кругу.");
         auto* delSrv = new QPushButton("Удалить сервер из звена");
+        delSrv->setToolTip("Убрать выбранный сервер из звена. Последний сервер убрать нельзя.");
         connect(addSrv, &QPushButton::clicked, &dlg, [&] {
             int si = serverBox->currentIndex();
             if (si < 0 || si >= (int)pool.size()) return;
@@ -1882,8 +2111,10 @@ public:
             st->setObjectName(QString("st%1").arg(cfg.uid));
             auto* renew = new QPushButton("Пересоздать");
             renew->setObjectName("ghost");
+            renew->setToolTip("Сразу объявить новую цепочку. Пока она не поднимется, трафик идёт по прежней.");
             auto* del = new QPushButton("Удалить");
             del->setObjectName("ghost");
+            del->setToolTip("Удалить эту цепочку из клиента.");
             head->addWidget(mark);
             head->addWidget(name, 1);
             head->addWidget(idLab);
@@ -1934,6 +2165,7 @@ public:
             auto* plus = new QPushButton("+");
             plus->setObjectName("ghost");
             plus->setFixedWidth(42);
+            plus->setToolTip("Добавить звено справа.");
             hops->addWidget(plus);
             hops->addStretch(1);
             v->addLayout(hops);
@@ -2015,6 +2247,25 @@ public:
             bits << c.name + ": " + c.status;
         }
         serverLine->setText(bits.isEmpty() ? "Серверы в список слева. Цепочка собирается справа и на сервер не записывается, пока вы её не объявите." : bits.join("    "));
+        if (serverMap) {
+            QVector<QPair<QString, QString>> targets;
+            QSet<QString> seenIp;
+            for (const auto& c : chains) {
+                if (c.hops.empty()) continue;
+                for (const auto& h : c.hops) {
+                    QString ip = h.live_ip;
+                    if (ip.isEmpty()) {
+                        QHostAddress literal(h.domain);
+                        if (literal.protocol() == QAbstractSocket::IPv4Protocol) ip = literal.toString();
+                    }
+                    if (ip.isEmpty() || seenIp.contains(ip)) continue;
+                    seenIp.insert(ip);
+                    QString label = h.domain.isEmpty() || h.domain == ip ? ip : h.domain + "\n" + ip;
+                    targets.push_back({ip, label});
+                }
+            }
+            serverMap->setTargets(targets);
+        }
         connectBtn->setText(on ? "Отключить" : "Подключить");
         QString joined = lines.join("\n");
         if (logBox->toPlainText() != joined) {
@@ -2031,7 +2282,7 @@ public:
     QLineEdit* peer = nullptr;
     QSpinBox* reann = nullptr;
     QCheckBox* bypassGlobal = nullptr;
-    QCheckBox* rotateEvery = nullptr;
+    ServerMap* serverMap = nullptr;
     QPushButton* themeBtn = nullptr;
     QPushButton* connectBtn = nullptr;
     QVBoxLayout* chainLay = nullptr;

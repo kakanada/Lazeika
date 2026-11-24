@@ -23,6 +23,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <fstream>
@@ -172,6 +173,14 @@ struct App {
         uint64_t down = 0;
     };
     std::map<std::string, SlotLive> slots_live;
+    struct GeoFix {
+        bool pending = false;
+        bool ready = false;
+        double lat = 0;
+        double lon = 0;
+        std::string place;
+    };
+    std::map<std::string, GeoFix> geo;
     std::vector<std::string> log;
     void add_log(const std::string& m) {
         std::lock_guard<std::mutex> g(mu);
@@ -454,11 +463,25 @@ std::string client_view_json(const ClientRow& c) {
     if (any_live) state = "подключено";
     else if (any_recent) state = "переподключается";
     else if (any_ever) state = "не подключено";
+    bool has_geo = false;
+    double lat = 0, lon = 0;
+    std::string place;
+    if (!ip.empty()) {
+        std::lock_guard<std::mutex> g(G->mu);
+        auto git = G->geo.find(ip);
+        if (git != G->geo.end() && git->second.ready) {
+            has_geo = true;
+            lat = git->second.lat;
+            lon = git->second.lon;
+            place = git->second.place;
+        }
+    }
     std::ostringstream o;
     o << "{\"id\":" << c.id << ",\"username\":\"" << c.username << "\",\"note\":\"" << c.note
       << "\",\"state\":\"" << state << "\",\"ip\":\"" << ip << "\",\"last_seen\":" << (best_last < 0 ? 0 : best_last)
-      << ",\"up_bytes\":" << up << ",\"down_bytes\":" << down << ",\"up_bps\":" << up_bps << ",\"down_bps\":" << down_bps
-      << ",\"slots\":[";
+      << ",\"up_bytes\":" << up << ",\"down_bytes\":" << down << ",\"up_bps\":" << up_bps << ",\"down_bps\":" << down_bps;
+    if (has_geo) o << ",\"lat\":" << lat << ",\"lon\":" << lon << ",\"place\":" << jstr(place).dump();
+    o << ",\"slots\":[";
     for (size_t i = 0; i < slots.size(); i++) {
         if (i) o << ',';
         uint8_t sec[32];
@@ -483,6 +506,18 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
     if (path.rfind("/assets/", 0) == 0) {
         r.type = ctype_for(path);
         r.body = read_file(G->web_root + "/decoy" + path);
+        if (r.body.empty()) r.status = 404;
+        return r;
+    }
+    if (path.rfind("/panel/", 0) == 0) {
+        std::string rel = path.substr(7);
+        if (rel.empty() || rel.find("..") != std::string::npos || rel.find('\\') != std::string::npos) {
+            r.status = 404;
+            return r;
+        }
+        r.type = ctype_for(rel);
+        r.extra = "Cache-Control: public, max-age=86400\r\n";
+        r.body = read_file(G->web_root + "/panel/" + rel);
         if (r.body.empty()) r.status = 404;
         return r;
     }
@@ -841,15 +876,80 @@ struct H2Conn {
     std::map<int32_t, H2Stream> streams;
 };
 
+bool public_v4(const std::string& ip) {
+    int a = 0, b = 0, c = 0, d = 0;
+    char tail = 0;
+    if (std::sscanf(ip.c_str(), "%d.%d.%d.%d%c", &a, &b, &c, &d, &tail) != 4) return false;
+    if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255) return false;
+    if (a == 0 || a == 10 || a == 127) return false;
+    if (a == 192 && b == 168) return false;
+    if (a == 169 && b == 254) return false;
+    if (a == 172 && b >= 16 && b <= 31) return false;
+    return true;
+}
+
+void queue_geo(const std::string& ip) {
+    if (!public_v4(ip)) return;
+    {
+        std::lock_guard<std::mutex> g(G->mu);
+        if (G->geo.count(ip)) return;
+        G->geo[ip].pending = true;
+    }
+    std::thread([ip] {
+        std::string body, cmd = "curl -fsS --max-time 5 https://ipwho.is/" + ip;
+        FILE* fp = popen(cmd.c_str(), "r");
+        if (fp) {
+            char buf[1024];
+            while (fgets(buf, sizeof(buf), fp)) body += buf;
+            pclose(fp);
+        }
+        auto grab_num = [&](const char* key, double& out) {
+            auto p = body.find(key);
+            if (p == std::string::npos) return false;
+            p = body.find(':', p);
+            if (p == std::string::npos) return false;
+            out = std::atof(body.c_str() + p + 1);
+            return true;
+        };
+        auto grab_str = [&](const char* key) {
+            auto p = body.find(key);
+            if (p == std::string::npos) return std::string();
+            auto q = body.find(':', p);
+            auto a = body.find('"', q + 1);
+            auto b = a == std::string::npos ? std::string::npos : body.find('"', a + 1);
+            if (a == std::string::npos || b == std::string::npos) return std::string();
+            return body.substr(a + 1, b - a - 1);
+        };
+        double lat = 0, lon = 0;
+        bool ok = body.find("\"success\":true") != std::string::npos && grab_num("\"latitude\"", lat) && grab_num("\"longitude\"", lon);
+        std::string city = ok ? grab_str("\"city\"") : "";
+        std::string country = ok ? grab_str("\"country\"") : "";
+        std::string place = city;
+        if (!country.empty()) place = place.empty() ? country : place + ", " + country;
+        std::lock_guard<std::mutex> g(G->mu);
+        auto& fix = G->geo[ip];
+        fix.pending = false;
+        fix.ready = ok;
+        fix.lat = lat;
+        fix.lon = lon;
+        fix.place = place;
+    }).detach();
+}
+
 void touch_slot(H2Conn* c, const std::string& slot) {
     if (!c || slot.empty()) return;
     bool first = c->slots_seen.insert(slot).second;
-    std::lock_guard<std::mutex> g(G->mu);
-    auto& live = G->slots_live[slot];
-    if (!c->peer.empty() && c->peer != "0.0.0.0") live.ip = c->peer;
-    live.ever = true;
-    live.last_unix = (int64_t)std::time(nullptr);
-    if (first) live.conns++;
+    std::string ip;
+    {
+        std::lock_guard<std::mutex> g(G->mu);
+        auto& live = G->slots_live[slot];
+        if (!c->peer.empty() && c->peer != "0.0.0.0") live.ip = c->peer;
+        live.ever = true;
+        live.last_unix = (int64_t)std::time(nullptr);
+        if (first) live.conns++;
+        ip = live.ip;
+    }
+    queue_geo(ip);
 }
 
 void release_conn(H2Conn* c) {

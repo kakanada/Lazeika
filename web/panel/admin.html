@@ -4,8 +4,7 @@
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <title>myproxy — админ</title>
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css"/>
-  <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
+  <link rel="stylesheet" href="/panel/leaflet.css"/>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231a140c'/%3E%3Ccircle cx='8' cy='16' r='3' fill='%23e0a15a'/%3E%3Ccircle cx='16' cy='9' r='3' fill='%23e0a15a'/%3E%3Ccircle cx='24' cy='16' r='3' fill='%23f4efe6'/%3E%3Cpath d='M11 14.2 13.4 11.2M18.6 11.2 21 14.2' stroke='%23e0a15a' stroke-width='1.7' fill='none' stroke-linecap='round'/%3E%3C/svg%3E"/>
   <style>
     :root { --bg:#0e1116; --panel:#171c24; --line:#2c3542; --text:#e7edf4; --muted:#93a0ae; --acc:#d6a15a; --acc-ink:#1a140c; --bad:#e06c6c; --ok:#7dcea0; --field:#10151c; --nav:#12171e; --on:#243041; --pill:#243041; }
@@ -145,6 +144,7 @@
       </section>
     </main>
   </div>
+<script src="/panel/leaflet.js"></script>
 <script>
 const profiles = ["http2_site","background_sync","video","api_chat","http3_site"];
 async function api(path, opt) {
@@ -325,6 +325,9 @@ function ensureMap(c) {
     return;
   }
   if (document.getElementById("tab-clients").classList.contains("hidden")) return;
+  if (typeof c.lat === "number" && typeof c.lon === "number") {
+    geoCache[c.ip] = {place:{lat:c.lat, lon:c.lon, city:c.place || "", country:""}};
+  }
   const known = geoCache[c.ip];
   if (!known) lookupGeo(c.ip);
   if (!window.L) {

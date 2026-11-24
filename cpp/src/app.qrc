@@ -1,5 +1,6 @@
 <RCC>
   <qresource prefix="/">
     <file>myproxy.ico</file>
+    <file alias="client.html">../../web/desktop/index.html</file>
   </qresource>
 </RCC>

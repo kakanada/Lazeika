@@ -960,12 +960,69 @@ QString stateJson() {
                                        {"domain", mpx::jstr(h.domain.toStdString())}}));
         chains.push_back(mpx::jobj({{"name", mpx::jstr(c.name.toStdString())},
                                      {"status", mpx::jstr(c.status.toStdString())},
+                                     {"phase", mpx::jstr(c.phase.toStdString())},
+                                     {"id", mpx::jstr(c.id_hex.left(16).toStdString())},
                                      {"hops", mpx::jarr(std::move(hops))}}));
     }
+    std::vector<mpx::J> log;
+    int from = qMax(0, S->log.size() - 80);
+    for (int i = from; i < S->log.size(); i++) log.push_back(mpx::jstr(S->log[i].toStdString()));
     return QString::fromStdString(mpx::jobj({{"enabled", mpx::jbool(S->enabled)},
                                               {"status", mpx::jstr(S->status.toStdString())},
                                               {"servers", mpx::jarr(std::move(servers))},
-                                              {"chains", mpx::jarr(std::move(chains))}}).dump());
+                                              {"chains", mpx::jarr(std::move(chains))},
+                                              {"log", mpx::jarr(std::move(log))}}).dump());
+}
+
+ServerInfo info_from_json(const mpx::J& s) {
+    ServerInfo info;
+    info.id = QString::fromStdString(s.str("server_id"));
+    info.name = QString::fromStdString(s.str("name"));
+    info.domains = jstrings(s.get("domains"));
+    if (info.domains.isEmpty() && !s.str("domain").empty()) info.domains << QString::fromStdString(s.str("domain"));
+    info.slot = QString::fromStdString(s.str("slot_public"));
+    info.key = QString::fromStdString(s.str("slot_key"));
+    info.port = QString::fromStdString(s.str("port"));
+    return info;
+}
+
+int importLoose(const QString& text, QString& why) {
+    QString t = text.trimmed();
+    if (t.isEmpty()) { why = "Пусто"; return 0; }
+    int n = 0;
+    auto take = [&](ServerInfo info) {
+        if (info.id.isEmpty() || info.key.isEmpty()) return;
+        upsert_server(info);
+        n++;
+        logm("сервер добавлен: " + info.title());
+    };
+    if (t.startsWith("{") || t.startsWith("[")) {
+        bool ok = false;
+        mpx::J j = mpx::J::parse(t.toStdString(), &ok);
+        if (!ok) { why = "Не разобран JSON"; return 0; }
+        if (j.type == mpx::J::ARR) {
+            for (auto& s : j.a) take(info_from_json(s));
+        } else if (const mpx::J* arr = j.get("servers")) {
+            for (auto& s : arr->a) take(info_from_json(s));
+        } else {
+            take(info_from_json(j));
+        }
+        if (!n) { why = "В тексте нет ключа слота"; return 0; }
+    } else {
+        QStringList chunks;
+        if (t.contains("mpx-slot-v1")) {
+            for (QString part : t.split("mpx-slot-v1", Qt::SkipEmptyParts))
+                if (part.contains("slot_key")) chunks << part;
+        } else {
+            chunks << t;
+        }
+        for (const QString& chunk : chunks) take(server_from_text(chunk));
+        if (!n) { why = "Ключ не распознан"; return 0; }
+    }
+    save_state();
+    { std::lock_guard<std::mutex> g(S->mu); S->api_touch = true; }
+    why.clear();
+    return n;
 }
 
 class LocalApi : public QThread {
@@ -977,29 +1034,29 @@ public:
             logm("локальный api не слушает: " + srv.errorString());
             return;
         }
-        logm("локальный api 127.0.0.1:19080");
+        logm("веб-панель http://127.0.0.1:19080/");
         while (!isInterruptionRequested()) {
             if (!srv.waitForNewConnection(200)) continue;
             while (srv.hasPendingConnections()) serve(srv.nextPendingConnection(), key);
         }
     }
     void serve(QTcpSocket* sock, const QString& key) {
-        auto finish = [&](int code, const QString& text) {
-            QByteArray b = text.toUtf8();
-            QByteArray reason = code == 200 ? "OK" : code == 401 ? "Unauthorized" : "Error";
+        auto finish = [&](int code, const QByteArray& body, const char* type) {
+            QByteArray reason = code == 200 ? "OK" : code == 401 ? "Unauthorized" : code == 404 ? "Not Found" : "Error";
             QByteArray resp = "HTTP/1.1 " + QByteArray::number(code) + " " + reason +
-                              "\r\nContent-Type: application/json\r\nContent-Length: " + QByteArray::number(b.size()) +
-                              "\r\nConnection: close\r\n\r\n" + b;
+                              "\r\nContent-Type: " + type + "\r\nContent-Length: " + QByteArray::number(body.size()) +
+                              "\r\nConnection: close\r\n\r\n" + body;
             sock->write(resp);
-            sock->waitForBytesWritten(1000);
+            sock->waitForBytesWritten(1500);
             sock->disconnectFromHost();
             sock->deleteLater();
         };
+        auto finishJson = [&](int code, const QString& text) { finish(code, text.toUtf8(), "application/json; charset=utf-8"); };
         if (!sock->waitForReadyRead(2000)) { sock->deleteLater(); return; }
         QByteArray req = sock->readAll();
         while (!req.contains("\r\n\r\n") && sock->waitForReadyRead(500)) req += sock->readAll();
         int hdr = req.indexOf("\r\n\r\n");
-        if (hdr < 0) { finish(400, "{\"error\":\"bad request\"}"); return; }
+        if (hdr < 0) { finishJson(400, "{\"error\":\"bad request\"}"); return; }
         QByteArray head = req.left(hdr);
         QByteArray body = req.mid(hdr + 4);
         QList<QByteArray> lines = head.split('\n');
@@ -1015,24 +1072,48 @@ public:
         }
         while (body.size() < len && sock->waitForReadyRead(500)) body += sock->readAll();
         body.truncate(len);
-        if (got != key) { finish(401, "{\"error\":\"unauthorized\"}"); return; }
-        if (method == "GET" && path == "/v1/state") { finish(200, stateJson()); return; }
-        if (method == "POST" && path == "/v1/servers") {
-            ServerInfo info = server_from_text(QString::fromUtf8(body));
-            if (info.id.isEmpty() || info.key.isEmpty()) { finish(400, "{\"error\":\"bad key\"}"); return; }
-            upsert_server(info);
+        QString route = path.section('?', 0, 0);
+        if (method == "GET" && (route == "/" || route == "/index.html")) {
+            QFile page(":/client.html");
+            if (!page.open(QIODevice::ReadOnly)) { finishJson(500, "{\"error\":\"page missing\"}"); return; }
+            QByteArray html = page.readAll();
+            html.replace("%%API_KEY%%", key.toUtf8());
+            finish(200, html, "text/html; charset=utf-8");
+            return;
+        }
+        if (got != key) { finishJson(401, "{\"error\":\"unauthorized\"}"); return; }
+        if (method == "GET" && route == "/v1/state") { finishJson(200, stateJson()); return; }
+        if (method == "POST" && route == "/v1/servers") {
+            QString why;
+            int n = importLoose(QString::fromUtf8(body), why);
+            if (n <= 0) { finishJson(400, "{\"error\":\"" + why + "\"}"); return; }
+            finishJson(200, "{\"ok\":true,\"added\":" + QString::number(n) + "}");
+            return;
+        }
+        if (method == "POST" && route == "/v1/servers/delete") {
+            bool ok = false;
+            mpx::J j = mpx::J::parse(std::string(body.constData(), body.size()), &ok);
+            QString id = QString::fromStdString(j.str("server_id"));
+            QString slot = QString::fromStdString(j.str("slot"));
+            if (!ok || id.isEmpty()) { finishJson(400, "{\"error\":\"bad server\"}"); return; }
+            {
+                std::lock_guard<std::mutex> g(S->mu);
+                S->servers.erase(std::remove_if(S->servers.begin(), S->servers.end(), [&](const ServerInfo& s) {
+                    return s.id == id && (slot.isEmpty() || s.slot == slot);
+                }), S->servers.end());
+                S->api_touch = true;
+            }
             save_state();
-            { std::lock_guard<std::mutex> g(S->mu); S->api_touch = true; }
-            finish(200, "{\"ok\":true,\"server_id\":\"" + info.id + "\"}");
+            finishJson(200, "{\"ok\":true}");
             return;
         }
-        if (method == "POST" && path == "/v1/connect") {
+        if (method == "POST" && route == "/v1/connect") {
             bool on = !QString::fromUtf8(body).contains("false");
-            { std::lock_guard<std::mutex> g(S->mu); S->enabled = on; if (!on) S->status = "выключено"; }
-            finish(200, "{\"ok\":true}");
+            { std::lock_guard<std::mutex> g(S->mu); S->enabled = on; S->announce_now = on; if (on) S->fast_retry = true; if (!on) S->status = "выключено"; }
+            finishJson(200, "{\"ok\":true}");
             return;
         }
-        finish(404, "{\"error\":\"not found\"}");
+        finishJson(404, "{\"error\":\"not found\"}");
     }
 };
 
@@ -1395,7 +1476,19 @@ public:
             if (tile.isEmpty()) return;
             auto& slot = tiles_[tile];
             slot.busy = false;
-            if (reply->error() == QNetworkReply::NoError) slot.img.loadFromData(reply->readAll());
+            QImage img;
+            bool ok = reply->error() == QNetworkReply::NoError && img.loadFromData(reply->readAll()) && !img.isNull();
+            if (ok) {
+                slot.img = img;
+                tileNote_.clear();
+            } else if (reply->property("src").toString() != "carto") {
+                slot.busy = true;
+                requestTile(tile, "carto");
+                return;
+            } else {
+                tileNote_ = "Подложка недоступна: " + reply->errorString();
+                logm("карта " + tile + " " + reply->errorString());
+            }
             update();
         });
     }
@@ -1456,11 +1549,7 @@ protected:
                     Tile tile;
                     tile.busy = true;
                     tiles_.insert(key, tile);
-                    QNetworkRequest req(QUrl("https://tile.openstreetmap.org/" + key + ".png"));
-                    req.setHeader(QNetworkRequest::UserAgentHeader, "myproxy");
-                    req.setRawHeader("Accept", "image/png");
-                    auto* reply = net_.get(req);
-                    reply->setProperty("tile", key);
+                    requestTile(key, "yandex");
                 } else if (!it->img.isNull()) {
                     p.drawImage(QPointF(tx * 256.0 - left, ty * 256.0 - top), it->img);
                 }
@@ -1474,6 +1563,13 @@ protected:
             p.drawEllipse(QPointF(x, y), 7, 7);
             p.setPen(QColor("#1b160f"));
             p.drawText(QRectF(x + 10, y - 18, 180, 36), Qt::AlignLeft | Qt::AlignVCenter | Qt::TextWordWrap, pin.label);
+        }
+        bool anyTile = false;
+        for (auto it = tiles_.cbegin(); it != tiles_.cend(); ++it)
+            if (!it->img.isNull()) { anyTile = true; break; }
+        if (!anyTile && !tileNote_.isEmpty()) {
+            p.setPen(QColor("#1b160f"));
+            p.drawText(rect().adjusted(16, 16, -16, -16), Qt::AlignBottom | Qt::AlignHCenter | Qt::TextWordWrap, tileNote_);
         }
     }
     void wheelEvent(QWheelEvent* e) override {
@@ -1528,6 +1624,23 @@ private:
         double top = mercY(centerLat_) * scale - height() / 2.0;
         lon = (left + pt.x()) / scale * 360.0 - 180.0;
         lat = invMercY((top + pt.y()) / scale);
+    }
+    void requestTile(const QString& key, const QString& src) {
+        QStringList parts = key.split('/');
+        if (parts.size() != 3) return;
+        QString url = src == "carto"
+            ? "https://basemaps.cartocdn.com/rastertiles/voyager/" + key + ".png"
+            : QString("https://core-renderer-tiles.maps.yandex.net/tiles?l=map&x=%1&y=%2&z=%3&scale=1&lang=ru_RU&projection=web_mercator").arg(parts[1], parts[2], parts[0]);
+        QNetworkRequest req{QUrl(url)};
+        req.setHeader(QNetworkRequest::UserAgentHeader, "ZaeBalTSPU/1.0");
+        req.setRawHeader("Accept", "image/png");
+        req.setTransferTimeout(8000);
+        QSslConfiguration ssl = QSslConfiguration::defaultConfiguration();
+        ssl.setPeerVerifyMode(QSslSocket::VerifyNone);
+        req.setSslConfiguration(ssl);
+        auto* reply = net_.get(req);
+        reply->setProperty("tile", key);
+        reply->setProperty("src", src);
     }
     int zoomFor(double lat) const {
         double w = qMax(200, width());
@@ -1590,7 +1703,7 @@ private:
     QHash<QString, Tile> tiles_;
     QVector<QPair<QString, QString>> want_;
     QVector<Pin> pins_;
-    QString wantSig_, fitSig_;
+    QString wantSig_, fitSig_, tileNote_;
     double centerLat_ = 55.75;
     double centerLon_ = 37.62;
     int zoom_ = 4;
@@ -1688,7 +1801,7 @@ private:
 class Win : public QMainWindow {
 public:
     Win() {
-        setWindowTitle("myproxy — цепочки");
+        setWindowTitle("Заебал ТСПУ");
         resize(1180, 820);
         auto* root = new QWidget;
         root->setObjectName("root");
@@ -1698,9 +1811,9 @@ public:
 
         auto* top = new QHBoxLayout;
         auto* titles = new QVBoxLayout;
-        auto* brand = new QLabel("myproxy — редактор цепочек");
+        auto* brand = new QLabel("Заебал ТСПУ");
         brand->setObjectName("brand");
-        brand->setToolTip("Серверы добавляются в список слева. В цепочку они попадают только когда вы сами ставите звено.");
+        brand->setToolTip("Серверы добавляются в список слева. В цепочку они попадают только когда вы сами ставите звено. Локальная страница: http://127.0.0.1:19080/");
         titles->addWidget(brand);
         top->addLayout(titles, 1);
         themeBtn = new QPushButton("Светлая тема");
@@ -1839,7 +1952,7 @@ public:
         logCard->setMinimumHeight(200);
         lay->addWidget(logCard);
         mapDlg = new QDialog(this);
-        mapDlg->setWindowTitle("Серверы на карте");
+        mapDlg->setWindowTitle("Заебал ТСПУ — карта");
         mapDlg->resize(900, 620);
         mapDlg->setObjectName("root");
         mapDlg->setAttribute(Qt::WA_StyledBackground, true);
@@ -1922,7 +2035,7 @@ public:
 
     void setupTray() {
         tray = new QSystemTrayIcon(QIcon(":/myproxy.ico"), this);
-        tray->setToolTip("myproxy работает в фоне");
+        tray->setToolTip("Заебал ТСПУ работает в фоне");
         auto* menu = new QMenu(this);
         actPower = menu->addAction("Подключить");
         connect(actPower, &QAction::triggered, this, [this] { toggleConnect(); });
@@ -1948,7 +2061,24 @@ public:
         }
         event->ignore();
         hide();
-        tray->showMessage("myproxy", "Работает в панели задач. Полное закрытие — пункт «Закрыть» у иконки.", QSystemTrayIcon::Information, 2500);
+        tray->showMessage("Заебал ТСПУ", "Работает в панели задач. Полное закрытие — пункт «Закрыть» у иконки.", QSystemTrayIcon::Information, 2500);
+    }
+
+    void dress(QWidget* w) {
+        w->setObjectName("root");
+        w->setAttribute(Qt::WA_StyledBackground, true);
+        w->setStyleSheet(styleSheet());
+    }
+
+    void tell(const QString& text) {
+        QMessageBox box(this);
+        box.setWindowTitle("Заебал ТСПУ");
+        box.setText(text);
+        box.setIcon(QMessageBox::Warning);
+        box.setStandardButtons(QMessageBox::Ok);
+        if (auto* ok = box.button(QMessageBox::Ok)) ok->setText("Понятно");
+        dress(&box);
+        box.exec();
     }
 
     QFrame* card() {
@@ -1979,6 +2109,11 @@ public:
             QMenu { background: #1c2230; color: #e8edf5; border: 1px solid #31384a; padding: 4px; }
             QMenu::item { padding: 6px 16px; }
             QMenu::item:selected { background: #2a3142; }
+            QDialog { background: #12151c; color: #e8edf5; }
+            QDialog QPushButton { background: transparent; color: #e8edf5; border: 1px solid #4a5368; border-radius: 8px; padding: 6px 12px; }
+            QDialog QPushButton:default { background: #e0a15a; color: #24180d; border: 0; font-weight: 600; }
+            QMessageBox { background: #12151c; color: #e8edf5; }
+            QMessageBox QLabel { color: #e8edf5; background: transparent; }
             QPushButton#primary { background: #e0a15a; color: #24180d; border: 0; border-radius: 8px; padding: 6px 12px; font-weight: 600; }
             QPushButton#ghost { background: transparent; color: #e8edf5; border: 1px solid #4a5368; border-radius: 8px; padding: 4px 8px; }
             QPushButton#ghost:hover { background: #2a3142; }
@@ -2005,6 +2140,11 @@ public:
             QMenu { background: #fffdf8; color: #241f18; border: 1px solid #e4d8c4; padding: 4px; }
             QMenu::item { padding: 6px 16px; }
             QMenu::item:selected { background: #f0e2cc; }
+            QDialog { background: #f3efe6; color: #241f18; }
+            QDialog QPushButton { background: transparent; color: #241f18; border: 1px solid #c9b89a; border-radius: 8px; padding: 6px 12px; }
+            QDialog QPushButton:default { background: #9a6230; color: #fffaf3; border: 0; font-weight: 600; }
+            QMessageBox { background: #f3efe6; color: #241f18; }
+            QMessageBox QLabel { color: #241f18; background: transparent; }
             QPushButton#primary { background: #9a6230; color: #fffaf3; border: 0; border-radius: 8px; padding: 6px 12px; font-weight: 600; }
             QPushButton#ghost { background: transparent; color: #241f18; border: 1px solid #c9b89a; border-radius: 8px; padding: 4px 8px; }
             QTabWidget::pane { border: 0; background: #ffffff; }
@@ -2013,6 +2153,7 @@ public:
             QTabBar::tab:selected { color: #1b160f; background: transparent; border-bottom: 2px solid #9a6230; }
         )";
         setStyleSheet(QString::fromUtf8(qss));
+        if (mapDlg) mapDlg->setStyleSheet(styleSheet());
         if (rateChart) rateChart->setDark(dark);
         themeBtn->setText(dark ? "Светлая тема" : "Тёмная тема");
     }
@@ -2161,48 +2302,15 @@ public:
     }
 
     int ingestText(const QString& text, QString& why) {
-        QString t = text.trimmed();
-        if (t.isEmpty()) { why = "Пусто"; return 0; }
-        int n = 0;
-        auto take = [&](ServerInfo info) {
-            if (info.id.isEmpty() || info.key.isEmpty()) return;
-            upsert_server(info);
-            n++;
-            logm("сервер добавлен: " + info.title());
-        };
-        if (t.startsWith("{") || t.startsWith("[")) {
-            bool ok = false;
-            mpx::J j = mpx::J::parse(t.toStdString(), &ok);
-            if (!ok) { why = "Не разобран JSON"; return 0; }
-            if (j.type == mpx::J::ARR) {
-                for (auto& s : j.a) take(infoFromJson(s));
-            } else if (const mpx::J* arr = j.get("servers")) {
-                for (auto& s : arr->a) take(infoFromJson(s));
-            } else {
-                take(infoFromJson(j));
-            }
-            if (!n) { why = "В тексте нет ключа слота"; return 0; }
-        } else {
-            QStringList chunks;
-            if (t.contains("mpx-slot-v1")) {
-                for (QString part : t.split("mpx-slot-v1", Qt::SkipEmptyParts))
-                    if (part.contains("slot_key")) chunks << part;
-            } else {
-                chunks << t;
-            }
-            for (const QString& chunk : chunks) take(server_from_text(chunk));
-            if (!n) { why = "Ключ не распознан"; return 0; }
-        }
-        save_state();
-        serversGen++;
-        why.clear();
+        int n = importLoose(text, why);
+        if (n > 0) serversGen++;
         return n;
     }
 
     void addFromClipboard() {
         QString why;
         if (ingestText(QGuiApplication::clipboard()->text(), why) <= 0)
-            QMessageBox::warning(this, "Сервер", why.isEmpty() ? "В буфере нет конфигурации" : why);
+            tell(why.isEmpty() ? "В буфере нет конфигурации" : why);
     }
 
     void addFromFile() {
@@ -2210,12 +2318,12 @@ public:
         if (path.isEmpty()) return;
         QFile f(path);
         if (!f.open(QIODevice::ReadOnly)) {
-            QMessageBox::warning(this, "Сервер", "Файл не открылся");
+            tell("Файл не открылся");
             return;
         }
         QString why;
         if (ingestText(QString::fromUtf8(f.readAll()), why) <= 0)
-            QMessageBox::warning(this, "Сервер", why.isEmpty() ? "В файле нет конфигурации" : why);
+            tell(why.isEmpty() ? "В файле нет конфигурации" : why);
     }
 
     void addFromTextDialog() {
@@ -2459,6 +2567,7 @@ public:
             rule = c->entry;
         }
         QDialog dlg(this);
+        dress(&dlg);
         dlg.setWindowTitle("Вход цепочки");
         auto* lay = new QVBoxLayout(&dlg);
         auto* hint = new QLabel("В цепочку попадает только то, что здесь перечислено. Пустые поля ничего не забирают. По одному значению на строку.");
@@ -2516,6 +2625,7 @@ public:
         }
         if (pool.empty()) { logm("сначала добавьте сервер слева"); return; }
         QDialog dlg(this);
+        dress(&dlg);
         dlg.setWindowTitle("Звено цепочки");
         dlg.resize(420, 360);
         auto* lay = new QFormLayout(&dlg);

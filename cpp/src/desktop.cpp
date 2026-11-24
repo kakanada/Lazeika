@@ -37,10 +37,12 @@
 #include <QHostAddress>
 #include <QHostInfo>
 #include <QNetworkProxy>
+#include <QElapsedTimer>
 #include <QPainter>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QSslConfiguration>
 #include <QWheelEvent>
 #include <QtMath>
 #include <cmath>
@@ -828,7 +830,7 @@ public:
         setObjectName(kind);
         setAttribute(Qt::WA_StyledBackground, true);
         setCursor(Qt::PointingHandCursor);
-        setMinimumSize(196, 84);
+        setMinimumSize(148, 64);
         setToolTip("Двойной щелчок — настройки звена");
     }
 protected:
@@ -1234,31 +1236,37 @@ public:
 class ServerMap : public QWidget {
 public:
     explicit ServerMap(QWidget* parent = nullptr) : QWidget(parent) {
-        setMinimumHeight(220);
+        setMinimumHeight(280);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
         setMouseTracking(true);
+        net_.setProxy(QNetworkProxy::NoProxy);
         connect(&net_, &QNetworkAccessManager::finished, this, [this](QNetworkReply* reply) {
             reply->deleteLater();
             QString ip = reply->property("geo").toString();
             if (!ip.isEmpty()) {
                 pending_.remove(ip);
                 QByteArray body = reply->readAll();
-                bool fallback = reply->property("fallback").toBool();
                 auto num = [&](const char* key, double& out) {
                     int p = body.indexOf(key);
                     if (p < 0) return false;
                     p += (int)std::strlen(key);
                     while (p < body.size() && (body[p] == ' ' || body[p] == ':')) p++;
+                    int end = p;
+                    while (end < body.size() && (body[end] == '-' || body[end] == '.' || (body[end] >= '0' && body[end] <= '9'))) end++;
                     bool ok = false;
-                    out = body.mid(p).toDouble(&ok);
-                    return ok;
+                    out = body.mid(p, end - p).toDouble(&ok);
+                    return ok && end > p;
                 };
                 double lat = 0, lon = 0;
+                QString api = reply->property("api").toString();
                 bool parsed = false;
-                if (!fallback && body.contains("\"status\":\"success\"")) parsed = num("\"lat\"", lat) && num("\"lon\"", lon);
-                if (fallback && body.contains("\"success\":true")) parsed = num("\"latitude\"", lat) && num("\"longitude\"", lon);
+                if (api == "ipapi" && body.contains("\"status\":\"success\"")) parsed = num("\"lat\"", lat) && num("\"lon\"", lon);
+                if (api != "ipapi" && body.contains("\"success\":true")) parsed = num("\"latitude\"", lat) && num("\"longitude\"", lon);
                 bool useful = parsed && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180 && !(std::fabs(lat) < 0.5 && std::fabs(lon) < 0.5);
                 if (useful) {
                     geo_.insert(ip, {lat, lon});
+                    failed_.remove(ip);
+                    logm(QString("geo %1 -> %2, %3").arg(ip).arg(lat, 0, 'f', 4).arg(lon, 0, 'f', 4));
                     auto city = [&](const char* key) {
                         int p = body.indexOf(key);
                         if (p < 0) return QString();
@@ -1272,14 +1280,19 @@ public:
                     QString country = city("\"country\"");
                     if (!country.isEmpty()) place = place.isEmpty() ? country : place + ", " + country;
                     if (!place.isEmpty()) places_.insert(ip, place);
-                } else if (!fallback && !geo_.contains(ip)) {
+                } else if (api != "ipapi" && !geo_.contains(ip)) {
+                    logm(QString("geo who fail %1 err=%2 head=%3").arg(ip, reply->errorString(), QString::fromUtf8(body.left(140))));
                     pending_.insert(ip);
-                    QNetworkRequest req(QUrl("https://ipwho.is/" + ip));
+                    QNetworkRequest req(QUrl("http://ip-api.com/json/" + ip + "?fields=status,lat,lon,city,country,query"));
                     req.setHeader(QNetworkRequest::UserAgentHeader, "myproxy");
+                    req.setTransferTimeout(5000);
                     auto* again = net_.get(req);
                     again->setProperty("geo", ip);
-                    again->setProperty("fallback", true);
+                    again->setProperty("api", "ipapi");
                     return;
+                } else {
+                    failed_.insert(ip);
+                    logm(QString("geo fail %1 api=%2 err=%3").arg(ip, api, reply->errorString()));
                 }
                 rebuild();
                 return;
@@ -1295,17 +1308,26 @@ public:
     void setTargets(const QVector<QPair<QString, QString>>& targets) {
         QString sig;
         for (const auto& t : targets) sig += t.first + "=" + t.second + ";";
-        if (sig == wantSig_) return;
+        bool same = sig == wantSig_;
+        if (same && (failed_.isEmpty() || (retry_.isValid() && retry_.elapsed() < 15000))) return;
+        if (!same) failed_.clear();
         wantSig_ = sig;
         want_ = targets;
+        retry_.start();
         for (const auto& t : want_)
             if (!geo_.contains(t.first) && !pending_.contains(t.first)) {
+                failed_.remove(t.first);
                 pending_.insert(t.first);
-                QNetworkRequest req(QUrl("http://ip-api.com/json/" + t.first + "?fields=status,lat,lon,city,country,query"));
+                QNetworkRequest req(QUrl("https://ipwho.is/" + t.first));
                 req.setHeader(QNetworkRequest::UserAgentHeader, "myproxy");
+                req.setTransferTimeout(5000);
+                QSslConfiguration ssl = QSslConfiguration::defaultConfiguration();
+                ssl.setPeerVerifyMode(QSslSocket::VerifyNone);
+                req.setSslConfiguration(ssl);
                 auto* reply = net_.get(req);
                 reply->setProperty("geo", t.first);
-                reply->setProperty("fallback", false);
+                reply->setProperty("api", "who");
+                logm("geo запрос " + t.first);
             }
         rebuild();
     }
@@ -1317,7 +1339,7 @@ protected:
         if (pins_.isEmpty()) {
             p.setPen(QColor("#5e574c"));
             p.drawText(rect().adjusted(16, 16, -16, -16), Qt::AlignCenter | Qt::TextWordWrap,
-                       want_.isEmpty() ? "Нет активных серверов" : "Определяю, где стоят серверы…");
+                       want_.isEmpty() ? "Нет активных серверов" : (failed_.isEmpty() ? "Определяю, где стоят серверы…" : "Не удалось узнать координаты IP. Повтор через несколько секунд."));
             return;
         }
         const int z = zoom_;
@@ -1469,6 +1491,8 @@ private:
     QHash<QString, QPair<double, double>> geo_;
     QHash<QString, QString> places_;
     QSet<QString> pending_;
+    QSet<QString> failed_;
+    QElapsedTimer retry_;
     QHash<QString, Tile> tiles_;
     QVector<QPair<QString, QString>> want_;
     QVector<Pin> pins_;
@@ -1488,18 +1512,15 @@ public:
         auto* root = new QWidget;
         root->setObjectName("root");
         auto* lay = new QVBoxLayout(root);
-        lay->setContentsMargins(22, 18, 22, 18);
-        lay->setSpacing(12);
+        lay->setContentsMargins(10, 8, 10, 8);
+        lay->setSpacing(8);
 
         auto* top = new QHBoxLayout;
         auto* titles = new QVBoxLayout;
         auto* brand = new QLabel("myproxy — редактор цепочек");
         brand->setObjectName("brand");
-        auto* hint = new QLabel("Сначала добавьте серверы. Сами они в цепочку не попадают: цепочку вы собираете справа, слева направо.");
-        hint->setObjectName("muted");
-        hint->setWordWrap(true);
+        brand->setToolTip("Серверы добавляются в список слева. В цепочку они попадают только когда вы сами ставите звено.");
         titles->addWidget(brand);
-        titles->addWidget(hint);
         top->addLayout(titles, 1);
         themeBtn = new QPushButton("Светлая тема");
         themeBtn->setObjectName("ghost");
@@ -1513,12 +1534,13 @@ public:
 
         auto* statusCard = card();
         auto* statusLay = new QVBoxLayout(statusCard);
-        statusLay->setContentsMargins(16, 12, 16, 12);
+        statusLay->setContentsMargins(10, 8, 10, 8);
+        statusLay->setSpacing(2);
         state = new QLabel("выключено");
         state->setObjectName("statusIdle");
         serverLine = new QLabel("Серверы слева, цепочки справа.");
         serverLine->setObjectName("muted");
-        serverLine->setWordWrap(true);
+        serverLine->setWordWrap(false);
         statusLay->addWidget(state);
         statusLay->addWidget(serverLine);
 
@@ -1527,18 +1549,17 @@ public:
         left->addWidget(statusCard);
         auto* serverCard = card();
         auto* serverLay = new QVBoxLayout(serverCard);
-        serverLay->setContentsMargins(14, 12, 14, 12);
+        serverLay->setContentsMargins(10, 8, 10, 8);
+        serverLay->setSpacing(6);
         auto* serverTitle = new QLabel("Серверы");
         serverTitle->setObjectName("cardTitle");
-        auto* serverHint = new QLabel("Список узлов, с которых можно собирать звенья. Добавление сюда цепочку не меняет.");
-        serverHint->setObjectName("muted");
-        serverHint->setWordWrap(true);
+        serverTitle->setToolTip("Список узлов, из которых собираются звенья. Добавление сюда цепочку не меняет.");
         servers = new QListWidget;
         servers->setObjectName("field");
         import = new QPlainTextEdit;
         import->setObjectName("field");
         import->setPlaceholderText("Ключ mpx-slot-v1 с портала узла");
-        import->setFixedHeight(88);
+        import->setFixedHeight(46);
         auto* imp = new QPushButton("Добавить сервер");
         imp->setObjectName("ghost");
         imp->setToolTip("Прочитать ключ слота из поля выше и добавить сервер в список. Сам по себе он в цепочку не встаёт.");
@@ -1546,10 +1567,12 @@ public:
         drop->setObjectName("ghost");
         drop->setToolTip("Убрать выбранный сервер из списка. Звенья, где он уже стоит, остаются, пока вы их не поменяете.");
         serverLay->addWidget(serverTitle);
-        serverLay->addWidget(serverHint);
         serverLay->addWidget(servers, 1);
         serverLay->addWidget(import);
         auto* serverBtns = new QHBoxLayout;
+        serverBtns->setSpacing(6);
+        imp->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        drop->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         serverBtns->addWidget(imp);
         serverBtns->addWidget(drop);
         serverLay->addLayout(serverBtns);
@@ -1558,7 +1581,8 @@ public:
 
         auto* chainCard = card();
         auto* chainOuter = new QVBoxLayout(chainCard);
-        chainOuter->setContentsMargins(14, 12, 14, 12);
+        chainOuter->setContentsMargins(10, 8, 10, 8);
+        chainOuter->setSpacing(6);
         auto* chainHead = new QHBoxLayout;
         auto* chainTitle = new QLabel("Цепочки");
         chainTitle->setObjectName("cardTitle");
@@ -1568,9 +1592,7 @@ public:
         chainHead->addWidget(chainTitle);
         chainHead->addStretch(1);
         chainHead->addWidget(addChain);
-        auto* chainHint = new QLabel("Цепочки стоят одна под другой. Внутри каждой ход слева направо: вход, затем звенья. Верхняя проверяется первой. Двойной щелчок по звену открывает его настройки.");
-        chainHint->setObjectName("muted");
-        chainHint->setWordWrap(true);
+        chainTitle->setToolTip("Цепочки одна под другой. Внутри ход слева направо. Верхняя проверяется первой. Двойной щелчок по звену открывает настройки.");
         auto* scroll = new QScrollArea;
         scroll->setWidgetResizable(true);
         scroll->setFrameShape(QFrame::NoFrame);
@@ -1580,14 +1602,14 @@ public:
         chainLay->setSpacing(10);
         scroll->setWidget(chainHost);
         chainOuter->addLayout(chainHead);
-        chainOuter->addWidget(chainHint);
         chainOuter->addWidget(scroll, 1);
         body->addWidget(chainCard, 5);
-        lay->addLayout(body, 1);
+        lay->addLayout(body, 2);
 
         auto* opt = card();
         auto* optLay = new QHBoxLayout(opt);
-        optLay->setContentsMargins(14, 10, 14, 10);
+        optLay->setContentsMargins(10, 6, 10, 6);
+        optLay->setSpacing(8);
         peer = new QLineEdit("18443");
         peer->setObjectName("field");
         peer->setMaximumWidth(100);
@@ -1612,7 +1634,8 @@ public:
 
         auto* logCard = card();
         auto* logLay = new QVBoxLayout(logCard);
-        logLay->setContentsMargins(14, 10, 14, 10);
+        logLay->setContentsMargins(10, 8, 10, 8);
+        logLay->setSpacing(4);
         auto* logTitle = new QLabel("Журнал");
         logTitle->setObjectName("cardTitle");
         logBox = new QPlainTextEdit;
@@ -1624,7 +1647,8 @@ public:
         bottom->addWidget(logCard, 1);
         auto* mapCard = card();
         auto* mapLay = new QVBoxLayout(mapCard);
-        mapLay->setContentsMargins(14, 10, 14, 10);
+        mapLay->setContentsMargins(10, 8, 10, 8);
+        mapLay->setSpacing(4);
         auto* mapTitle = new QLabel("Серверы на карте");
         mapTitle->setObjectName("cardTitle");
         serverMap = new ServerMap;
@@ -1634,7 +1658,7 @@ public:
         bottom->addWidget(mapCard, 1);
         bottom->setStretch(0, 1);
         bottom->setStretch(1, 1);
-        lay->addLayout(bottom);
+        lay->addLayout(bottom, 3);
 
         setCentralWidget(root);
         QFile themeFile(dataDir() + "/theme.txt");
@@ -1703,9 +1727,9 @@ public:
             QFrame#card { background: #1c2230; border: 1px solid #31384a; border-radius: 14px; }
             QFrame#entry { background: #2c261c; border: 1px solid #8a6a3b; border-radius: 12px; }
             QFrame#hop { background: #243044; border: 1px solid #3d516c; border-radius: 12px; }
-            QLineEdit, QPlainTextEdit, QListWidget, QComboBox, QSpinBox { background: #10141c; color: #f2f5f8; border: 1px solid #3a4256; border-radius: 10px; padding: 6px; }
-            QPushButton#primary { background: #e0a15a; color: #24180d; border: 0; border-radius: 10px; padding: 10px 16px; font-weight: 600; }
-            QPushButton#ghost { background: transparent; color: #e8edf5; border: 1px solid #4a5368; border-radius: 10px; padding: 8px 12px; }
+            QLineEdit, QPlainTextEdit, QListWidget, QComboBox, QSpinBox { background: #10141c; color: #f2f5f8; border: 1px solid #3a4256; border-radius: 8px; padding: 4px 6px; }
+            QPushButton#primary { background: #e0a15a; color: #24180d; border: 0; border-radius: 8px; padding: 6px 12px; font-weight: 600; }
+            QPushButton#ghost { background: transparent; color: #e8edf5; border: 1px solid #4a5368; border-radius: 8px; padding: 4px 8px; }
             QPushButton#ghost:hover { background: #2a3142; }
         )" : R"(
             QWidget#root, QMainWindow, QScrollArea, QScrollArea > QWidget > QWidget { background: #f3efe6; color: #241f18; font: 14px "Segoe UI"; }
@@ -1719,9 +1743,9 @@ public:
             QFrame#card { background: #fffdf8; border: 1px solid #e4d8c4; border-radius: 14px; }
             QFrame#entry { background: #fff6e8; border: 1px solid #c4924e; border-radius: 12px; }
             QFrame#hop { background: #f7f4ee; border: 1px solid #d5cbbd; border-radius: 12px; }
-            QLineEdit, QPlainTextEdit, QListWidget, QComboBox, QSpinBox { background: #ffffff; color: #1b160f; border: 1px solid #d9cbb6; border-radius: 10px; padding: 6px; }
-            QPushButton#primary { background: #9a6230; color: #fffaf3; border: 0; border-radius: 10px; padding: 10px 16px; font-weight: 600; }
-            QPushButton#ghost { background: transparent; color: #241f18; border: 1px solid #c9b89a; border-radius: 10px; padding: 8px 12px; }
+            QLineEdit, QPlainTextEdit, QListWidget, QComboBox, QSpinBox { background: #ffffff; color: #1b160f; border: 1px solid #d9cbb6; border-radius: 8px; padding: 4px 6px; }
+            QPushButton#primary { background: #9a6230; color: #fffaf3; border: 0; border-radius: 8px; padding: 6px 12px; font-weight: 600; }
+            QPushButton#ghost { background: transparent; color: #241f18; border: 1px solid #c9b89a; border-radius: 8px; padding: 4px 8px; }
         )";
         setStyleSheet(QString::fromUtf8(qss));
         themeBtn->setText(dark ? "Светлая тема" : "Тёмная тема");
@@ -2118,9 +2142,10 @@ public:
         for (const auto& cfg : chains) {
             auto* row = card();
             auto* v = new QVBoxLayout(row);
-            v->setContentsMargins(12, 10, 12, 10);
+            v->setContentsMargins(8, 6, 8, 6);
+            v->setSpacing(4);
             auto* head = new QHBoxLayout;
-            head->setSpacing(16);
+            head->setSpacing(8);
             auto* mark = new Mark;
             mark->kind = cfg.face;
             mark->setObjectName(QString("mark%1").arg(cfg.uid));
@@ -2136,6 +2161,7 @@ public:
             idLab->setFont(mono);
             idLab->setObjectName(QString("id%1").arg(cfg.uid));
             idLab->setTextInteractionFlags(Qt::TextSelectableByMouse);
+            idLab->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
             auto* ageLab = new QLabel("0 с");
             ageLab->setFont(mono);
             ageLab->setObjectName(QString("age%1").arg(cfg.uid));
@@ -2143,18 +2169,23 @@ public:
             st->setObjectName(QString("st%1").arg(cfg.uid));
             auto* renew = new QPushButton("Пересоздать");
             renew->setObjectName("ghost");
+            renew->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
             renew->setToolTip("Сразу объявить новую цепочку. Пока она не поднимется, трафик идёт по прежней.");
             auto* del = new QPushButton("Удалить");
             del->setObjectName("ghost");
+            del->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
             del->setToolTip("Удалить эту цепочку из клиента.");
             head->addWidget(mark);
             head->addWidget(name, 1);
-            head->addWidget(idLab);
             head->addWidget(ageLab);
             head->addWidget(st);
             head->addWidget(renew);
             head->addWidget(del);
+            auto* idRow = new QHBoxLayout;
+            idRow->setContentsMargins(30, 0, 0, 0);
+            idRow->addWidget(idLab, 1);
             v->addLayout(head);
+            v->addLayout(idRow);
             auto* hops = new QHBoxLayout;
             auto* entry = new Chip("entry");
             auto* el = new QVBoxLayout(entry);

@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8"/>
+  <title>myproxy</title>
+  <style>
+    :root { --bg:#0e1116; --panel:#171c24; --line:#2c3542; --text:#e7edf4; --muted:#93a0ae; --acc:#d6a15a; --ok:#7dcea0; --bad:#e06c6c; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--text); font:14px/1.4 "Segoe UI", sans-serif; }
+    header { display:flex; justify-content:space-between; align-items:center; padding:14px 18px; border-bottom:1px solid var(--line); }
+    .pill { padding:4px 10px; border-radius:99px; background:#243041; }
+    .pill.on { background:#1d3a2c; color:var(--ok); }
+    .pill.bad { background:#3a2224; color:#f0b4b4; }
+    button { background:var(--acc); color:#1a140c; border:0; border-radius:8px; padding:8px 12px; cursor:pointer; }
+    button.ghost { background:transparent; color:var(--text); border:1px solid var(--line); }
+    main { display:grid; grid-template-columns:1fr 1fr; gap:14px; padding:14px 18px 24px; }
+    section { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:14px; }
+    section.wide { grid-column:1 / -1; }
+    textarea, input, select { width:100%; background:#10151c; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px; }
+    textarea { min-height:90px; font-family:Consolas, monospace; font-size:12px; }
+    pre { max-height:220px; overflow:auto; background:#10151c; padding:10px; border-radius:8px; font-size:12px; }
+    .muted { color:var(--muted); }
+    ul { list-style:none; padding:0; margin:8px 0; }
+    li { display:flex; justify-content:space-between; gap:8px; padding:6px 0; border-bottom:1px solid var(--line); }
+    h2 { margin:0 0 8px; font-size:16px; }
+  </style>
+</head>
+<body>
+<header>
+  <div>
+    <b>myproxy</b>
+    <span id="state" class="pill">нет связи</span>
+  </div>
+  <div>
+    <button id="toggle" onclick="toggle()">Подключить</button>
+  </div>
+</header>
+<main>
+  <section>
+    <h2>Серверы</h2>
+    <p class="muted">Вставьте ключ слота или JSON из кабинета и импортируйте.</p>
+    <textarea id="blob" placeholder="mpx-slot-v1 или JSON-конфиг"></textarea>
+    <p><button onclick="doImport()">Импорт</button></p>
+    <ul id="servers"></ul>
+  </section>
+  <section>
+    <h2>Цепочка</h2>
+    <label class="muted">Активная</label>
+    <input id="active" />
+    <ul id="hops"></ul>
+    <div>
+      <select id="addhop"></select>
+      <button class="ghost" onclick="addHop()">Добавить хоп</button>
+    </div>
+    <label class="muted">Обход упавшего узла</label>
+    <select id="skip_mode">
+      <option value="auto">авто</option>
+      <option value="on">включён</option>
+      <option value="off">выключен</option>
+    </select>
+    <label class="muted">Подряд не больше N</label>
+    <input id="max_n" type="number" min="0" value="1"/>
+    <label class="muted">За жизнь цепочки не больше M</label>
+    <input id="max_m" type="number" min="0" value="2"/>
+    <label class="muted">Переобъявлять, сек</label>
+    <input id="re" type="number" min="15" value="60"/>
+    <label class="muted">Порт узла</label>
+    <input id="peer" value="443"/>
+    <label class="muted">SOCKS</label>
+    <input id="socks" value="127.0.0.1:1080"/>
+    <p><button class="ghost" onclick="saveCfg()">Сохранить</button></p>
+  </section>
+  <section class="wide">
+    <h2>Журнал</h2>
+    <pre id="log"></pre>
+  </section>
+</main>
+<script>
+let cfg = {servers:[], chains:[{name:"default", hops:[], skip_mode:"auto", max_skip_n:1, max_skip_m:2}], active:"default"};
+let status = {};
+async function api(path, opt) {
+  const r = await fetch(path, opt);
+  if (!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+function chain() {
+  return (cfg.chains||[]).find(c => c.name === cfg.active) || (cfg.chains||[])[0] || {name:"default", hops:[], skip_mode:"auto", max_skip_n:1, max_skip_m:2};
+}
+function render() {
+  const st = document.getElementById("state");
+  if (status.connected && status.degraded) { st.textContent = "деградация"; st.className = "pill bad"; }
+  else if (status.connected) { st.textContent = "подключено"; st.className = "pill on"; }
+  else if (status.enabled) { st.textContent = "подключение…"; st.className = "pill"; }
+  else { st.textContent = "выключено"; st.className = "pill"; }
+  document.getElementById("toggle").textContent = status.enabled ? "Отключить" : "Подключить";
+  servers.innerHTML = (cfg.servers||[]).map(s => `<li><span>${s.server_id}<div class="muted">${(s.domains||[]).join(", ")} · ${s.slot_public||""}</div></span></li>`).join("") || `<li class="muted">Серверов нет</li>`;
+  const c = chain();
+  active.value = cfg.active || c.name || "default";
+  hops.innerHTML = (c.hops||[]).map((h,i) => `<li><span>${h}</span><span>
+    <button class="ghost" onclick="move(${i},-1)">↑</button>
+    <button class="ghost" onclick="move(${i},1)">↓</button>
+    <button class="ghost" onclick="delHop(${i})">×</button></span></li>`).join("") || `<li class="muted">Цепочка пустая</li>`;
+  addhop.innerHTML = (cfg.servers||[]).map(s => `<option value="${s.server_id}">${s.server_id}</option>`).join("");
+  skip_mode.value = c.skip_mode || "auto";
+  max_n.value = c.max_skip_n ?? 1;
+  max_m.value = c.max_skip_m ?? 2;
+  re.value = cfg.reannounce_sec || 60;
+  peer.value = cfg.peer_port || "443";
+  socks.value = cfg.socks || "127.0.0.1:1080";
+}
+async function pull() {
+  const data = await api("/v1/status");
+  status = data.status || {};
+  cfg = data.config || cfg;
+  log.textContent = (data.log||[]).map(e => `${String(e.t).replace("T"," ").slice(0,19)} [${e.level}] ${e.msg}`).join("\n");
+  render();
+}
+async function saveCfg() {
+  const c = chain();
+  c.name = active.value || "default";
+  c.skip_mode = skip_mode.value;
+  c.max_skip_n = Number(max_n.value);
+  c.max_skip_m = Number(max_m.value);
+  cfg.active = c.name;
+  cfg.chains = [c];
+  cfg.reannounce_sec = Number(re.value);
+  cfg.peer_port = peer.value;
+  cfg.socks = socks.value;
+  cfg.insecure_tls = true;
+  await api("/v1/config", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(cfg)});
+  await pull();
+}
+async function doImport() {
+  await api("/v1/import", {method:"POST", body: blob.value});
+  blob.value = "";
+  await pull();
+}
+function addHop() {
+  const c = chain();
+  c.hops = c.hops || [];
+  if (addhop.value) c.hops.push(addhop.value);
+  render();
+}
+function move(i, d) {
+  const c = chain();
+  const j = i + d;
+  if (j < 0 || j >= c.hops.length) return;
+  [c.hops[i], c.hops[j]] = [c.hops[j], c.hops[i]];
+  render();
+}
+function delHop(i) { chain().hops.splice(i, 1); render(); }
+async function toggle() {
+  await saveCfg();
+  await api("/v1/session", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({enabled: !status.enabled})});
+  await pull();
+}
+pull();
+setInterval(async () => {
+  try {
+    const data = await api("/v1/status");
+    status = data.status || {};
+    log.textContent = (data.log||[]).map(e => `${String(e.t).replace("T"," ").slice(0,19)} [${e.level}] ${e.msg}`).join("\n");
+    const st = document.getElementById("state");
+    if (status.connected && status.degraded) { st.textContent = "деградация"; st.className = "pill bad"; }
+    else if (status.connected) { st.textContent = "подключено"; st.className = "pill on"; }
+    else if (status.enabled) { st.textContent = "подключение…"; st.className = "pill"; }
+    else { st.textContent = "выключено"; st.className = "pill"; }
+    document.getElementById("toggle").textContent = status.enabled ? "Отключить" : "Подключить";
+  } catch (e) {}
+}, 2000);
+</script>
+</body>
+</html>

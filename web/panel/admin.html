@@ -1,88 +1,257 @@
 <!DOCTYPE html>
-<html>
+<html lang="ru">
 <head>
   <meta charset="utf-8"/>
-  <title>Node admin</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>myproxy — админ</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231a140c'/%3E%3Ccircle cx='8' cy='16' r='3' fill='%23e0a15a'/%3E%3Ccircle cx='16' cy='9' r='3' fill='%23e0a15a'/%3E%3Ccircle cx='24' cy='16' r='3' fill='%23f4efe6'/%3E%3Cpath d='M11 14.2 13.4 11.2M18.6 11.2 21 14.2' stroke='%23e0a15a' stroke-width='1.7' fill='none' stroke-linecap='round'/%3E%3C/svg%3E"/>
   <style>
-    body{font-family:system-ui,sans-serif;margin:0;background:#111;color:#eee}
-    main{max-width:860px;margin:40px auto;padding:0 16px}
-    input,button,textarea{padding:8px;margin:4px 0;width:100%;background:#1b1b1b;color:#eee;border:1px solid #333}
-    button{cursor:pointer;background:#2d6cdf;border:0;width:auto;padding:8px 16px}
-    table{width:100%;border-collapse:collapse} td,th{border-bottom:1px solid #333;padding:6px;text-align:left}
-    .card{background:#1a1a1a;padding:16px;margin:16px 0;border-radius:8px}
+    :root { --bg:#0e1116; --panel:#171c24; --line:#2c3542; --text:#e7edf4; --muted:#93a0ae; --acc:#d6a15a; --acc-ink:#1a140c; --bad:#e06c6c; --ok:#7dcea0; --field:#10151c; --nav:#12171e; --on:#243041; --pill:#243041; }
+    html[data-theme="light"] { --bg:#f3efe6; --panel:#fffdf8; --line:#e4d8c4; --text:#241f18; --muted:#5e574c; --acc:#9a6230; --acc-ink:#fffaf3; --bad:#9d2c2c; --ok:#1d6b3a; --field:#ffffff; --nav:#f7f1e6; --on:#f0e2cc; --pill:#f3e6d4; }
+    * { box-sizing: border-box; }
+    body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 "Segoe UI", sans-serif; }
+    button, input, textarea, select { font:inherit; color:inherit; }
+    button { background:var(--acc); color:var(--acc-ink); border:0; border-radius:8px; padding:8px 14px; cursor:pointer; }
+    button.ghost { background:transparent; color:var(--text); border:1px solid var(--line); }
+    input, textarea, select { width:100%; background:var(--field); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+    input[type="checkbox"] { width:auto; padding:0; }
+    label { display:block; color:var(--muted); font-size:12px; margin:10px 0 4px; }
+    label:has(input[type="checkbox"]) { display:flex; align-items:center; gap:8px; color:var(--text); font-size:14px; margin:8px 0; }
+    .login { max-width:380px; margin:12vh auto; background:var(--panel); padding:28px; border-radius:16px; border:1px solid var(--line); }
+    .shell { display:grid; grid-template-columns:220px 1fr; min-height:100vh; }
+    nav { border-right:1px solid var(--line); padding:22px 14px; background:var(--nav); }
+    nav b { display:block; letter-spacing:.08em; font-size:12px; color:var(--acc); margin-bottom:18px; }
+    nav button { display:block; width:100%; text-align:left; margin:4px 0; background:transparent; color:var(--text); }
+    nav button.on { background:var(--on); }
+    main { padding:28px 32px 48px; max-width:980px; }
+    .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:16px 18px; margin:0 0 16px; }
+    .row { display:flex; gap:12px; align-items:end; }
+    .row > * { flex:1; }
+    table { width:100%; border-collapse:collapse; }
+    td, th { text-align:left; padding:8px 6px; border-bottom:1px solid var(--line); vertical-align:top; }
+    pre { white-space:pre-wrap; background:var(--field); color:var(--text); padding:10px; border-radius:8px; font-size:12px; }
+    .muted { color:var(--muted); }
+    .err { color:var(--bad); }
+    .pill { display:inline-block; padding:2px 8px; border-radius:99px; background:var(--pill); font-size:12px; }
+    .pill.bad { background:#3a2224; color:#f0b4b4; }
+    .checks label { display:flex; gap:8px; align-items:center; color:var(--text); font-size:14px; }
+    h1 { font-size:22px; margin:0 0 14px; }
+    .hidden { display:none; }
   </style>
 </head>
 <body>
-<main>
-  <h1>Admin</h1>
-  <div id="login" class="card">
-    <input id="pass" type="password" placeholder="admin password"/>
-    <button onclick="login()">Sign in</button>
-    <p id="err"></p>
+  <div id="login" class="login">
+    <h1>Админ узла</h1>
+    <label>Пароль</label>
+    <input id="pass" type="password" autocomplete="current-password"/>
+    <p><button onclick="doLogin()">Войти</button></p>
+    <p id="err" class="err"></p>
   </div>
-  <div id="app" hidden>
-    <div class="card">
-      <h3>Settings</h3>
-      <label>Display name</label><input id="display_name"/>
-      <label>Domains (comma)</label><input id="domains"/>
-      <label>IPs (comma)</label><input id="ips"/>
-      <label>Profiles</label><input id="profiles"/>
-      <label><input type="checkbox" id="allow_relay"/> allow relay</label>
-      <label><input type="checkbox" id="allow_exit"/> allow exit</label>
-      <button onclick="saveSettings()">Save</button>
-    </div>
-    <div class="card">
-      <h3>New client</h3>
-      <input id="cuser" placeholder="username"/>
-      <input id="cpass" placeholder="password"/>
-      <input id="cnote" placeholder="note"/>
-      <input id="cslots" type="number" value="2"/>
-      <button onclick="createClient()">Create + issue slots</button>
-      <pre id="newkeys"></pre>
-    </div>
-    <div class="card">
-      <h3>Clients</h3>
-      <div id="clients"></div>
-    </div>
-    <div class="card">
-      <h3>Active chains</h3>
-      <pre id="chains"></pre>
-    </div>
+  <div id="app" class="shell hidden">
+    <nav>
+      <b>MYPROXY</b>
+      <button class="ghost" id="theme" type="button" onclick="toggleTheme()">Светлая тема</button>
+      <button class="on" data-tab="dash" onclick="tab('dash')">Обзор</button>
+      <button data-tab="node" onclick="tab('node')">Узел</button>
+      <button data-tab="clients" onclick="tab('clients')">Клиенты</button>
+      <button data-tab="chains" onclick="tab('chains')">Цепочки</button>
+      <button data-tab="log" onclick="tab('log')">Журнал</button>
+    </nav>
+    <main>
+      <section id="tab-dash">
+        <h1>Обзор</h1>
+        <div class="card" id="dash"><p class="muted">загрузка…</p></div>
+      </section>
+      <section id="tab-node" class="hidden">
+        <h1>Узел</h1>
+        <div class="card">
+          <div class="muted">server id</div>
+          <div id="server_id"></div>
+          <label>Имя</label><input id="display_name"/>
+          <label>Домены через запятую</label><input id="domains"/>
+          <label>IP через запятую</label><input id="ips"/>
+          <label>Публичный порт</label><input id="public_port"/>
+          <div class="checks">
+            <label><input type="checkbox" id="p_http2_site"/> http2_site — страницы и скрипты сайта</label>
+            <label><input type="checkbox" id="p_background_sync"/> background_sync — фоновая синхронизация</label>
+            <label><input type="checkbox" id="p_video"/> video — ровные крупные пакеты, как сегменты видео</label>
+            <label><input type="checkbox" id="p_api_chat"/> api_chat — короткие частые запросы</label>
+            <label><input type="checkbox" id="p_http3_site"/> http3_site — сохраняется в настройках, QUIC этот узел не поднимает</label>
+          </div>
+          <p class="muted">При каждом объявлении узел берёт следующий отмеченный профиль по кругу (кроме http3_site). Цепочки собирает клиент, здесь они только видны.</p>
+          <label><input type="checkbox" id="allow_relay"/> может быть промежуточным</label>
+          <label><input type="checkbox" id="allow_exit"/> может быть выходным</label>
+          <p><button onclick="saveSettings()">Сохранить</button> <span id="saved" class="muted"></span></p>
+        </div>
+        <div class="card">
+          <h3>Пароль администратора</h3>
+          <p class="muted">Хранится только как PBKDF2-HMAC-SHA256. Открытая копия на диск не пишется.</p>
+          <label>Текущий пароль</label><input id="oldp" type="password"/>
+          <label>Новый пароль</label><input id="newp" type="password"/>
+          <p><button onclick="changePass()">Сменить пароль</button> <span id="passmsg" class="muted"></span></p>
+        </div>
+      </section>
+      <section id="tab-clients" class="hidden">
+        <h1>Клиенты и слоты</h1>
+        <div class="card">
+          <div class="row">
+            <div><label>Логин</label><input id="cuser"/></div>
+            <div><label>Пароль</label><input id="cpass"/></div>
+            <div><label>Заметка</label><input id="cnote"/></div>
+            <div><label>Слотов</label><input id="cslots" type="number" value="1" min="1"/></div>
+          </div>
+          <p><button onclick="createClient()">Создать и выдать ключи</button></p>
+          <pre id="newkeys" class="hidden"></pre>
+        </div>
+        <div id="clients"></div>
+      </section>
+      <section id="tab-chains" class="hidden">
+        <h1>Объявленные клиентами</h1>
+        <p class="muted">Сервер не строит цепочки. Здесь видно то, что клиенты уже объявили на этом узле.</p>
+        <div class="card"><table id="chains"><tbody></tbody></table></div>
+      </section>
+      <section id="tab-log" class="hidden">
+        <h1>Журнал</h1>
+        <div class="card"><pre id="log"></pre></div>
+      </section>
+    </main>
   </div>
-</main>
 <script>
-async function api(path, opt){
-  const r = await fetch(path, Object.assign({credentials:'include'}, opt||{}));
-  if(!r.ok) throw new Error(await r.text());
-  return r.json();
+const profiles = ["http2_site","background_sync","video","api_chat","http3_site"];
+async function api(path, opt) {
+  const r = await fetch(path, Object.assign({credentials:"include"}, opt||{}));
+  if (!r.ok) throw new Error(await r.text());
+  const t = await r.text();
+  return t ? JSON.parse(t) : null;
 }
-async function login(){
+function tab(name) {
+  localStorage.setItem("mpx-tab", name);
+  document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b.dataset.tab===name));
+  ["dash","node","clients","chains","log"].forEach(n => document.getElementById("tab-"+n).classList.toggle("hidden", n!==name));
+  if (name==="dash" || name==="chains" || name==="log" || name==="clients" || name==="node") refresh();
+}
+async function doLogin() {
   try {
-    await api('/admin/api/login', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({password: pass.value})});
-    login.style.display='none'; app.hidden=false; refresh();
-  } catch(e){ err.textContent=e.message; }
+    await api("/admin/api/login", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({password: document.getElementById("pass").value})});
+    document.getElementById("login").classList.add("hidden");
+    document.getElementById("app").classList.remove("hidden");
+    tab(localStorage.getItem("mpx-tab") || "dash");
+  } catch (e) { document.getElementById("err").textContent = e.message || "Неверный пароль"; }
 }
-async function refresh(){
-  const s = await api('/admin/api/settings');
-  display_name.value=s.display_name||''; domains.value=s.domains||''; ips.value=s.ips||'';
-  profiles.value=s.profiles||''; allow_relay.checked=!!s.allow_relay; allow_exit.checked=!!s.allow_exit;
-  const cs = await api('/admin/api/clients');
-  clients.innerHTML = '<table><tr><th>id</th><th>user</th><th>note</th></tr>'+cs.map(c=>`<tr><td>${c.id}</td><td>${c.username}</td><td>${c.note||''}</td></tr>`).join('')+'</table>';
-  chains.textContent = JSON.stringify(await api('/admin/api/chains'), null, 2);
+async function boot() {
+  try {
+    await api("/admin/api/settings");
+    document.getElementById("login").classList.add("hidden");
+    document.getElementById("app").classList.remove("hidden");
+    tab(localStorage.getItem("mpx-tab") || "dash");
+  } catch (e) {}
 }
-async function saveSettings(){
-  await api('/admin/api/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({
-    display_name: display_name.value, domains: domains.value, ips: ips.value, profiles: profiles.value,
-    allow_relay: allow_relay.checked, allow_exit: allow_exit.checked
+boot();
+function kb(n){ if(!n) return "0"; if(n>1024*1024) return (n/1024/1024).toFixed(1)+" ГБ"; if(n>1024) return (n/1024).toFixed(0)+" МБ"; return n+" КБ"; }
+async function refresh() {
+  try {
+    const d = await api("/admin/api/dashboard");
+    const mem = d.mem_total_kb ? Math.round(100*(d.mem_used_kb/d.mem_total_kb)) : 0;
+    const disk = d.disk_total ? Math.round(100*(d.disk_used/d.disk_total)) : 0;
+    const chains = (d.chains||[]).map(c => `<tr><td>${esc((c.id||"").slice(0,12))}</td><td>${c.exit?"выход":"транзит"}</td><td>${esc(c.profile||"")}</td><td>${esc(c.next||"—")}</td></tr>`).join("");
+    document.getElementById("dash").innerHTML = `<div class="muted">server id ${esc(d.server_id||"")}</div>
+      <p>${esc(d.display_name||"")} · ${esc(d.domains||"")} · ${esc(d.ips||"")} · порт ${esc(d.public_port||"")}</p>
+      <p>ЦП ${Math.max(0, Math.round(d.cpu||0))}% · ОЗУ ${mem}% (${kb(d.mem_used_kb)} из ${kb(d.mem_total_kb)}) · диск ${disk}% (${kb(Math.round((d.disk_used||0)/1024))} из ${kb(Math.round((d.disk_total||0)/1024))})</p>
+      <table><tr><th>цепочка</th><th>роль</th><th>профиль</th><th>дальше</th></tr>${chains || `<tr><td class="muted">нет активных</td></tr>`}</table>`;
+  } catch (e) {}
+  const editingNode = document.activeElement && document.activeElement.closest && document.activeElement.closest("#tab-node");
+  const s = await api("/admin/api/settings");
+  server_id.textContent = s.server_id || "";
+  if (!editingNode) {
+    display_name.value = s.display_name || "";
+    domains.value = s.domains || "";
+    ips.value = s.ips || "";
+    public_port.value = s.public_port || "443";
+    allow_relay.checked = !!s.allow_relay;
+    allow_exit.checked = !!s.allow_exit;
+    const on = new Set((s.profiles||"").split(",").map(x => x.trim()));
+    profiles.forEach(p => { const el = document.getElementById("p_"+p); if (el) el.checked = on.has(p); });
+  }
+  const editingClients = document.activeElement && document.activeElement.closest && document.activeElement.closest("#clients");
+  const cs = editingClients ? null : (await api("/admin/api/clients") || []);
+  if (cs) {
+  clients.innerHTML = cs.map(c => `<div class="card"><b>${esc(c.username)}</b> <span class="muted">${esc(c.note||"")}</span>
+    <p><button class="ghost" onclick="deleteClient(${c.id}, '${esc(c.username)}')">Удалить пользователя</button></p>
+    <div class="row"><div><label>Добавить слотов</label><input id="add-${c.id}" type="number" value="1" min="1"/></div>
+    <div><button class="ghost" onclick="addSlots(${c.id})">Выдать</button></div></div>
+    ${(c.slots||[]).map(sl => `<p class="muted">${esc(sl.public_id)} <button class="ghost" onclick="deleteSlot('${esc(sl.public_id)}')">Удалить слот</button></p><pre>${esc(sl.key)}</pre><button class="ghost" onclick="copyText(this)">Копировать ключ</button>`).join("")}
+  </div>`).join("") || `<div class="card muted">Клиентов пока нет</div>`;
+  document.querySelectorAll("#clients pre").forEach((pre) => {
+    const btn = pre.nextElementSibling;
+    if (btn) btn.onclick = () => navigator.clipboard.writeText(pre.textContent);
+  });
+  }
+  const ch = await api("/admin/api/chains") || [];
+  chains.querySelector("tbody").innerHTML = `<tr><th>id</th><th>роль</th><th>профиль</th><th>дальше</th><th>слот</th></tr>` + ch.map(c =>
+    `<tr><td>${c.id.slice(0,12)}</td><td>${c.exit?"выход":"транзит"} ${c.degraded?'<span class="pill bad">деградация</span>':''}</td><td>${esc(c.profile||"")}</td><td>${esc(c.next||"—")}</td><td>${esc(c.slot||"")}</td></tr>`
+  ).join("") || `<tr><td class="muted">Клиенты ещё не объявили цепочек</td></tr>`;
+  const lg = await api("/admin/api/log") || [];
+  const text = lg.map(e => `${e.t} [${e.level}] ${e.msg}`).join("\n");
+  if (log.textContent !== text) log.textContent = text;
+}
+async function changePass() {
+  try {
+    await api("/admin/api/password", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({old: oldp.value, "new": newp.value})});
+    passmsg.textContent = "пароль сменён";
+    oldp.value = ""; newp.value = "";
+  } catch (e) { passmsg.textContent = "не удалось сменить"; }
+}
+async function saveSettings() {
+  const selected = profiles.filter(p => document.getElementById("p_"+p).checked);
+  await api("/admin/api/settings", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({
+    display_name: display_name.value, domains: domains.value, ips: ips.value, public_port: public_port.value,
+    profiles: selected.join(","), allow_relay: allow_relay.checked, allow_exit: allow_exit.checked
   })});
+  saved.textContent = "сохранено";
 }
-async function createClient(){
-  const r = await api('/admin/api/clients', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({
-    username:cuser.value, password:cpass.value, note:cnote.value, slots: Number(cslots.value)
-  })});
-  newkeys.textContent = JSON.stringify(r, null, 2);
+async function createClient() {
+  try {
+    const r = await api("/admin/api/clients", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({
+      username:cuser.value, password:cpass.value, note:cnote.value, slots: Number(cslots.value||1)
+    })});
+    newkeys.classList.remove("hidden");
+    newkeys.textContent = (r.keys||[]).join("\n\n");
+    refresh();
+  } catch (e) {
+    newkeys.classList.remove("hidden");
+    newkeys.textContent = e.message;
+  }
+}
+async function deleteClient(id, name) {
+  if (!confirm("Удалить пользователя " + name + " и все его слоты?")) return;
+  await api("/admin/api/clients/delete", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({id})});
   refresh();
 }
+async function deleteSlot(publicId) {
+  if (!confirm("Удалить слот " + publicId + "? Подключение с этим ключом перестанет работать.")) return;
+  await api("/admin/api/slots/delete", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({public_id: publicId})});
+  refresh();
+}
+async function addSlots(id) {
+  const n = Number(document.getElementById("add-"+id).value||1);
+  const r = await api("/admin/api/slots", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({client_id:id, slots:n})});
+  newkeys.classList.remove("hidden");
+  newkeys.textContent = (r.keys||[]).join("\n\n");
+  tab("clients");
+}
+function esc(s){ return String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme === "light" ? "light" : "dark";
+  localStorage.setItem("mpx-theme", document.documentElement.dataset.theme);
+  const b = document.getElementById("theme");
+  if (b) b.textContent = document.documentElement.dataset.theme === "light" ? "Тёмная тема" : "Светлая тема";
+}
+function toggleTheme() { applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light"); }
+applyTheme(localStorage.getItem("mpx-theme") || "dark");
+setInterval(() => {
+  if (!document.getElementById("app").classList.contains("hidden")) refresh().catch(() => {});
+}, 1000);
+if (location.hash==="#in") login.classList.add("hidden");
 </script>
 </body>
 </html>

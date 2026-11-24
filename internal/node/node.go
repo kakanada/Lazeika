@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/skip2/go-qrcode"
 	"myproxy/internal/authblob"
 	"myproxy/internal/camouflage"
 	"myproxy/internal/cryptox"
@@ -111,6 +112,10 @@ func (n *Node) serveAdmin(w http.ResponseWriter, r *http.Request) {
 		n.adminClients(w, r)
 	case "/admin/api/chains":
 		n.requireAdmin(w, r, func() { n.writeJSON(w, n.chainView()) })
+	case "/admin/api/log":
+		n.requireAdmin(w, r, func() { n.writeJSON(w, n.Log.All()) })
+	case "/admin/api/slots":
+		n.adminAddSlots(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -122,6 +127,12 @@ func (n *Node) servePortal(w http.ResponseWriter, r *http.Request) {
 		http.ServeFileFS(w, r, n.panel, "portal.html")
 	case "/portal/api/login":
 		n.portalLogin(w, r)
+	case "/portal/api/me":
+		n.portalMe(w, r)
+	case "/portal/api/config":
+		n.portalConfig(w, r)
+	case "/portal/api/qr":
+		n.portalQR(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -603,11 +614,13 @@ func (n *Node) adminSettings(w http.ResponseWriter, r *http.Request) {
 			put("profiles", "")
 			put("allow_relay", "")
 			put("allow_exit", "")
+			put("public_port", "")
 		}
 		st := n.Store.LoadSettings()
 		n.writeJSON(w, map[string]any{
 			"server_id": st.ServerID, "display_name": st.DisplayName, "domains": st.Domains, "ips": st.IPs,
 			"profiles": st.Profiles, "allow_relay": st.AllowRelay, "allow_exit": st.AllowExit,
+			"public_port": st.PublicPort,
 		})
 	})
 }
@@ -640,7 +653,7 @@ func (n *Node) adminClients(w http.ResponseWriter, r *http.Request) {
 			for _, sl := range slots {
 				keys = append(keys, FormatKey(st.ServerID, firstDomain(st.Domains), sl.PublicID, sl.Secret))
 			}
-			n.writeJSON(w, map[string]any{"client": c, "keys": keys})
+			n.writeJSON(w, map[string]any{"client": n.clientView(c), "keys": keys})
 			return
 		}
 		cs, err := n.Store.ListClients()
@@ -648,8 +661,51 @@ func (n *Node) adminClients(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), 500)
 			return
 		}
-		n.writeJSON(w, cs)
+		var out []any
+		for i := range cs {
+			out = append(out, n.clientView(&cs[i]))
+		}
+		n.writeJSON(w, out)
 	})
+}
+
+func (n *Node) adminAddSlots(w http.ResponseWriter, r *http.Request) {
+	n.requireAdmin(w, r, func() {
+		var in struct {
+			ClientID int64 `json:"client_id"`
+			Slots    int   `json:"slots"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		if in.Slots < 1 {
+			in.Slots = 1
+		}
+		slots, err := n.Store.AddSlots(in.ClientID, in.Slots)
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		st := n.Store.LoadSettings()
+		var keys []string
+		for _, sl := range slots {
+			keys = append(keys, FormatKey(st.ServerID, firstDomain(st.Domains), sl.PublicID, sl.Secret))
+		}
+		n.writeJSON(w, map[string]any{"keys": keys})
+	})
+}
+
+func (n *Node) clientView(c *store.Client) map[string]any {
+	slots, _ := n.Store.SlotsForClient(c.ID)
+	st := n.Store.LoadSettings()
+	var view []map[string]string
+	for _, sl := range slots {
+		view = append(view, map[string]string{
+			"public_id": sl.PublicID,
+			"key":       FormatKey(st.ServerID, firstDomain(st.Domains), sl.PublicID, sl.Secret),
+		})
+	}
+	return map[string]any{
+		"id": c.ID, "username": c.Username, "note": c.Note, "slots": view,
+	}
 }
 
 func (n *Node) portalLogin(w http.ResponseWriter, r *http.Request) {
@@ -664,13 +720,120 @@ func (n *Node) portalLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	n.setCookie(w, "client:"+c.Username)
-	slots, _ := n.Store.SlotsForClient(c.ID)
-	st := n.Store.LoadSettings()
-	var keys []string
-	for _, sl := range slots {
-		keys = append(keys, FormatKey(st.ServerID, firstDomain(st.Domains), sl.PublicID, sl.Secret))
+	n.writeJSON(w, n.portalBundle(c))
+}
+
+func (n *Node) portalUser(r *http.Request) (*store.Client, bool) {
+	role := n.role(r)
+	if !strings.HasPrefix(role, "client:") {
+		return nil, false
 	}
-	n.writeJSON(w, map[string]any{"keys": keys})
+	c, err := n.Store.ClientByUsername(strings.TrimPrefix(role, "client:"))
+	if err != nil {
+		return nil, false
+	}
+	return c, true
+}
+
+func (n *Node) portalMe(w http.ResponseWriter, r *http.Request) {
+	c, ok := n.portalUser(r)
+	if !ok {
+		http.Error(w, "unauthorized", 401)
+		return
+	}
+	n.writeJSON(w, n.portalBundle(c))
+}
+
+func (n *Node) portalBundle(c *store.Client) map[string]any {
+	view := n.clientView(c)
+	st := n.Store.LoadSettings()
+	slots, _ := view["slots"].([]map[string]string)
+	var ids []string
+	if len(slots) > 0 {
+		ids = []string{st.ServerID}
+	}
+	port := st.PublicPort
+	if port == "" {
+		port = "443"
+	}
+	doms := splitCSV(st.Domains)
+	if len(doms) == 0 {
+		doms = []string{firstDomain(st.Domains)}
+	}
+	cfg := map[string]any{
+		"servers": []any{map[string]any{
+			"server_id":   st.ServerID,
+			"domains":     doms,
+			"slot_public": "",
+			"slot_key":    "",
+		}},
+		"chains": []any{map[string]any{
+			"name": "default", "hops": ids, "skip_mode": "auto", "max_skip_n": 1, "max_skip_m": 2,
+		}},
+		"active": "default", "reannounce_sec": 60, "peer_port": port, "insecure_tls": true, "use_tun": false,
+	}
+	if sl, ok := view["slots"].([]map[string]string); ok && len(sl) > 0 {
+		cfg["servers"] = []any{map[string]any{
+			"server_id": st.ServerID, "domains": doms,
+			"slot_public": sl[0]["public_id"], "slot_key": slotKeyLine(sl[0]["key"]),
+		}}
+	}
+	return map[string]any{
+		"username": c.Username, "note": c.Note, "server_id": st.ServerID,
+		"display_name": st.DisplayName, "domains": doms, "public_port": port,
+		"slots": view["slots"], "config": cfg,
+	}
+}
+
+func slotKeyLine(block string) string {
+	for _, line := range strings.Split(block, "\n") {
+		if strings.HasPrefix(line, "slot_key=") {
+			return strings.TrimPrefix(line, "slot_key=")
+		}
+	}
+	return ""
+}
+
+func (n *Node) portalConfig(w http.ResponseWriter, r *http.Request) {
+	c, ok := n.portalUser(r)
+	if !ok {
+		http.Error(w, "unauthorized", 401)
+		return
+	}
+	b := n.portalBundle(c)
+	raw, _ := json.MarshalIndent(b["config"], "", "  ")
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Disposition", `attachment; filename="myproxy-config.json"`)
+	_, _ = w.Write(raw)
+}
+
+func (n *Node) portalQR(w http.ResponseWriter, r *http.Request) {
+	c, ok := n.portalUser(r)
+	if !ok {
+		http.Error(w, "unauthorized", 401)
+		return
+	}
+	want := r.URL.Query().Get("slot")
+	view := n.clientView(c)
+	slots, _ := view["slots"].([]map[string]string)
+	var text string
+	for _, sl := range slots {
+		if sl["public_id"] == want || want == "" {
+			text = sl["key"]
+			break
+		}
+	}
+	if text == "" {
+		http.Error(w, "not found", 404)
+		return
+	}
+	png, err := qrcode.Encode(text, qrcode.Medium, 280)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	_, _ = w.Write(png)
 }
 
 func firstDomain(s string) string {

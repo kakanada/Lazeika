@@ -1,0 +1,2089 @@
+#include "crypto.hpp"
+#include "h2client.hpp"
+#include "json.hpp"
+#include "qtpipe.hpp"
+#include "wire.hpp"
+
+#include <QApplication>
+#include <QIcon>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QCoreApplication>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QDir>
+#include <QFile>
+#include <QFormLayout>
+#include <QFrame>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMainWindow>
+#include <QMouseEvent>
+#include <QPlainTextEdit>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QSpinBox>
+#include <QStyle>
+#include <QTextCursor>
+#include <QThread>
+#include <QStandardPaths>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <QUrl>
+#include <QProcess>
+#include <QFileInfo>
+#include <QHostAddress>
+#include <QHostInfo>
+#include <QNetworkProxy>
+#include <QPainter>
+#include <QHash>
+#include <QVBoxLayout>
+#include <QWidget>
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <ctime>
+#include <functional>
+#include <mutex>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <wininet.h>
+#include <iphlpapi.h>
+#include <tcpmib.h>
+#endif
+
+struct ServerInfo {
+    QString id, slot, key, port;
+    QStringList domains;
+    QString title() const { return domains.isEmpty() ? id : domains.first(); }
+};
+
+struct Rule {
+    QStringList apps, domains, ips;
+};
+
+enum class Face { Off, Init, Stale, Live };
+
+struct ChainCfg {
+    int uid = 0;
+    QString name;
+    QString id_hex, prev_hex, sig;
+    bool live_ok = false;
+    std::array<uint8_t, 16> live{};
+    QString skip_mode = "auto";
+    int max_n = 1;
+    int max_m = 2;
+    bool enabled = true;
+    bool fallback = false;
+    Rule entry;
+    struct Hop {
+        struct Choice { QString server_id, domain, slot; };
+        QString server_id, domain, slot;
+        QString live_ip, live_for;
+        std::vector<Choice> choices;
+        int pick = 0;
+        void sync() {
+            if (choices.empty() && !server_id.isEmpty()) choices.push_back({server_id, domain, slot});
+            if (choices.empty()) return;
+            if (pick < 0) pick = 0;
+            pick %= (int)choices.size();
+            server_id = choices[pick].server_id;
+            domain = choices[pick].domain;
+            slot = choices[pick].slot;
+        }
+        void advance() {
+            sync();
+            if (choices.size() < 2) return;
+            pick = (pick + 1) % (int)choices.size();
+            server_id = choices[pick].server_id;
+            domain = choices[pick].domain;
+        }
+    };
+    std::vector<Hop> hops;
+    bool ready = false;
+    bool degraded = false;
+    int force_gen = 0;
+    int applied_gen = 0;
+    Face face = Face::Off;
+    QString phase = "не подключена";
+    std::chrono::steady_clock::time_point face_since{};
+    QString status = "не объявлена";
+    mpx::Bytes session;
+};
+
+void markPhase(ChainCfg& c, Face face, const QString& phase) {
+    if (c.face == face && c.phase == phase && c.face_since.time_since_epoch().count() != 0) return;
+    c.face = face;
+    c.phase = phase;
+    c.face_since = std::chrono::steady_clock::now();
+}
+
+struct State {
+    std::mutex mu;
+    std::vector<ServerInfo> servers;
+    std::vector<ChainCfg> chains;
+    int next_uid = 1;
+    QString peer = "18443";
+    int reannounce = 60;
+    int rotate_sec = 0;
+    bool layout_changed = false;
+    std::chrono::steady_clock::time_point last_rotate{};
+    bool bypass_global = true;
+    bool insecure = true;
+    bool api_touch = false;
+    bool announce_now = false;
+    bool enabled = false;
+    QString status = "выключено";
+    QStringList log;
+};
+
+State* S = nullptr;
+
+QString dataDir() {
+    QString roaming = qEnvironmentVariable("APPDATA");
+    if (roaming.isEmpty()) roaming = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    return roaming + "/myproxy";
+}
+
+void logm(const QString& m) {
+    std::lock_guard<std::mutex> g(S->mu);
+    S->log << m;
+    while (S->log.size() > 400) S->log.removeFirst();
+    QDir().mkpath(dataDir());
+    QFile f(dataDir() + "/qt.log");
+    QIODevice::OpenMode mode = S->log.size() >= 400 ? (QIODevice::WriteOnly | QIODevice::Truncate) : (QIODevice::Append | QIODevice::Text);
+    if (f.open(mode)) {
+        if (S->log.size() >= 400) f.write((S->log.join("\n") + "\n").toUtf8());
+        else f.write((m + "\n").toUtf8());
+    }
+}
+
+QStringList jstrings(const mpx::J* v) {
+    QStringList out;
+    if (!v) return out;
+    for (auto& item : v->a)
+        if (!item.s.empty()) out << QString::fromStdString(item.s);
+    return out;
+}
+
+mpx::J jlist(const QStringList& xs) {
+    std::vector<mpx::J> a;
+    for (const QString& s : xs) a.push_back(mpx::jstr(s.toStdString()));
+    return mpx::jarr(std::move(a));
+}
+
+void save_state() {
+    std::vector<ServerInfo> servers;
+    std::vector<ChainCfg> chains;
+    QString peer;
+    int reannounce = 60;
+    int rotate_sec = 0;
+    bool bypass = true, insecure = true;
+    {
+        std::lock_guard<std::mutex> g(S->mu);
+        servers = S->servers;
+        chains = S->chains;
+        peer = S->peer;
+        reannounce = S->reannounce;
+        rotate_sec = S->rotate_sec;
+        bypass = S->bypass_global;
+        insecure = S->insecure;
+    }
+    std::vector<mpx::J> sarr, carr;
+    for (const auto& s : servers) {
+        sarr.push_back(mpx::jobj({{"server_id", mpx::jstr(s.id.toStdString())},
+                                   {"domains", jlist(s.domains)},
+                                   {"slot_public", mpx::jstr(s.slot.toStdString())},
+                                   {"slot_key", mpx::jstr(s.key.toStdString())},
+                                   {"port", mpx::jstr(s.port.toStdString())}}));
+    }
+    for (const auto& c : chains) {
+        std::vector<mpx::J> hops;
+        for (const auto& h : c.hops) {
+            std::vector<mpx::J> choices;
+            auto src = h.choices;
+            if (src.empty() && !h.server_id.isEmpty()) src.push_back({h.server_id, h.domain});
+            for (const auto& ch : src)
+                choices.push_back(mpx::jobj({{"server_id", mpx::jstr(ch.server_id.toStdString())},
+                                              {"domain", mpx::jstr(ch.domain.toStdString())},
+                                              {"slot", mpx::jstr(ch.slot.toStdString())}}));
+            hops.push_back(mpx::jobj({{"server_id", mpx::jstr(h.server_id.toStdString())},
+                                       {"domain", mpx::jstr(h.domain.toStdString())},
+                                       {"pick", mpx::jnum(h.pick)},
+                                       {"servers", mpx::jarr(std::move(choices))}}));
+        }
+        carr.push_back(mpx::jobj({{"name", mpx::jstr(c.name.toStdString())},
+                                   {"id", mpx::jstr(c.id_hex.toStdString())},
+                                   {"skip_mode", mpx::jstr(c.skip_mode.toStdString())},
+                                   {"max_skip_n", mpx::jnum(c.max_n)},
+                                   {"max_skip_m", mpx::jnum(c.max_m)},
+                                   {"fallback", mpx::jbool(c.fallback)},
+                                   {"entry", mpx::jobj({{"apps", jlist(c.entry.apps)},
+                                                        {"domains", jlist(c.entry.domains)},
+                                                        {"ips", jlist(c.entry.ips)}})},
+                                   {"hops", mpx::jarr(std::move(hops))}}));
+    }
+    mpx::J root = mpx::jobj({{"servers", mpx::jarr(std::move(sarr))},
+                             {"chains", mpx::jarr(std::move(carr))},
+                             {"peer_port", mpx::jstr(peer.toStdString())},
+                             {"reannounce_sec", mpx::jnum(reannounce)},
+                             {"rotate_sec", mpx::jnum(rotate_sec)},
+                             {"bypass_global", mpx::jbool(bypass)},
+                             {"insecure_tls", mpx::jbool(insecure)}});
+    QDir().mkpath(dataDir());
+    QFile f(dataDir() + "/config.json");
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) f.write(root.dump().c_str());
+}
+
+void load_state() {
+    QFile f(dataDir() + "/config.json");
+    if (!f.open(QIODevice::ReadOnly)) return;
+    bool ok = false;
+    mpx::J j = mpx::J::parse(f.readAll().toStdString(), &ok);
+    if (!ok) return;
+    std::lock_guard<std::mutex> g(S->mu);
+    S->servers.clear();
+    S->chains.clear();
+    const mpx::J* servers = j.get("servers");
+    if (servers) {
+        for (auto& s : servers->a) {
+            ServerInfo info;
+            info.id = QString::fromStdString(s.str("server_id"));
+            info.domains = jstrings(s.get("domains"));
+            if (info.domains.isEmpty() && !s.str("domain").empty()) info.domains << QString::fromStdString(s.str("domain"));
+            info.slot = QString::fromStdString(s.str("slot_public"));
+            info.key = QString::fromStdString(s.str("slot_key"));
+            info.port = QString::fromStdString(s.str("port"));
+            if (!info.id.isEmpty()) S->servers.push_back(info);
+        }
+    }
+    const mpx::J* chains = j.get("chains");
+    if (chains) {
+        for (auto& c : chains->a) {
+            ChainCfg cfg;
+            cfg.uid = S->next_uid++;
+            cfg.name = QString::fromStdString(c.str("name"));
+            if (cfg.name.isEmpty()) cfg.name = "Цепочка " + QString::number(cfg.uid);
+            cfg.id_hex = QString::fromStdString(c.str("id"));
+            mpx::Bytes raw = mpx::hex_decode(cfg.id_hex.toStdString());
+            if (raw.size() == 16) {
+                std::memcpy(cfg.live.data(), raw.data(), 16);
+                cfg.live_ok = true;
+            }
+            cfg.fallback = c.flag("fallback", false);
+            cfg.skip_mode = QString::fromStdString(c.str("skip_mode", "auto"));
+            cfg.max_n = (int)c.num("max_skip_n", 1);
+            cfg.max_m = (int)c.num("max_skip_m", 2);
+            if (const mpx::J* e = c.get("entry")) {
+                cfg.entry.apps = jstrings(e->get("apps"));
+                cfg.entry.domains = jstrings(e->get("domains"));
+                cfg.entry.ips = jstrings(e->get("ips"));
+            }
+            if (const mpx::J* hops = c.get("hops")) {
+                for (auto& h : hops->a) {
+                    ChainCfg::Hop hop;
+                    hop.server_id = QString::fromStdString(h.str("server_id"));
+                    hop.domain = QString::fromStdString(h.str("domain"));
+                    hop.pick = (int)h.num("pick", 0);
+                    if (const mpx::J* ss = h.get("servers")) {
+                        for (auto& ch : ss->a) {
+                            ChainCfg::Hop::Choice choice;
+                            choice.server_id = QString::fromStdString(ch.str("server_id"));
+                            choice.domain = QString::fromStdString(ch.str("domain"));
+                            choice.slot = QString::fromStdString(ch.str("slot"));
+                            if (!choice.server_id.isEmpty()) hop.choices.push_back(choice);
+                        }
+                    }
+                    hop.sync();
+                    if (!hop.server_id.isEmpty()) cfg.hops.push_back(hop);
+                }
+            }
+            S->chains.push_back(cfg);
+        }
+    }
+    if (!j.str("peer_port").empty()) S->peer = QString::fromStdString(j.str("peer_port"));
+    if (j.get("reannounce_sec")) S->reannounce = (int)j.num("reannounce_sec", 60);
+    if (j.get("rotate_sec")) S->rotate_sec = (int)j.num("rotate_sec", 0);
+    if (j.get("bypass_global")) S->bypass_global = j.flag("bypass_global", true);
+    if (S->reannounce < 15) S->reannounce = 15;
+}
+
+ServerInfo server_from_text(const QString& text) {
+    ServerInfo info;
+    for (const QString& line : text.split('\n')) {
+        auto p = line.trimmed().split('=');
+        if (p.size() < 2) continue;
+        QString v = p.mid(1).join("=").trimmed();
+        if (p[0] == "server_id") info.id = v;
+        if (p[0] == "domain") info.domains = v.split(',', Qt::SkipEmptyParts);
+        if (p[0] == "slot_public") info.slot = v;
+        if (p[0] == "slot_key") info.key = v;
+        if (p[0] == "port") info.port = v;
+    }
+    for (QString& d : info.domains) d = d.trimmed();
+    return info;
+}
+
+void upsert_server(ServerInfo info) {
+    if (info.id.isEmpty() || info.key.isEmpty()) return;
+    std::lock_guard<std::mutex> g(S->mu);
+    for (auto& s : S->servers) {
+        if (s.id == info.id && s.slot == info.slot) { s = info; return; }
+    }
+    S->servers.push_back(info);
+}
+
+QString make_auth(const uint8_t sec[32], const QString& slot, const std::array<uint8_t, 16>& chain, int hop) {
+    mpx::Bytes nonce = mpx::random_bytes(12);
+    mpx::J blob = mpx::jobj({{"chain_id", mpx::jstr(mpx::b64_encode(chain.data(), 16, true))},
+                             {"hop_index", mpx::jnum(hop)},
+                             {"ts", mpx::jnum((int64_t)std::time(nullptr))},
+                             {"nonce", mpx::jstr(mpx::b64_encode(nonce.data(), nonce.size(), true))},
+                             {"slot", mpx::jstr(slot.toStdString())}});
+    std::string plain = blob.dump();
+    mpx::Bytes key = mpx::hkdf_sha3(sec, 32, "auth");
+    uint8_t k[32];
+    std::memcpy(k, key.data(), 32);
+    mpx::Bytes ct = mpx::seal(k, chain.data(), 16, (const uint8_t*)plain.data(), plain.size());
+    return slot + "." + QString::fromStdString(mpx::b64_encode(ct.data(), ct.size(), false));
+}
+
+void set_id(ChainCfg& c, bool rotate) {
+    if (!rotate && c.live_ok) return;
+    if (rotate && c.live_ok && !c.id_hex.isEmpty()) c.prev_hex = c.id_hex;
+    mpx::Bytes rnd = mpx::random_bytes(16);
+    std::memcpy(c.live.data(), rnd.data(), 16);
+    c.id_hex = QString::fromStdString(mpx::hex_encode(c.live.data(), 16));
+    c.live_ok = true;
+}
+
+QString host_ip(const QString& host) {
+    QString h = host.trimmed();
+    if (h.isEmpty()) return {};
+    QHostAddress literal(h);
+    if (literal.protocol() == QAbstractSocket::IPv4Protocol || literal.protocol() == QAbstractSocket::IPv6Protocol) return literal.toString();
+    QHostInfo info = QHostInfo::fromName(h);
+    for (const QHostAddress& a : info.addresses())
+        if (a.protocol() == QAbstractSocket::IPv4Protocol) return a.toString();
+    for (const QHostAddress& a : info.addresses())
+        if (a.protocol() == QAbstractSocket::IPv6Protocol) return a.toString();
+    return {};
+}
+
+void publish_hop_ips(std::vector<ChainCfg>& chains) {
+    for (auto& c : chains)
+        for (auto& h : c.hops) {
+            h.sync();
+            if (h.domain.isEmpty() || (h.live_for == h.domain && !h.live_ip.isEmpty())) continue;
+            QString ip = host_ip(h.domain);
+            if (ip.isEmpty()) continue;
+            h.live_ip = ip;
+            h.live_for = h.domain;
+        }
+    std::lock_guard<std::mutex> g(S->mu);
+    for (const auto& src : chains)
+        for (auto& dst : S->chains) {
+            if (dst.uid != src.uid) continue;
+            for (size_t i = 0; i < src.hops.size() && i < dst.hops.size(); i++) {
+                if (dst.hops[i].domain != src.hops[i].domain) continue;
+                dst.hops[i].live_ip = src.hops[i].live_ip;
+                dst.hops[i].live_for = src.hops[i].live_for;
+            }
+        }
+}
+
+bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const QString& peer, bool insecure, bool bypass_global) {
+    if (c.hops.empty()) { c.status = "нет звеньев"; logm(c.name + ": нет звеньев, объявление пропущено"); return false; }
+    std::vector<int> old_picks;
+    for (auto& h : c.hops) {
+        h.sync();
+        old_picks.push_back(h.pick);
+    }
+    if (c.ready) {
+        for (auto& h : c.hops) {
+            int before = h.pick;
+            QString beforeDom = h.domain;
+            h.advance();
+            if (h.pick != before)
+                logm(QString("strategy %1 звено %2 -> %3 (вариант %4/%5)").arg(c.name, beforeDom, h.domain).arg(h.pick + 1).arg(h.choices.size()));
+        }
+    }
+    std::string sig;
+    for (const auto& h : c.hops) sig += h.server_id.toStdString() + "@" + h.domain.toStdString() + "|";
+    bool rotate = !c.live_ok || c.sig != QString::fromStdString(sig) || c.force_gen != c.applied_gen;
+    std::array<uint8_t, 16> old_live = c.live;
+    QString old_hex = c.id_hex;
+    QString old_sig = c.sig;
+    mpx::Bytes old_session = c.session;
+    bool old_ready = c.ready;
+    bool old_ok = c.live_ok;
+    if (rotate) {
+        c.sig = QString::fromStdString(sig);
+        set_id(c, true);
+        c.session.clear();
+        c.ready = false;
+    }
+    std::vector<mpx::J> hops;
+    ServerInfo first;
+    QString first_domain, first_port;
+    int index = 0;
+    for (const auto& hop : c.hops) {
+        const ServerInfo* srv = nullptr;
+        for (const auto& s : servers) {
+            if (s.id != hop.server_id) continue;
+            if (!hop.slot.isEmpty() && s.slot != hop.slot) continue;
+            srv = &s;
+            break;
+        }
+        if (!srv) { markPhase(c, old_ready ? Face::Stale : Face::Off, old_ready ? "меняет цепочку" : "ошибка подключения"); c.status = "сервер звена не добавлен"; return false; }
+        uint8_t sec[32];
+        if (!mpx::decode_key(srv->key.toStdString(), sec)) { markPhase(c, old_ready ? Face::Stale : Face::Off, old_ready ? "меняет цепочку" : "ошибка подключения"); c.status = "плохой ключ"; return false; }
+        QString domain = hop.domain;
+        if (domain.isEmpty() && !srv->domains.isEmpty()) domain = srv->domains.first();
+        if (domain.isEmpty()) { markPhase(c, old_ready ? Face::Stale : Face::Off, old_ready ? "меняет цепочку" : "ошибка подключения"); c.status = "не выбран домен"; return false; }
+        if (index == 0) {
+            first = *srv;
+            first_domain = domain;
+            first_port = srv->port.isEmpty() ? peer : srv->port;
+        }
+        QString port = srv->port.isEmpty() ? peer : srv->port;
+        hops.push_back(mpx::jobj({{"server_id", mpx::jstr(srv->id.toStdString())},
+                                   {"domain", mpx::jstr(domain.toStdString())},
+                                   {"port", mpx::jstr(port.toStdString())},
+                                   {"auth", mpx::jstr(make_auth(sec, srv->slot, c.live, index).toStdString())}}));
+        index++;
+    }
+    QString mode = bypass_global ? c.skip_mode : QString("off");
+    if (mode != "on" && mode != "off" && mode != "auto") mode = "auto";
+    mpx::J an = mpx::jobj({{"hops", mpx::jarr(std::move(hops))},
+                           {"hop_index", mpx::jnum(0)},
+                           {"prev_chain", mpx::jstr(c.prev_hex.toStdString())},
+                           {"skip", mpx::jobj({{"mode", mpx::jstr(mode.toStdString())},
+                                               {"max_skip_n", mpx::jnum(c.max_n)},
+                                               {"max_skip_m", mpx::jnum(c.max_m)}})},
+                           {"client_tag", mpx::jstr("")}});
+    mpx::Frame f;
+    f.type = mpx::kAnnounce;
+    f.chain = c.live;
+    std::string js = an.dump();
+    f.payload.assign(js.begin(), js.end());
+    static const char* faces[] = {"http2_site", "video", "background_sync", "api_chat"};
+    static int face_i = 0;
+    std::string face = faces[face_i++ % 4];
+    mpx::Bytes req;
+    mpx::append_frame(req, f);
+    mpx::pad_to_profile(req, c.live, face);
+    std::string face_path = "/static/js/chunk-2400.js";
+    std::string face_type = "application/javascript";
+    if (face == "video") { face_path = "/video/segment-2400.m4s"; face_type = "video/mp4"; }
+    else if (face == "background_sync") { face_path = "/api/v1/sync"; face_type = "application/json"; }
+    else if (face == "api_chat") { face_path = "/api/v1/messages?cursor=3"; face_type = "application/json"; }
+    auto fail = [&](const QString& why) {
+        if (rotate) {
+            c.live = old_live;
+            c.id_hex = old_hex;
+            c.sig = old_sig;
+            c.live_ok = old_ok;
+            c.session = old_session;
+            c.ready = old_ready;
+        }
+        for (size_t i = 0; i < old_picks.size() && i < c.hops.size(); i++) {
+            c.hops[i].pick = old_picks[i];
+            c.hops[i].sync();
+            if (!old_ready && c.hops[i].choices.size() > 1) {
+                c.hops[i].advance();
+                logm(QString("strategy %1 после ошибки следующий вариант %2").arg(c.name, c.hops[i].domain));
+            }
+        }
+        markPhase(c, old_ready ? Face::Stale : Face::Off, old_ready ? "меняет цепочку" : "ошибка подключения");
+        c.status = old_ready ? "держу прежнюю: " + why : why;
+        logm(QString("announce FAIL %1 id=%2: %3").arg(c.name, c.id_hex.left(16), why));
+        return old_ready;
+    };
+    mpx::QtPipe pipe;
+    if (!pipe.connect_host(first_domain, first_port.toUShort(), insecure)) return fail(pipe.error().isEmpty() ? "нет связи с первым звеном" : pipe.error());
+    mpx::H2Post post(&pipe);
+    if (!post.open(first_domain.toStdString(), face_path, face_type)) return fail("первый узел не принял объявление");
+    if (!post.write(req.data(), req.size())) return fail("обрыв записи");
+    mpx::Bytes resp;
+    uint8_t buf[4096];
+    for (int i = 0; i < 40 && resp.size() < 26; i++) {
+        int n = post.read_some(buf, sizeof(buf), 300);
+        if (n > 0) resp.insert(resp.end(), buf, buf + n);
+        if (n < 0) break;
+    }
+    mpx::Frame ackf;
+    if (!mpx::take_frame(resp, ackf)) return fail("нет ответа цепочки");
+    bool ok = false;
+    mpx::J ack = mpx::J::parse(std::string(ackf.payload.begin(), ackf.payload.end()), &ok);
+    if (!ok) return fail("битый ответ");
+    if (!ack.str("error").empty()) return fail(QString::fromStdString(ack.str("error")));
+    uint8_t sec[32];
+    if (!mpx::decode_key(first.key.toStdString(), sec)) return fail("плохой ключ");
+    mpx::Bytes raw = mpx::b64_decode(ack.str("session"));
+    mpx::Bytes sk = mpx::hkdf_sha3(sec, 32, "sess:" + mpx::hex_encode(c.live.data(), 16));
+    uint8_t k[32];
+    std::memcpy(k, sk.data(), 32);
+    mpx::Bytes sess = mpx::open_aead(k, c.live.data(), 16, raw.data(), raw.size());
+    if (sess.size() != 32) return fail("сессионный ключ");
+    c.session = sess;
+    c.degraded = ack.flag("degraded");
+    logm(QString("announce OK %1 id=%2 маскировка=%3 домен=%4, проба трафика").arg(c.name, c.id_hex, QString::fromStdString(face), first_domain));
+    {
+        mpx::QtPipe probePipe;
+        mpx::H2Post probe(&probePipe);
+        bool probeOk = probePipe.connect_host(first_domain, first_port.toUShort(), insecure) &&
+                       probe.open(first_domain.toStdString(), "/api/v1/sync", "application/json");
+        if (probeOk) {
+            QByteArray meta = QString("{\"proto\":\"tcp\",\"target\":\"example.com:443\"}").toUtf8();
+            mpx::Bytes ct = mpx::seal(k, c.live.data(), 16, (const uint8_t*)meta.data(), meta.size());
+            mpx::Frame cf;
+            cf.type = mpx::kControl;
+            cf.chain = c.live;
+            cf.payload = ct;
+            mpx::Bytes enc;
+            mpx::append_frame(enc, cf);
+            probeOk = probe.write(enc.data(), enc.size());
+            uint8_t pbuf[512];
+            int pn = probe.read_some(pbuf, sizeof(pbuf), 700);
+            if (pn < 0) probeOk = false;
+            logm(QString("probe %1 id=%2 result=%3 read=%4").arg(c.name, c.id_hex.left(16), probeOk ? "pass" : "fail").arg(pn));
+        } else logm(QString("probe %1 не открылся").arg(c.name));
+        if (!probeOk) logm(QString("probe %1 сервер уже сменил цепочку, оставляю новую id=%2").arg(c.name, c.id_hex.left(16)));
+    }
+    if (!c.hops.empty()) {
+        QString ip = pipe.peer_ip();
+        if (ip.isEmpty()) ip = host_ip(c.hops[0].domain);
+        c.hops[0].live_ip = ip;
+        c.hops[0].live_for = c.hops[0].domain;
+        for (size_t hi = 1; hi < c.hops.size(); ++hi) {
+            c.hops[hi].live_ip = host_ip(c.hops[hi].domain);
+            c.hops[hi].live_for = c.hops[hi].domain;
+        }
+    }
+    c.ready = true;
+    c.applied_gen = c.force_gen;
+    markPhase(c, Face::Live, "работает");
+    c.prev_hex.clear();
+    c.status = c.degraded ? "деградирована" : "готова";
+    logm(QString("switch %1 traffic id=%2 status=%3").arg(c.name, c.id_hex, c.status));
+    return true;
+}
+
+void announce_all() {
+    std::vector<ChainCfg> chains;
+    std::vector<ServerInfo> servers;
+    QString peer;
+    bool insecure = true, bypass = true, on = false, due = false;
+    {
+        std::lock_guard<std::mutex> g(S->mu);
+        on = S->enabled;
+        chains = S->chains;
+        servers = S->servers;
+        peer = S->peer;
+        insecure = S->insecure;
+        bypass = S->bypass_global;
+        if (on && S->rotate_sec >= 30) {
+            auto now = std::chrono::steady_clock::now();
+            if (S->last_rotate.time_since_epoch().count() == 0) S->last_rotate = now;
+            else if (now - S->last_rotate >= std::chrono::seconds(S->rotate_sec)) due = true;
+        }
+    }
+    publish_hop_ips(chains);
+    if (!on) return;
+    if (due) {
+        for (auto& c : chains) {
+            if (c.hops.size() < 2) continue;
+            std::reverse(c.hops.begin(), c.hops.end());
+            c.sig.clear();
+        }
+    }
+    if (chains.empty()) {
+        std::lock_guard<std::mutex> g(S->mu);
+        S->status = "соберите цепочку";
+        return;
+    }
+    for (auto& c : chains) {
+        if (!c.enabled) continue;
+        if (!c.ready || c.force_gen != c.applied_gen) {
+            std::lock_guard<std::mutex> g(S->mu);
+            for (auto& dst : S->chains)
+                if (dst.uid == c.uid) {
+                    if (!c.ready) {
+                        markPhase(dst, Face::Init, "ожидает инициализации");
+                        dst.status = "инициализация";
+                    } else {
+                        markPhase(dst, Face::Stale, "меняет цепочку");
+                        dst.status = "пересоздание";
+                    }
+                }
+        }
+        announce_chain(c, servers, peer, insecure, bypass);
+    }
+    std::lock_guard<std::mutex> g(S->mu);
+    bool any = false, bad = false, deg = false, flipped = false;
+    for (auto& src : chains) {
+        for (auto& dst : S->chains) {
+            if (dst.uid != src.uid) continue;
+            dst.live = src.live;
+            dst.id_hex = src.id_hex;
+            dst.prev_hex = src.prev_hex;
+            dst.sig = src.sig;
+            dst.live_ok = src.live_ok;
+            dst.session = src.session;
+            dst.ready = src.ready;
+            dst.degraded = src.degraded;
+            dst.face = src.face;
+            dst.phase = src.phase;
+            dst.face_since = src.face_since;
+            dst.applied_gen = src.applied_gen;
+            if (dst.force_gen < src.force_gen) dst.force_gen = src.force_gen;
+            dst.status = src.status;
+            dst.hops = src.hops;
+            if (due && src.ready && src.hops.size() >= 2) {
+                dst.hops = src.hops;
+                flipped = true;
+            }
+        }
+        if (src.ready) any = true;
+        if (src.degraded) deg = true;
+        if (!src.ready) bad = true;
+    }
+    if (flipped) {
+        S->last_rotate = std::chrono::steady_clock::now();
+        S->layout_changed = true;
+        S->log << "порядок звеньев сменён: клиент заходит с другого сервера";
+        while (S->log.size() > 400) S->log.removeFirst();
+    }
+    if (any && deg) S->status = "деградирована";
+    else if (any) S->status = "Цепочка готова";
+    else if (bad) S->status = "ошибка";
+}
+
+class AnnThread : public QThread {
+    void run() override {
+        while (!isInterruptionRequested()) {
+            {
+                std::lock_guard<std::mutex> g(S->mu);
+                S->announce_now = false;
+            }
+            announce_all();
+            int wait = 60;
+            {
+                std::lock_guard<std::mutex> g(S->mu);
+                wait = S->reannounce;
+                bool pending = false;
+                for (const auto& c : S->chains)
+                    if (c.enabled && !c.hops.empty() && (!c.ready || c.force_gen != c.applied_gen)) pending = true;
+                if (pending) wait = 5;
+            }
+            if (wait < 5) wait = 5;
+            for (int i = 0; i < wait * 10 && !isInterruptionRequested(); i++) {
+                QThread::msleep(100);
+                std::lock_guard<std::mutex> g(S->mu);
+                if (S->announce_now) break;
+            }
+        }
+    }
+};
+
+#ifdef _WIN32
+QString proxyBackupPath() { return dataDir() + "/proxy-backup.txt"; }
+
+QString regString(HKEY key, const wchar_t* name) {
+    wchar_t buf[2048] = {};
+    DWORD n = sizeof(buf), typ = 0;
+    if (RegQueryValueExW(key, name, nullptr, &typ, (BYTE*)buf, &n) != ERROR_SUCCESS) return {};
+    if (typ != REG_SZ) return {};
+    return QString::fromWCharArray(buf);
+}
+
+void restoreSystemProxy() {
+    QFile f(proxyBackupPath());
+    if (!f.open(QIODevice::ReadOnly)) return;
+    QString enable, server, over, autoconfig;
+    for (const QString& line : QString::fromUtf8(f.readAll()).split('\n')) {
+        if (line.startsWith("enable=")) enable = line.mid(7).trimmed();
+        else if (line.startsWith("server=")) server = line.mid(7);
+        else if (line.startsWith("override=")) over = line.mid(9);
+        else if (line.startsWith("autoconfig=")) autoconfig = line.mid(11);
+    }
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) return;
+    DWORD en = enable == "1" ? 1 : 0;
+    RegSetValueExW(key, L"ProxyEnable", 0, REG_DWORD, (BYTE*)&en, sizeof(en));
+    std::wstring ws = server.toStdWString(), wo = over.toStdWString(), wa = autoconfig.toStdWString();
+    RegSetValueExW(key, L"ProxyServer", 0, REG_SZ, (BYTE*)ws.c_str(), DWORD((ws.size() + 1) * 2));
+    RegSetValueExW(key, L"ProxyOverride", 0, REG_SZ, (BYTE*)wo.c_str(), DWORD((wo.size() + 1) * 2));
+    RegSetValueExW(key, L"AutoConfigURL", 0, REG_SZ, (BYTE*)wa.c_str(), DWORD((wa.size() + 1) * 2));
+    RegCloseKey(key);
+    InternetSetOptionW(nullptr, INTERNET_OPTION_SETTINGS_CHANGED, nullptr, 0);
+    InternetSetOptionW(nullptr, INTERNET_OPTION_REFRESH, nullptr, 0);
+    f.close();
+    QFile::remove(proxyBackupPath());
+}
+
+void installCaptureProxy() {
+    QDir().mkpath(dataDir());
+    QFile::remove(dataDir() + "/route.pac");
+    if (!QFile::exists(proxyBackupPath())) {
+        HKEY key;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
+            DWORD en = 0, n = sizeof(en), typ = 0;
+            RegQueryValueExW(key, L"ProxyEnable", nullptr, &typ, (BYTE*)&en, &n);
+            QString server = regString(key, L"ProxyServer");
+            QString over = regString(key, L"ProxyOverride");
+            QString autoUrl = regString(key, L"AutoConfigURL");
+            RegCloseKey(key);
+            QFile bak(proxyBackupPath());
+            if (bak.open(QIODevice::WriteOnly | QIODevice::Truncate))
+                bak.write(QString("enable=%1\nserver=%2\noverride=%3\nautoconfig=%4\n").arg(en).arg(server, over, autoUrl).toUtf8());
+        }
+    }
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) return;
+    DWORD en = 1;
+    RegSetValueExW(key, L"ProxyEnable", 0, REG_DWORD, (BYTE*)&en, sizeof(en));
+    std::wstring proxy = L"127.0.0.1:1080";
+    RegSetValueExW(key, L"ProxyServer", 0, REG_SZ, (BYTE*)proxy.c_str(), DWORD((proxy.size() + 1) * 2));
+    QStringList skip = {"<local>", "localhost", "127.0.0.1"};
+    {
+        std::lock_guard<std::mutex> g(S->mu);
+        for (const auto& s : S->servers)
+            for (const QString& d : s.domains) skip << d;
+    }
+    std::wstring over = skip.join(";").toStdWString();
+    RegSetValueExW(key, L"ProxyOverride", 0, REG_SZ, (BYTE*)over.c_str(), DWORD((over.size() + 1) * 2));
+    std::wstring empty;
+    RegSetValueExW(key, L"AutoConfigURL", 0, REG_SZ, (BYTE*)empty.c_str(), 2);
+    RegCloseKey(key);
+    InternetSetOptionW(nullptr, INTERNET_OPTION_SETTINGS_CHANGED, nullptr, 0);
+    InternetSetOptionW(nullptr, INTERNET_OPTION_REFRESH, nullptr, 0);
+    static bool guard = false;
+    if (!guard) {
+        guard = true;
+        QProcess::startDetached(QCoreApplication::applicationFilePath(), {"--proxy-guard", QString::number(GetCurrentProcessId())});
+    }
+}
+
+void undoFirefoxOverride() {
+    QString roaming = qEnvironmentVariable("APPDATA");
+    QFile ini(roaming + "/Mozilla/Firefox/profiles.ini");
+    if (!ini.open(QIODevice::ReadOnly)) return;
+    for (const QString& line : QString::fromUtf8(ini.readAll()).split('\n')) {
+        if (!line.startsWith("Path=")) continue;
+        QString path = roaming + "/Mozilla/Firefox/" + line.mid(5).trimmed() + "/user.js";
+        QFile js(path);
+        if (!js.open(QIODevice::ReadOnly)) continue;
+        QString text = QString::fromUtf8(js.readAll());
+        js.close();
+        if (!text.contains("127.0.0.1")) continue;
+        if (js.open(QIODevice::WriteOnly | QIODevice::Truncate))
+            js.write("user_pref(\"network.proxy.type\", 5);\n");
+    }
+}
+
+int proxyGuard(unsigned long pid) {
+    HANDLE ph = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (!ph) return 1;
+    WaitForSingleObject(ph, INFINITE);
+    CloseHandle(ph);
+    wchar_t appdata[MAX_PATH];
+    if (!GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH)) return 0;
+    std::wstring path = std::wstring(appdata) + L"\\myproxy\\proxy-backup.txt";
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    char buf[4096] = {};
+    DWORD got = 0;
+    ReadFile(f, buf, sizeof(buf) - 1, &got, nullptr);
+    CloseHandle(f);
+    QString text = QString::fromUtf8(buf, (int)got);
+    auto field = [&](const QString& k) {
+        for (const QString& line : text.split('\n'))
+            if (line.startsWith(k)) return line.mid(k.size());
+        return QString();
+    };
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) return 0;
+    DWORD en = field("enable=").trimmed() == "1" ? 1 : 0;
+    RegSetValueExW(key, L"ProxyEnable", 0, REG_DWORD, (BYTE*)&en, sizeof(en));
+    auto put = [&](const wchar_t* name, const QString& v) {
+        std::wstring w = v.toStdWString();
+        RegSetValueExW(key, name, 0, REG_SZ, (BYTE*)w.c_str(), DWORD((w.size() + 1) * 2));
+    };
+    put(L"ProxyServer", field("server="));
+    put(L"ProxyOverride", field("override="));
+    put(L"AutoConfigURL", field("autoconfig="));
+    RegCloseKey(key);
+    InternetSetOptionW(nullptr, INTERNET_OPTION_SETTINGS_CHANGED, nullptr, 0);
+    InternetSetOptionW(nullptr, INTERNET_OPTION_REFRESH, nullptr, 0);
+    DeleteFileW(path.c_str());
+    return 0;
+}
+#endif
+
+class Chip : public QFrame {
+public:
+    std::function<void()> onDouble;
+    explicit Chip(const QString& kind, QWidget* parent = nullptr) : QFrame(parent) {
+        setObjectName(kind);
+        setAttribute(Qt::WA_StyledBackground, true);
+        setCursor(Qt::PointingHandCursor);
+        setMinimumSize(196, 84);
+        setToolTip("Двойной щелчок — настройки звена");
+    }
+protected:
+    void mouseDoubleClickEvent(QMouseEvent* e) override {
+        if (onDouble) onDouble();
+        QFrame::mouseDoubleClickEvent(e);
+    }
+};
+
+QStringList textLines(QPlainTextEdit* e) {
+    QStringList out;
+    for (QString s : e->toPlainText().split('\n')) {
+        s = s.trimmed();
+        if (!s.isEmpty()) out << s;
+    }
+    return out;
+}
+
+QString clientApiKey() {
+    QDir().mkpath(dataDir());
+    QFile f(dataDir() + "/client-api.key");
+    if (f.open(QIODevice::ReadOnly)) {
+        QString k = QString::fromUtf8(f.readAll()).trimmed();
+        if (!k.isEmpty()) return k;
+    }
+    QString k = QString::fromStdString(mpx::hex_encode(mpx::random_bytes(24).data(), 24));
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) f.write(k.toUtf8());
+    return k;
+}
+
+QString stateJson() {
+    std::lock_guard<std::mutex> g(S->mu);
+    std::vector<mpx::J> servers, chains;
+    for (const auto& s : S->servers)
+        servers.push_back(mpx::jobj({{"server_id", mpx::jstr(s.id.toStdString())},
+                                      {"domain", mpx::jstr(s.title().toStdString())},
+                                      {"slot", mpx::jstr(s.slot.toStdString())}}));
+    for (const auto& c : S->chains) {
+        std::vector<mpx::J> hops;
+        for (const auto& h : c.hops)
+            hops.push_back(mpx::jobj({{"server_id", mpx::jstr(h.server_id.toStdString())},
+                                       {"domain", mpx::jstr(h.domain.toStdString())}}));
+        chains.push_back(mpx::jobj({{"name", mpx::jstr(c.name.toStdString())},
+                                     {"status", mpx::jstr(c.status.toStdString())},
+                                     {"hops", mpx::jarr(std::move(hops))}}));
+    }
+    return QString::fromStdString(mpx::jobj({{"enabled", mpx::jbool(S->enabled)},
+                                              {"status", mpx::jstr(S->status.toStdString())},
+                                              {"servers", mpx::jarr(std::move(servers))},
+                                              {"chains", mpx::jarr(std::move(chains))}}).dump());
+}
+
+class LocalApi : public QThread {
+public:
+    void run() override {
+        QString key = clientApiKey();
+        QTcpServer srv;
+        if (!srv.listen(QHostAddress::LocalHost, 19080)) {
+            logm("локальный api не слушает: " + srv.errorString());
+            return;
+        }
+        logm("локальный api 127.0.0.1:19080");
+        while (!isInterruptionRequested()) {
+            if (!srv.waitForNewConnection(200)) continue;
+            while (srv.hasPendingConnections()) serve(srv.nextPendingConnection(), key);
+        }
+    }
+    void serve(QTcpSocket* sock, const QString& key) {
+        auto finish = [&](int code, const QString& text) {
+            QByteArray b = text.toUtf8();
+            QByteArray reason = code == 200 ? "OK" : code == 401 ? "Unauthorized" : "Error";
+            QByteArray resp = "HTTP/1.1 " + QByteArray::number(code) + " " + reason +
+                              "\r\nContent-Type: application/json\r\nContent-Length: " + QByteArray::number(b.size()) +
+                              "\r\nConnection: close\r\n\r\n" + b;
+            sock->write(resp);
+            sock->waitForBytesWritten(1000);
+            sock->disconnectFromHost();
+            sock->deleteLater();
+        };
+        if (!sock->waitForReadyRead(2000)) { sock->deleteLater(); return; }
+        QByteArray req = sock->readAll();
+        while (!req.contains("\r\n\r\n") && sock->waitForReadyRead(500)) req += sock->readAll();
+        int hdr = req.indexOf("\r\n\r\n");
+        if (hdr < 0) { finish(400, "{\"error\":\"bad request\"}"); return; }
+        QByteArray head = req.left(hdr);
+        QByteArray body = req.mid(hdr + 4);
+        QList<QByteArray> lines = head.split('\n');
+        QList<QByteArray> parts = lines.value(0).trimmed().split(' ');
+        QString method = QString::fromUtf8(parts.value(0));
+        QString path = QString::fromUtf8(parts.value(1));
+        int len = 0;
+        QString got;
+        for (const QByteArray& line : lines) {
+            QByteArray low = line.toLower();
+            if (low.startsWith("content-length:")) len = line.mid(15).trimmed().toInt();
+            if (low.startsWith("x-api-key:")) got = QString::fromUtf8(line.mid(10)).trimmed();
+        }
+        while (body.size() < len && sock->waitForReadyRead(500)) body += sock->readAll();
+        body.truncate(len);
+        if (got != key) { finish(401, "{\"error\":\"unauthorized\"}"); return; }
+        if (method == "GET" && path == "/v1/state") { finish(200, stateJson()); return; }
+        if (method == "POST" && path == "/v1/servers") {
+            ServerInfo info = server_from_text(QString::fromUtf8(body));
+            if (info.id.isEmpty() || info.key.isEmpty()) { finish(400, "{\"error\":\"bad key\"}"); return; }
+            upsert_server(info);
+            save_state();
+            { std::lock_guard<std::mutex> g(S->mu); S->api_touch = true; }
+            finish(200, "{\"ok\":true,\"server_id\":\"" + info.id + "\"}");
+            return;
+        }
+        if (method == "POST" && path == "/v1/connect") {
+            bool on = !QString::fromUtf8(body).contains("false");
+            { std::lock_guard<std::mutex> g(S->mu); S->enabled = on; if (!on) S->status = "выключено"; }
+            finish(200, "{\"ok\":true}");
+            return;
+        }
+        finish(404, "{\"error\":\"not found\"}");
+    }
+};
+
+LocalApi* localApi = nullptr;
+
+void startLocalApi() {
+    if (localApi) return;
+    localApi = new LocalApi;
+    localApi->start();
+}
+
+#ifdef _WIN32
+QString clientProcessName(QTcpSocket* sock) {
+    quint16 peer = sock->peerPort();
+    DWORD size = 0;
+    GetExtendedTcpTable(nullptr, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
+    if (size == 0) return {};
+    std::vector<char> buf(size);
+    if (GetExtendedTcpTable(buf.data(), &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) != NO_ERROR) return {};
+    auto* table = reinterpret_cast<MIB_TCPTABLE_OWNER_PID*>(buf.data());
+    auto nport = [](DWORD p) { return (quint16)(((p & 0xff) << 8) | ((p >> 8) & 0xff)); };
+    DWORD pid = 0;
+    for (DWORD i = 0; i < table->dwNumEntries; i++) {
+        const auto& row = table->table[i];
+        if (nport(row.dwRemotePort) == 1080 && nport(row.dwLocalPort) == peer) {
+            pid = row.dwOwningPid;
+            break;
+        }
+    }
+    if (!pid) return {};
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return {};
+    wchar_t path[MAX_PATH];
+    DWORD n = MAX_PATH;
+    QString name;
+    if (QueryFullProcessImageNameW(h, 0, path, &n)) name = QFileInfo(QString::fromWCharArray(path)).fileName();
+    CloseHandle(h);
+    return name;
+}
+#else
+QString clientProcessName(QTcpSocket*) { return {}; }
+#endif
+
+bool ruleMatches(const Rule& rule, const QString& proc, const QString& host) {
+    for (QString app : rule.apps) {
+        app = app.trimmed();
+        if (!app.isEmpty() && proc.compare(app, Qt::CaseInsensitive) == 0) return true;
+    }
+    QString h = host.toLower();
+    for (QString domain : rule.domains) {
+        domain = domain.trimmed().toLower();
+        if (domain.isEmpty()) continue;
+        if (h == domain || h.endsWith("." + domain)) return true;
+    }
+    for (QString ip : rule.ips) {
+        if (h == ip.trimmed()) return true;
+    }
+    return false;
+}
+
+class HttpDial : public QThread {
+public:
+    QTcpSocket* local = nullptr;
+    void run() override {
+        if (!local->waitForReadyRead(8000)) { local->disconnectFromHost(); return; }
+        QByteArray req = local->readAll();
+        while (!req.contains("\r\n\r\n") && local->waitForReadyRead(2000)) req += local->readAll();
+        int hdrEnd = req.indexOf("\r\n\r\n");
+        if (hdrEnd < 0) { local->disconnectFromHost(); return; }
+        QByteArray head = req.left(hdrEnd);
+        QByteArray first = head.left(head.indexOf("\r\n"));
+        QList<QByteArray> parts = first.split(' ');
+        QString method = QString::fromLatin1(parts.value(0));
+        QString target;
+        QByteArray pending;
+        if (method == "CONNECT" && parts.size() >= 2) {
+            target = QString::fromLatin1(parts[1]);
+            local->write("HTTP/1.1 200 Connection Established\r\n\r\n");
+            local->waitForBytesWritten(1000);
+        } else {
+            QString url = QString::fromLatin1(parts.value(1));
+            QUrl u(url);
+            if (u.host().isEmpty()) {
+                for (const QByteArray& line : head.split('\n'))
+                    if (line.toLower().startsWith("host:")) u.setHost(QString::fromLatin1(line.mid(5).trimmed()));
+            }
+            int port = u.port(method == "CONNECT" ? 443 : 80);
+            target = u.host() + ":" + QString::number(port);
+            pending = req;
+        }
+        if (target.isEmpty()) { local->disconnectFromHost(); return; }
+        QString hostOnly = target;
+        int colon = target.lastIndexOf(':');
+        if (colon > 0) hostOnly = target.left(colon);
+        QString proc = clientProcessName(local);
+        int wantUid = -1;
+        int fallbackUid = -1;
+        QString routeName, routeId;
+        {
+            std::lock_guard<std::mutex> g(S->mu);
+            for (const auto& c : S->chains) {
+                if (!c.enabled) continue;
+                if (c.fallback) { if (fallbackUid < 0) fallbackUid = c.uid; continue; }
+                if (ruleMatches(c.entry, proc, hostOnly)) { wantUid = c.uid; routeName = c.name; routeId = c.id_hex; break; }
+            }
+            if (wantUid < 0) wantUid = fallbackUid;
+            if (wantUid >= 0 && routeName.isEmpty()) {
+                for (const auto& c : S->chains)
+                    if (c.uid == wantUid) { routeName = c.name; routeId = c.id_hex; }
+            }
+        }
+        bool matched = wantUid >= 0;
+        logm(QString("route proc=%1 target=%2 -> %3 chain=%4").arg(proc.isEmpty() ? QString("-") : proc, target, matched ? routeName : QString("direct"), matched ? routeId.left(16) : QString("-")));
+        if (!matched) {
+            QTcpSocket up;
+            up.connectToHost(hostOnly, target.mid(colon + 1).toUShort());
+            if (!up.waitForConnected(8000)) { local->disconnectFromHost(); return; }
+            if (!pending.isEmpty()) up.write(pending);
+            while (!isInterruptionRequested()) {
+                if (local->waitForReadyRead(15)) up.write(local->readAll());
+                if (up.waitForReadyRead(15)) local->write(up.readAll());
+                if (local->state() == QAbstractSocket::UnconnectedState || up.state() == QAbstractSocket::UnconnectedState) break;
+            }
+            local->disconnectFromHost();
+            return;
+        }
+        ServerInfo srv;
+        std::array<uint8_t, 16> chain{};
+        mpx::Bytes sess;
+        QString peer;
+        bool insecure = true;
+        bool found = false;
+        for (int i = 0; i < 80 && !found; i++) {
+            {
+                std::lock_guard<std::mutex> g(S->mu);
+                peer = S->peer;
+                insecure = S->insecure;
+                for (const auto& c : S->chains) {
+                    if (c.uid != wantUid) continue;
+                    if (!c.ready || c.session.size() != 32 || c.hops.empty()) continue;
+                    for (const auto& s : S->servers) {
+                        if (s.id != c.hops[0].server_id) continue;
+                        if (!c.hops[0].slot.isEmpty() && s.slot != c.hops[0].slot) continue;
+                        srv = s;
+                        break;
+                    }
+                    chain = c.live;
+                    sess = c.session;
+                    if (!c.hops[0].domain.isEmpty()) srv.domains = QStringList{c.hops[0].domain};
+                    found = !srv.id.isEmpty();
+                    break;
+                }
+            }
+            if (!found) QThread::msleep(100);
+        }
+        if (!found) {
+            local->write("HTTP/1.1 502 Chain down\r\nContent-Length: 0\r\n\r\n");
+            local->disconnectFromHost();
+            logm("прокси: цепочка ещё не готова для " + target);
+            return;
+        }
+        QString domain = srv.domains.isEmpty() ? QString() : srv.domains.first();
+        QString port = srv.port.isEmpty() ? peer : srv.port;
+        mpx::QtPipe pipe;
+        if (!pipe.connect_host(domain, port.toUShort(), insecure)) {
+            local->write("HTTP/1.1 502 Upstream\r\nContent-Length: 0\r\n\r\n");
+            local->disconnectFromHost();
+            logm("прокси: нет связи с " + domain);
+            return;
+        }
+        QString via = pipe.peer_ip();
+        if (!via.isEmpty()) {
+            std::lock_guard<std::mutex> g(S->mu);
+            for (auto& c : S->chains) {
+                if (c.uid != wantUid || c.hops.empty()) continue;
+                c.hops[0].live_ip = via;
+                c.hops[0].live_for = domain;
+            }
+        }
+        mpx::H2Post post(&pipe);
+        if (!post.open(domain.toStdString(), "/api/v1/sync", "application/json")) {
+            local->disconnectFromHost();
+            logm("прокси: узел не принял поток");
+            return;
+        }
+        uint8_t key[32];
+        std::memcpy(key, sess.data(), 32);
+        auto send_frame = [&](uint8_t type, const QByteArray& plain) {
+            mpx::Bytes ct = mpx::seal(key, chain.data(), 16, (const uint8_t*)plain.data(), plain.size());
+            mpx::Frame f;
+            f.type = type;
+            f.chain = chain;
+            f.payload = ct;
+            mpx::Bytes enc;
+            mpx::append_frame(enc, f);
+            post.write(enc.data(), enc.size());
+        };
+        QByteArray meta = QString("{\"proto\":\"tcp\",\"target\":\"%1\"}").arg(target).toUtf8();
+        send_frame(mpx::kControl, meta);
+        if (!pending.isEmpty()) send_frame(mpx::kData, pending);
+        mpx::Bytes inbox;
+        while (!isInterruptionRequested()) {
+            if (local->waitForReadyRead(15)) {
+                QByteArray in = local->readAll();
+                if (!in.isEmpty()) send_frame(mpx::kData, in);
+            }
+            uint8_t buf[8192];
+            int n = post.read_some(buf, sizeof(buf), 15);
+            if (n > 0) {
+                inbox.insert(inbox.end(), buf, buf + n);
+                mpx::Frame f;
+                while (mpx::take_frame(inbox, f)) {
+                    if (f.type == mpx::kPad) continue;
+                    mpx::Bytes plain = mpx::open_aead(key, chain.data(), 16, f.payload.data(), f.payload.size());
+                    if (!plain.empty()) local->write((const char*)plain.data(), (int)plain.size());
+                }
+            }
+            if (local->state() == QAbstractSocket::UnconnectedState) break;
+        }
+        local->disconnectFromHost();
+        logm("прокси закрыл " + target);
+    }
+};
+
+class ProxyThread : public QThread {
+public:
+    void run() override {
+        QTcpServer srv;
+        if (!srv.listen(QHostAddress::LocalHost, 1080)) {
+            logm("прокси не слушает 1080: " + srv.errorString());
+            return;
+        }
+        logm("локальный прокси 127.0.0.1:1080, правила берутся из входа цепочек");
+        while (!isInterruptionRequested()) {
+            if (!srv.waitForNewConnection(200)) continue;
+            while (srv.hasPendingConnections()) {
+                QTcpSocket* c = srv.nextPendingConnection();
+                auto* d = new HttpDial;
+                d->local = c;
+                c->setParent(nullptr);
+                c->moveToThread(d);
+                d->start();
+            }
+        }
+    }
+};
+
+ProxyThread* proxyTh = nullptr;
+void startProxy() {
+    if (proxyTh) return;
+    proxyTh = new ProxyThread;
+    proxyTh->start();
+}
+
+class Mark : public QWidget {
+public:
+    Face kind = Face::Off;
+    explicit Mark(QWidget* parent = nullptr) : QWidget(parent) {
+        setFixedSize(22, 22);
+        setToolTip("состояние цепочки");
+    }
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        QColor col = kind == Face::Live ? QColor("#3cba6e") : kind == Face::Stale ? QColor("#e0b15a") : kind == Face::Init ? QColor("#c4b496") : QColor("#e06c6c");
+        p.setPen(QPen(col, 2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        if (kind == Face::Live) {
+            p.drawLine(QPointF(5, 12), QPointF(9, 16));
+            p.drawLine(QPointF(9, 16), QPointF(17, 6));
+        } else if (kind == Face::Stale) {
+            p.drawEllipse(QRectF(3.5, 3.5, 15, 15));
+            p.drawLine(QPointF(11, 11), QPointF(11, 7));
+            p.drawLine(QPointF(11, 11), QPointF(15, 13));
+        } else if (kind == Face::Init) {
+            p.drawLine(QPointF(6, 4), QPointF(16, 4));
+            p.drawLine(QPointF(6, 18), QPointF(16, 18));
+            p.drawLine(QPointF(6, 4), QPointF(16, 18));
+            p.drawLine(QPointF(16, 4), QPointF(6, 18));
+        } else {
+            p.drawLine(QPointF(6, 6), QPointF(16, 16));
+            p.drawLine(QPointF(16, 6), QPointF(6, 16));
+        }
+    }
+};
+
+class Win : public QMainWindow {
+public:
+    Win() {
+        setWindowTitle("myproxy — цепочки");
+        resize(1180, 820);
+        auto* root = new QWidget;
+        root->setObjectName("root");
+        auto* lay = new QVBoxLayout(root);
+        lay->setContentsMargins(22, 18, 22, 18);
+        lay->setSpacing(12);
+
+        auto* top = new QHBoxLayout;
+        auto* titles = new QVBoxLayout;
+        auto* brand = new QLabel("myproxy — редактор цепочек");
+        brand->setObjectName("brand");
+        auto* hint = new QLabel("Сначала добавьте серверы. Сами они в цепочку не попадают: цепочку вы собираете справа, слева направо.");
+        hint->setObjectName("muted");
+        hint->setWordWrap(true);
+        titles->addWidget(brand);
+        titles->addWidget(hint);
+        top->addLayout(titles, 1);
+        themeBtn = new QPushButton("Светлая тема");
+        themeBtn->setObjectName("ghost");
+        connectBtn = new QPushButton("Подключить");
+        connectBtn->setObjectName("primary");
+        top->addWidget(themeBtn, 0, Qt::AlignTop);
+        top->addWidget(connectBtn, 0, Qt::AlignTop);
+        lay->addLayout(top);
+
+        auto* statusCard = card();
+        auto* statusLay = new QVBoxLayout(statusCard);
+        statusLay->setContentsMargins(16, 12, 16, 12);
+        state = new QLabel("выключено");
+        state->setObjectName("statusIdle");
+        serverLine = new QLabel("Серверы слева, цепочки справа.");
+        serverLine->setObjectName("muted");
+        serverLine->setWordWrap(true);
+        statusLay->addWidget(state);
+        statusLay->addWidget(serverLine);
+        lay->addWidget(statusCard);
+
+        auto* body = new QHBoxLayout;
+        auto* serverCard = card();
+        auto* serverLay = new QVBoxLayout(serverCard);
+        serverLay->setContentsMargins(14, 12, 14, 12);
+        auto* serverTitle = new QLabel("Серверы");
+        serverTitle->setObjectName("cardTitle");
+        auto* serverHint = new QLabel("Список узлов, с которых можно собирать звенья. Добавление сюда цепочку не меняет.");
+        serverHint->setObjectName("muted");
+        serverHint->setWordWrap(true);
+        servers = new QListWidget;
+        servers->setObjectName("field");
+        import = new QPlainTextEdit;
+        import->setObjectName("field");
+        import->setPlaceholderText("Ключ mpx-slot-v1 с портала узла");
+        import->setFixedHeight(88);
+        auto* imp = new QPushButton("Добавить сервер");
+        imp->setObjectName("ghost");
+        auto* drop = new QPushButton("Убрать сервер");
+        drop->setObjectName("ghost");
+        serverLay->addWidget(serverTitle);
+        serverLay->addWidget(serverHint);
+        serverLay->addWidget(servers, 1);
+        serverLay->addWidget(import);
+        auto* serverBtns = new QHBoxLayout;
+        serverBtns->addWidget(imp);
+        serverBtns->addWidget(drop);
+        serverLay->addLayout(serverBtns);
+        body->addWidget(serverCard, 2);
+
+        auto* chainCard = card();
+        auto* chainOuter = new QVBoxLayout(chainCard);
+        chainOuter->setContentsMargins(14, 12, 14, 12);
+        auto* chainHead = new QHBoxLayout;
+        auto* chainTitle = new QLabel("Цепочки");
+        chainTitle->setObjectName("cardTitle");
+        auto* addChain = new QPushButton("Новая цепочка");
+        addChain->setObjectName("ghost");
+        chainHead->addWidget(chainTitle);
+        chainHead->addStretch(1);
+        chainHead->addWidget(addChain);
+        auto* chainHint = new QLabel("Цепочки стоят одна под другой. Внутри каждой ход слева направо: вход, затем звенья. Верхняя проверяется первой. Двойной щелчок по звену открывает его настройки.");
+        chainHint->setObjectName("muted");
+        chainHint->setWordWrap(true);
+        auto* scroll = new QScrollArea;
+        scroll->setWidgetResizable(true);
+        scroll->setFrameShape(QFrame::NoFrame);
+        auto* chainHost = new QWidget;
+        chainLay = new QVBoxLayout(chainHost);
+        chainLay->setAlignment(Qt::AlignTop);
+        chainLay->setSpacing(10);
+        scroll->setWidget(chainHost);
+        chainOuter->addLayout(chainHead);
+        chainOuter->addWidget(chainHint);
+        chainOuter->addWidget(scroll, 1);
+        body->addWidget(chainCard, 5);
+        lay->addLayout(body, 1);
+
+        auto* opt = card();
+        auto* optLay = new QHBoxLayout(opt);
+        optLay->setContentsMargins(14, 10, 14, 10);
+        peer = new QLineEdit("18443");
+        peer->setObjectName("field");
+        peer->setMaximumWidth(100);
+        reann = new QSpinBox;
+        reann->setRange(15, 600);
+        reann->setValue(60);
+        reann->setSuffix(" с");
+        bypassGlobal = new QCheckBox("Разрешить обход упавших серверов");
+        bypassGlobal->setChecked(true);
+        rotateEvery = new QCheckBox("Каждые 3 минуты менять, с какого сервера начинается цепочка");
+        optLay->addWidget(new QLabel("Порт узлов"));
+        optLay->addWidget(peer);
+        optLay->addSpacing(12);
+        optLay->addWidget(new QLabel("Переобъявление"));
+        optLay->addWidget(reann);
+        optLay->addSpacing(12);
+        optLay->addWidget(bypassGlobal);
+        optLay->addWidget(rotateEvery);
+        optLay->addStretch(1);
+        lay->addWidget(opt);
+
+        auto* logCard = card();
+        auto* logLay = new QVBoxLayout(logCard);
+        logLay->setContentsMargins(14, 10, 14, 10);
+        auto* logTitle = new QLabel("Журнал");
+        logTitle->setObjectName("cardTitle");
+        logBox = new QPlainTextEdit;
+        logBox->setObjectName("field");
+        logBox->setReadOnly(true);
+        logBox->setFixedHeight(120);
+        logLay->addWidget(logTitle);
+        logLay->addWidget(logBox);
+        lay->addWidget(logCard);
+
+        setCentralWidget(root);
+        QFile themeFile(dataDir() + "/theme.txt");
+        dark = !(themeFile.open(QIODevice::ReadOnly) && themeFile.readAll().trimmed() == "light");
+        applyTheme();
+        load_state();
+        syncWidgets();
+        uiGen++;
+
+        connect(imp, &QPushButton::clicked, this, [this] { addServer(); });
+        connect(drop, &QPushButton::clicked, this, [this] { removeServer(); });
+        connect(addChain, &QPushButton::clicked, this, [this] { addChainRow(); });
+        connect(themeBtn, &QPushButton::clicked, this, [this] {
+            dark = !dark;
+            QDir().mkpath(dataDir());
+            QFile f(dataDir() + "/theme.txt");
+            if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) f.write(dark ? "dark" : "light");
+            applyTheme();
+        });
+        connect(connectBtn, &QPushButton::clicked, this, [this] {
+            pullOptions();
+            save_state();
+            std::lock_guard<std::mutex> g(S->mu);
+            S->enabled = !S->enabled;
+            if (!S->enabled) {
+                S->status = "выключено";
+                for (auto& c : S->chains) markPhase(c, Face::Off, "не подключена");
+            } else {
+                for (auto& c : S->chains)
+                    if (!c.ready) markPhase(c, Face::Init, "ожидает инициализации");
+            }
+        });
+        connect(peer, &QLineEdit::editingFinished, this, [this] { pullOptions(); save_state(); });
+        connect(reann, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { pullOptions(); save_state(); });
+        connect(bypassGlobal, &QCheckBox::toggled, this, [this](bool) { pullOptions(); save_state(); });
+        connect(rotateEvery, &QCheckBox::toggled, this, [this](bool) { pullOptions(); save_state(); });
+        ann = new AnnThread;
+        ann->start();
+        startLocalApi();
+        startProxy();
+#ifdef _WIN32
+        installCaptureProxy();
+        undoFirefoxOverride();
+        connect(qApp, &QApplication::aboutToQuit, this, [] { restoreSystemProxy(); });
+#endif
+        startTimer(400);
+    }
+
+    QFrame* card() {
+        auto* f = new QFrame;
+        f->setObjectName("card");
+        f->setAttribute(Qt::WA_StyledBackground, true);
+        return f;
+    }
+
+    void applyTheme() {
+        const char* qss = dark ? R"(
+            QWidget#root, QMainWindow, QScrollArea, QScrollArea > QWidget > QWidget { background: #12151c; color: #e8edf5; font: 14px "Segoe UI"; }
+            QLabel, QCheckBox { color: #e8edf5; background: transparent; }
+            QCheckBox::indicator { width: 16px; height: 16px; }
+            QLabel#brand { font: 600 22px "Segoe UI"; color: #f4efe6; }
+            QLabel#muted, QLabel#sub { color: #a9b4c4; }
+            QLabel#cardTitle, QLabel#chipTitle { color: #f4efe6; font: 600 15px "Segoe UI"; }
+            QLabel#statusIdle { color: #f0d7a4; font: 600 18px "Segoe UI"; }
+            QLabel#statusOn { color: #9ddeb6; font: 600 18px "Segoe UI"; }
+            QLabel#statusBad { color: #f0b4b0; font: 600 18px "Segoe UI"; }
+            QFrame#card { background: #1c2230; border: 1px solid #31384a; border-radius: 14px; }
+            QFrame#entry { background: #2c261c; border: 1px solid #8a6a3b; border-radius: 12px; }
+            QFrame#hop { background: #243044; border: 1px solid #3d516c; border-radius: 12px; }
+            QLineEdit, QPlainTextEdit, QListWidget, QComboBox, QSpinBox { background: #10141c; color: #f2f5f8; border: 1px solid #3a4256; border-radius: 10px; padding: 6px; }
+            QPushButton#primary { background: #e0a15a; color: #24180d; border: 0; border-radius: 10px; padding: 10px 16px; font-weight: 600; }
+            QPushButton#ghost { background: transparent; color: #e8edf5; border: 1px solid #4a5368; border-radius: 10px; padding: 8px 12px; }
+            QPushButton#ghost:hover { background: #2a3142; }
+        )" : R"(
+            QWidget#root, QMainWindow, QScrollArea, QScrollArea > QWidget > QWidget { background: #f3efe6; color: #241f18; font: 14px "Segoe UI"; }
+            QLabel, QCheckBox { color: #241f18; background: transparent; }
+            QLabel#brand { font: 600 22px "Segoe UI"; color: #1b160f; }
+            QLabel#muted, QLabel#sub { color: #5e574c; }
+            QLabel#cardTitle, QLabel#chipTitle { color: #1b160f; font: 600 15px "Segoe UI"; }
+            QLabel#statusIdle { color: #8a5a12; font: 600 18px "Segoe UI"; }
+            QLabel#statusOn { color: #1d6b3a; font: 600 18px "Segoe UI"; }
+            QLabel#statusBad { color: #9d2c2c; font: 600 18px "Segoe UI"; }
+            QFrame#card { background: #fffdf8; border: 1px solid #e4d8c4; border-radius: 14px; }
+            QFrame#entry { background: #fff6e8; border: 1px solid #c4924e; border-radius: 12px; }
+            QFrame#hop { background: #f7f4ee; border: 1px solid #d5cbbd; border-radius: 12px; }
+            QLineEdit, QPlainTextEdit, QListWidget, QComboBox, QSpinBox { background: #ffffff; color: #1b160f; border: 1px solid #d9cbb6; border-radius: 10px; padding: 6px; }
+            QPushButton#primary { background: #9a6230; color: #fffaf3; border: 0; border-radius: 10px; padding: 10px 16px; font-weight: 600; }
+            QPushButton#ghost { background: transparent; color: #241f18; border: 1px solid #c9b89a; border-radius: 10px; padding: 8px 12px; }
+        )";
+        setStyleSheet(QString::fromUtf8(qss));
+        themeBtn->setText(dark ? "Светлая тема" : "Тёмная тема");
+    }
+
+    void pullOptions() {
+        std::lock_guard<std::mutex> g(S->mu);
+        S->peer = peer->text().trimmed();
+        S->reannounce = reann->value();
+        S->bypass_global = bypassGlobal->isChecked();
+        S->rotate_sec = rotateEvery->isChecked() ? 180 : 0;
+    }
+
+    void syncWidgets() {
+        std::lock_guard<std::mutex> g(S->mu);
+        peer->setText(S->peer);
+        reann->setValue(S->reannounce);
+        bypassGlobal->setChecked(S->bypass_global);
+        rotateEvery->setChecked(S->rotate_sec >= 30);
+    }
+
+    void refillServers() {
+        servers->clear();
+        std::vector<ServerInfo> copy;
+        { std::lock_guard<std::mutex> g(S->mu); copy = S->servers; }
+        for (const auto& s : copy) {
+            auto* item = new QListWidgetItem(s.title() + "   " + s.slot);
+            item->setData(Qt::UserRole, s.id + "\n" + s.slot);
+            servers->addItem(item);
+        }
+    }
+
+    ChainCfg* chainBy(int uid) {
+        for (auto& c : S->chains)
+            if (c.uid == uid) return &c;
+        return nullptr;
+    }
+
+    void addServer() {
+        QString text = import->toPlainText().trimmed();
+        if (text.startsWith("{")) {
+            bool ok = false;
+            mpx::J j = mpx::J::parse(text.toStdString(), &ok);
+            if (!ok) { logm("не разобран JSON"); return; }
+            const mpx::J* arr = j.get("servers");
+            if (arr) {
+                for (auto& s : arr->a) {
+                    ServerInfo info;
+                    info.id = QString::fromStdString(s.str("server_id"));
+                    info.domains = jstrings(s.get("domains"));
+                    info.slot = QString::fromStdString(s.str("slot_public"));
+                    info.key = QString::fromStdString(s.str("slot_key"));
+                    info.port = QString::fromStdString(s.str("port"));
+                    upsert_server(info);
+                }
+            } else if (!j.str("server_id").empty()) {
+                ServerInfo info;
+                info.id = QString::fromStdString(j.str("server_id"));
+                info.domains = jstrings(j.get("domains"));
+                info.slot = QString::fromStdString(j.str("slot_public"));
+                info.key = QString::fromStdString(j.str("slot_key"));
+                info.port = QString::fromStdString(j.str("port"));
+                upsert_server(info);
+            }
+            import->clear();
+            save_state();
+            serversGen++;
+            logm("серверы добавлены в список, цепочки не изменены");
+            return;
+        }
+        ServerInfo info = server_from_text(text);
+        if (info.id.isEmpty() || info.key.isEmpty()) { logm("ключ не распознан"); return; }
+        upsert_server(info);
+        import->clear();
+        save_state();
+        serversGen++;
+        logm("сервер добавлен: " + info.title());
+    }
+
+    void removeServer() {
+        auto* item = servers->currentItem();
+        if (!item) return;
+        QString key = item->data(Qt::UserRole).toString();
+        auto parts = key.split('\n');
+        if (parts.size() < 2) return;
+        {
+            std::lock_guard<std::mutex> g(S->mu);
+            S->servers.erase(std::remove_if(S->servers.begin(), S->servers.end(), [&](const ServerInfo& s) {
+                return s.id == parts[0] && s.slot == parts[1];
+            }), S->servers.end());
+            for (auto& c : S->chains)
+                c.hops.erase(std::remove_if(c.hops.begin(), c.hops.end(), [&](const ChainCfg::Hop& h) { return h.server_id == parts[0]; }), c.hops.end());
+        }
+        save_state();
+        serversGen++;
+        uiGen++;
+    }
+
+    void addChainRow() {
+        {
+            std::lock_guard<std::mutex> g(S->mu);
+            ChainCfg c;
+            c.uid = S->next_uid++;
+            c.name = "Цепочка " + QString::number((int)S->chains.size() + 1);
+            S->chains.push_back(c);
+        }
+        save_state();
+        uiGen++;
+    }
+
+    void editEntry(int uid) {
+        Rule rule;
+        {
+            std::lock_guard<std::mutex> g(S->mu);
+            ChainCfg* c = chainBy(uid);
+            if (!c) return;
+            rule = c->entry;
+        }
+        QDialog dlg(this);
+        dlg.setWindowTitle("Вход цепочки");
+        auto* lay = new QVBoxLayout(&dlg);
+        auto* hint = new QLabel("В цепочку попадает только то, что здесь перечислено. Пустые поля ничего не забирают. По одному значению на строку.");
+        hint->setWordWrap(true);
+        auto* apps = new QPlainTextEdit(rule.apps.join("\n"));
+        auto* domains = new QPlainTextEdit(rule.domains.join("\n"));
+        auto* rest = new QCheckBox("Весь остальной трафик, который не забрали цепочки выше");
+        rest->setChecked(false);
+        {
+            std::lock_guard<std::mutex> g(S->mu);
+            if (ChainCfg* c = chainBy(uid)) rest->setChecked(c->fallback);
+        }
+        auto* ips = new QPlainTextEdit(rule.ips.join("\n"));
+        apps->setPlaceholderText("chrome.exe");
+        domains->setPlaceholderText("example.com");
+        ips->setPlaceholderText("1.2.3.4");
+        apps->setFixedHeight(70);
+        domains->setFixedHeight(70);
+        ips->setFixedHeight(70);
+        lay->addWidget(hint);
+        lay->addWidget(new QLabel("Приложения"));
+        lay->addWidget(apps);
+        lay->addWidget(new QLabel("Домены"));
+        lay->addWidget(domains);
+        lay->addWidget(new QLabel("IP"));
+        lay->addWidget(ips);
+        lay->addWidget(rest);
+        auto* box = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        lay->addWidget(box);
+        connect(box, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+        connect(box, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+        if (dlg.exec() != QDialog::Accepted) return;
+        {
+            std::lock_guard<std::mutex> g(S->mu);
+            ChainCfg* c = chainBy(uid);
+            if (!c) return;
+            c->entry.apps = textLines(apps);
+            c->entry.domains = textLines(domains);
+            c->entry.ips = textLines(ips);
+            c->fallback = rest->isChecked();
+        }
+        save_state();
+        uiGen++;
+    }
+
+    void editHop(int uid, int index) {
+        std::vector<ServerInfo> pool;
+        ChainCfg snapshot;
+        {
+            std::lock_guard<std::mutex> g(S->mu);
+            pool = S->servers;
+            ChainCfg* c = chainBy(uid);
+            if (!c || index < 0 || index >= (int)c->hops.size()) return;
+            snapshot = *c;
+        }
+        if (pool.empty()) { logm("сначала добавьте сервер слева"); return; }
+        QDialog dlg(this);
+        dlg.setWindowTitle("Звено цепочки");
+        dlg.resize(420, 360);
+        auto* lay = new QFormLayout(&dlg);
+        auto* serverBox = new QComboBox;
+        auto* domainBox = new QComboBox;
+        int current = 0;
+        for (int i = 0; i < (int)pool.size(); i++) {
+            serverBox->addItem(pool[i].title() + "  " + pool[i].slot, pool[i].id);
+            if (pool[i].id == snapshot.hops[index].server_id) current = i;
+        }
+        auto fillDomains = [&](int i) {
+            domainBox->clear();
+            if (i < 0 || i >= (int)pool.size()) return;
+            for (const QString& d : pool[i].domains) domainBox->addItem(d);
+            int at = domainBox->findText(snapshot.hops[index].domain);
+            if (at >= 0) domainBox->setCurrentIndex(at);
+        };
+        serverBox->setCurrentIndex(current);
+        fillDomains(current);
+        connect(serverBox, qOverload<int>(&QComboBox::currentIndexChanged), &dlg, fillDomains);
+        auto* mode = new QComboBox;
+        mode->addItem("Авто", "auto");
+        mode->addItem("Вкл", "on");
+        mode->addItem("Выкл", "off");
+        int modeAt = mode->findData(snapshot.skip_mode);
+        if (modeAt >= 0) mode->setCurrentIndex(modeAt);
+        auto* n = new QSpinBox;
+        auto* m = new QSpinBox;
+        n->setRange(0, 8);
+        m->setRange(0, 16);
+        n->setValue(snapshot.max_n);
+        m->setValue(snapshot.max_m);
+        auto* choices = new QListWidget;
+        choices->setMaximumHeight(90);
+        auto showChoices = [&]() {
+            choices->clear();
+            snapshot.hops[index].sync();
+            for (int i = 0; i < (int)snapshot.hops[index].choices.size(); i++) {
+                const auto& ch = snapshot.hops[index].choices[i];
+                QString label = ch.domain.isEmpty() ? ch.server_id : ch.domain;
+                if (i == snapshot.hops[index].pick) label += "  · сейчас";
+                choices->addItem(label);
+            }
+        };
+        snapshot.hops[index].sync();
+        showChoices();
+        auto* addSrv = new QPushButton("Добавить сервер в это звено");
+        auto* delSrv = new QPushButton("Удалить сервер из звена");
+        connect(addSrv, &QPushButton::clicked, &dlg, [&] {
+            int si = serverBox->currentIndex();
+            if (si < 0 || si >= (int)pool.size()) return;
+            ChainCfg::Hop::Choice ch;
+            ch.server_id = pool[si].id;
+            ch.domain = domainBox->currentText();
+            ch.slot = pool[si].slot;
+            for (const auto& have : snapshot.hops[index].choices)
+                if (have.server_id == ch.server_id && have.domain == ch.domain) return;
+            snapshot.hops[index].choices.push_back(ch);
+            snapshot.hops[index].sync();
+            showChoices();
+        });
+        connect(delSrv, &QPushButton::clicked, &dlg, [&] {
+            auto& hop = snapshot.hops[index];
+            if (hop.choices.size() <= 1) return;
+            int row = choices->currentRow();
+            if (row < 0) row = hop.pick;
+            if (row < 0 || row >= (int)hop.choices.size()) return;
+            hop.choices.erase(hop.choices.begin() + row);
+            if (hop.pick >= (int)hop.choices.size()) hop.pick = (int)hop.choices.size() - 1;
+            hop.sync();
+            showChoices();
+            if (hop.pick >= 0 && hop.pick < choices->count()) choices->setCurrentRow(hop.pick);
+        });
+        auto* poolBtns = new QHBoxLayout;
+        poolBtns->addWidget(addSrv);
+        poolBtns->addWidget(delSrv);
+        auto* poolHint = new QLabel("При каждом переобъявлении звено берёт следующий сервер из этого списка.");
+        poolHint->setWordWrap(true);
+        lay->addRow(poolHint);
+        lay->addRow(choices);
+        lay->addRow(poolBtns);
+        lay->addRow("Сервер", serverBox);
+        lay->addRow("Домен", domainBox);
+        lay->addRow("Обход упавших", mode);
+        lay->addRow("Подряд не больше", n);
+        lay->addRow("За жизнь цепочки не больше", m);
+        auto* box = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        auto* left = box->addButton("Левее", QDialogButtonBox::ActionRole);
+        auto* right = box->addButton("Правее", QDialogButtonBox::ActionRole);
+        auto* rm = box->addButton("Убрать звено", QDialogButtonBox::DestructiveRole);
+        lay->addRow(box);
+        int action = 0;
+        connect(box, &QDialogButtonBox::accepted, &dlg, [&] { action = 1; dlg.accept(); });
+        connect(box, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+        connect(left, &QPushButton::clicked, &dlg, [&] { action = 3; dlg.accept(); });
+        connect(right, &QPushButton::clicked, &dlg, [&] { action = 4; dlg.accept(); });
+        connect(rm, &QPushButton::clicked, &dlg, [&] { action = 2; dlg.accept(); });
+        if (dlg.exec() != QDialog::Accepted || action == 0) return;
+        {
+            std::lock_guard<std::mutex> g(S->mu);
+            ChainCfg* c = chainBy(uid);
+            if (!c || index < 0 || index >= (int)c->hops.size()) return;
+            if (action == 2) c->hops.erase(c->hops.begin() + index);
+            else if (action == 3 && index > 0) std::swap(c->hops[index], c->hops[index - 1]);
+            else if (action == 4 && index + 1 < (int)c->hops.size()) std::swap(c->hops[index], c->hops[index + 1]);
+            else {
+                int si = serverBox->currentIndex();
+                if (si >= 0 && si < (int)pool.size() && snapshot.hops[index].choices.empty()) {
+                    c->hops[index].server_id = pool[si].id;
+                    c->hops[index].domain = domainBox->currentText();
+                    c->hops[index].choices = {{c->hops[index].server_id, c->hops[index].domain}};
+                } else {
+                    c->hops[index].choices = snapshot.hops[index].choices;
+                    c->hops[index].pick = snapshot.hops[index].pick;
+                    c->hops[index].sync();
+                }
+                c->skip_mode = mode->currentData().toString();
+                c->max_n = n->value();
+                c->max_m = m->value();
+            }
+        }
+        save_state();
+        uiGen++;
+    }
+
+    void addHop(int uid) {
+        QString id, domain;
+        {
+            std::lock_guard<std::mutex> g(S->mu);
+            if (S->servers.empty()) { logm("сначала добавьте сервер"); return; }
+            id = S->servers[0].id;
+            if (!S->servers[0].domains.isEmpty()) domain = S->servers[0].domains.first();
+            ChainCfg* c = chainBy(uid);
+            if (!c) return;
+            c->hops.push_back({id, domain});
+        }
+        save_state();
+        uiGen++;
+    }
+
+    void recreateChain(int uid) {
+        QString name;
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> g(S->mu);
+            ChainCfg* c = chainBy(uid);
+            if (!c) return;
+            name = c->name;
+            if (!c->hops.empty()) {
+                ok = true;
+                c->force_gen++;
+                S->announce_now = true;
+                if (S->enabled && c->ready) markPhase(*c, Face::Stale, "меняет цепочку");
+                else if (S->enabled) markPhase(*c, Face::Init, "ожидает инициализации");
+                c->status = "пересоздание";
+            }
+        }
+        logm(ok ? name + ": пересоздание, объявляю новую цепочку" : name + ": нечего пересоздавать, нет звеньев");
+    }
+
+    void removeChain(int uid) {
+        {
+            std::lock_guard<std::mutex> g(S->mu);
+            S->chains.erase(std::remove_if(S->chains.begin(), S->chains.end(), [&](const ChainCfg& c) { return c.uid == uid; }), S->chains.end());
+        }
+        save_state();
+        uiGen++;
+    }
+
+    void renameChain(int uid, const QString& name) {
+        {
+            std::lock_guard<std::mutex> g(S->mu);
+            ChainCfg* c = chainBy(uid);
+            if (!c) return;
+            c->name = name.trimmed().isEmpty() ? c->name : name.trimmed();
+        }
+        save_state();
+    }
+
+    QString entryText(const Rule& r) const {
+        int n = r.apps.size() + r.domains.size() + r.ips.size();
+        if (n == 0) return "ничего не забирает";
+        return QString::number(n) + " правил";
+    }
+
+    QString hopTitle(const ChainCfg::Hop& h, const std::vector<ServerInfo>& pool) const {
+        for (const auto& s : pool)
+            if (s.id == h.server_id) {
+                QString t = h.domain.isEmpty() ? s.title() : h.domain;
+                if (h.choices.size() > 1) t += " +" + QString::number(h.choices.size() - 1);
+                return t;
+            }
+        return "сервер убран";
+    }
+
+    void rebuild() {
+        marks.clear();
+        hopLines.clear();
+        while (QLayoutItem* item = chainLay->takeAt(0)) {
+            if (item->widget()) item->widget()->deleteLater();
+            delete item;
+        }
+        std::vector<ChainCfg> chains;
+        std::vector<ServerInfo> pool;
+        {
+            std::lock_guard<std::mutex> g(S->mu);
+            chains = S->chains;
+            pool = S->servers;
+        }
+        if (chains.empty()) {
+            auto* empty = new QLabel("Цепочек пока нет. Нажмите «Новая цепочка», затем «+» и выберите сервер из списка слева.");
+            empty->setObjectName("muted");
+            empty->setWordWrap(true);
+            chainLay->addWidget(empty);
+            return;
+        }
+        for (const auto& cfg : chains) {
+            auto* row = card();
+            auto* v = new QVBoxLayout(row);
+            v->setContentsMargins(12, 10, 12, 10);
+            auto* head = new QHBoxLayout;
+            head->setSpacing(16);
+            auto* mark = new Mark;
+            mark->kind = cfg.face;
+            mark->setObjectName(QString("mark%1").arg(cfg.uid));
+            QString tip = cfg.face == Face::Live ? "работает по актуальной цепочке" : cfg.face == Face::Stale ? "работает по старой цепочке" : cfg.face == Face::Init ? "инициализируется первая цепочка" : "цепочка не работает или не запущена";
+            mark->setToolTip(tip);
+            marks.insert(cfg.uid, mark);
+            auto* name = new QLineEdit(cfg.name);
+            name->setObjectName("field");
+            auto* idLab = new QLabel(cfg.id_hex.isEmpty() ? "—" : cfg.id_hex);
+            QFont mono = idLab->font();
+            mono.setFamily("Consolas");
+            mono.setPointSize(9);
+            idLab->setFont(mono);
+            idLab->setObjectName(QString("id%1").arg(cfg.uid));
+            idLab->setTextInteractionFlags(Qt::TextSelectableByMouse);
+            auto* ageLab = new QLabel("0 с");
+            ageLab->setFont(mono);
+            ageLab->setObjectName(QString("age%1").arg(cfg.uid));
+            auto* st = new QLabel(cfg.phase);
+            st->setObjectName(QString("st%1").arg(cfg.uid));
+            auto* renew = new QPushButton("Пересоздать");
+            renew->setObjectName("ghost");
+            auto* del = new QPushButton("Удалить");
+            del->setObjectName("ghost");
+            head->addWidget(mark);
+            head->addWidget(name, 1);
+            head->addWidget(idLab);
+            head->addWidget(ageLab);
+            head->addWidget(st);
+            head->addWidget(renew);
+            head->addWidget(del);
+            v->addLayout(head);
+            auto* hops = new QHBoxLayout;
+            auto* entry = new Chip("entry");
+            auto* el = new QVBoxLayout(entry);
+            auto* et = new QLabel("Вход");
+            et->setObjectName("chipTitle");
+            QString entryLabel = entryText(cfg.entry);
+            if (cfg.fallback) entryLabel = entryLabel == "ничего не забирает" ? "остальной трафик" : entryLabel + ", затем остальное";
+            auto* es = new QLabel(entryLabel);
+            es->setObjectName("sub");
+            es->setWordWrap(true);
+            el->addWidget(et);
+            el->addWidget(es);
+            int uid = cfg.uid;
+            entry->onDouble = [this, uid] { editEntry(uid); };
+            hops->addWidget(entry);
+            for (int i = 0; i < (int)cfg.hops.size(); i++) {
+                auto* arrow = new QLabel("→");
+                arrow->setObjectName("chipTitle");
+                hops->addWidget(arrow);
+                auto* chip = new Chip("hop");
+                auto* cl = new QVBoxLayout(chip);
+                QString dom = cfg.hops[i].domain;
+                if (dom.isEmpty()) dom = hopTitle(cfg.hops[i], pool);
+                auto* ct = new QLabel(dom);
+                ct->setObjectName("chipTitle");
+                ct->setWordWrap(true);
+                QString ipText = cfg.hops[i].live_ip.isEmpty() ? QString("—") : cfg.hops[i].live_ip;
+                auto* cs = new QLabel(ipText);
+                cs->setObjectName("sub");
+                cs->setTextInteractionFlags(Qt::TextSelectableByMouse);
+                QString mode = cfg.skip_mode == "on" ? "обход вкл" : cfg.skip_mode == "off" ? "обход выкл" : "обход авто";
+                chip->setToolTip(mode + "\nДвойной щелчок — настройки звена");
+                cl->addWidget(ct);
+                cl->addWidget(cs);
+                hopLines.insert(QString("d%1_%2").arg(uid).arg(i), ct);
+                hopLines.insert(QString("i%1_%2").arg(uid).arg(i), cs);
+                chip->onDouble = [this, uid, i] { editHop(uid, i); };
+                hops->addWidget(chip);
+            }
+            auto* plus = new QPushButton("+");
+            plus->setObjectName("ghost");
+            plus->setFixedWidth(42);
+            hops->addWidget(plus);
+            hops->addStretch(1);
+            v->addLayout(hops);
+            chainLay->addWidget(row);
+            connect(renew, &QPushButton::clicked, this, [this, uid] { recreateChain(uid); });
+            connect(del, &QPushButton::clicked, this, [this, uid] { removeChain(uid); });
+            connect(plus, &QPushButton::clicked, this, [this, uid] { addHop(uid); });
+            connect(name, &QLineEdit::editingFinished, this, [this, name, uid] { renameChain(uid, name->text()); });
+        }
+    }
+
+    void timerEvent(QTimerEvent*) override {
+        bool layout = false, touch = false;
+        {
+            std::lock_guard<std::mutex> g(S->mu);
+            layout = S->layout_changed;
+            touch = S->api_touch;
+            if (layout) S->layout_changed = false;
+            if (touch) S->api_touch = false;
+        }
+        if (touch) { serversGen++; uiGen++; }
+        if (layout) uiGen++;
+        if (serversShown != serversGen) {
+            refillServers();
+            serversShown = serversGen;
+        }
+        if (shownGen != uiGen) {
+            rebuild();
+            shownGen = uiGen;
+        }
+        QString st;
+        QStringList lines;
+        bool on = false;
+        std::vector<ChainCfg> chains;
+        {
+            std::lock_guard<std::mutex> g(S->mu);
+            st = S->status;
+            on = S->enabled;
+            lines = S->log;
+            chains = S->chains;
+        }
+        state->setText(st);
+        if (st == "Цепочка готова") state->setObjectName("statusOn");
+        else if (st == "ошибка" || st == "деградирована") state->setObjectName(st == "деградирована" ? "statusIdle" : "statusBad");
+        else state->setObjectName("statusIdle");
+        state->style()->unpolish(state);
+        state->style()->polish(state);
+        QStringList bits;
+        for (const auto& c : chains) {
+            Face show = !on ? Face::Off : c.face;
+            if (auto* mark = marks.value(c.uid, nullptr)) {
+                if (mark->kind != show) {
+                    mark->kind = show;
+                    mark->setToolTip(show == Face::Live ? "работает по актуальной цепочке" : show == Face::Stale ? "работает по старой цепочке" : show == Face::Init ? "инициализируется первая цепочка" : "цепочка не работает или не запущена");
+                    mark->update();
+                }
+            }
+            for (int i = 0; i < (int)c.hops.size(); i++) {
+                QString dom = c.hops[i].domain.isEmpty() ? QString("—") : c.hops[i].domain;
+                QString ip = c.hops[i].live_ip.isEmpty() ? QString("—") : c.hops[i].live_ip;
+                if (auto* lab = hopLines.value(QString("d%1_%2").arg(c.uid).arg(i), nullptr))
+                    if (lab->text() != dom) lab->setText(dom);
+                if (auto* lab = hopLines.value(QString("i%1_%2").arg(c.uid).arg(i), nullptr))
+                    if (lab->text() != ip) lab->setText(ip);
+            }
+            QString phase = !on ? QString("не подключена") : c.phase;
+            auto secs = c.face_since.time_since_epoch().count() == 0 ? 0
+                : std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - c.face_since).count();
+            if (secs < 0) secs = 0;
+            QString age = secs < 60 ? QString::number(secs) + " с" : secs < 3600 ? QString("%1 мин %2 с").arg(secs / 60).arg(secs % 60) : QString("%1 ч %2 мин").arg(secs / 3600).arg((secs % 3600) / 60);
+            if (auto* lab = findChild<QLabel*>(QString("st%1").arg(c.uid)))
+                if (lab->text() != phase) lab->setText(phase);
+            if (auto* id = findChild<QLabel*>(QString("id%1").arg(c.uid))) {
+                QString idt = c.id_hex.isEmpty() ? "—" : c.id_hex;
+                if (id->text() != idt) id->setText(idt);
+            }
+            if (auto* ag = findChild<QLabel*>(QString("age%1").arg(c.uid)))
+                if (ag->text() != age) ag->setText(age);
+            bits << c.name + ": " + c.status;
+        }
+        serverLine->setText(bits.isEmpty() ? "Серверы в список слева. Цепочка собирается справа и на сервер не записывается, пока вы её не объявите." : bits.join("    "));
+        connectBtn->setText(on ? "Отключить" : "Подключить");
+        QString joined = lines.join("\n");
+        if (logBox->toPlainText() != joined) {
+            logBox->setPlainText(joined);
+            logBox->moveCursor(QTextCursor::End);
+        }
+    }
+
+    QLabel* state = nullptr;
+    QLabel* serverLine = nullptr;
+    QListWidget* servers = nullptr;
+    QPlainTextEdit* import = nullptr;
+    QPlainTextEdit* logBox = nullptr;
+    QLineEdit* peer = nullptr;
+    QSpinBox* reann = nullptr;
+    QCheckBox* bypassGlobal = nullptr;
+    QCheckBox* rotateEvery = nullptr;
+    QPushButton* themeBtn = nullptr;
+    QPushButton* connectBtn = nullptr;
+    QVBoxLayout* chainLay = nullptr;
+    AnnThread* ann = nullptr;
+    bool dark = true;
+    int uiGen = 0;
+    int shownGen = -1;
+    int serversGen = 1;
+    int serversShown = -1;
+    QHash<int, Mark*> marks;
+    QHash<QString, QLabel*> hopLines;
+};
+
+int main(int argc, char** argv) {
+    bool console = false;
+    unsigned long guardPid = 0;
+    for (int i = 1; i < argc; i++) {
+        QString a = QString::fromLocal8Bit(argv[i]);
+        if (a == "--console") console = true;
+        if (a == "--proxy-guard" && i + 1 < argc) guardPid = QString::fromLocal8Bit(argv[++i]).toULong();
+    }
+#ifdef _WIN32
+    if (guardPid) return proxyGuard(guardPid);
+    restoreSystemProxy();
+#endif
+    if (console) {
+        QCoreApplication app(argc, argv);
+        QNetworkProxy::setApplicationProxy(QNetworkProxy::NoProxy);
+        static State state;
+        S = &state;
+        load_state();
+        state.enabled = true;
+        startLocalApi();
+        startProxy();
+#ifdef _WIN32
+        installCaptureProxy();
+        undoFirefoxOverride();
+#endif
+        AnnThread ann;
+        ann.start();
+        return app.exec();
+    }
+    QNetworkProxy::setApplicationProxy(QNetworkProxy::NoProxy);
+    QApplication app(argc, argv);
+    app.setWindowIcon(QIcon(":/myproxy.ico"));
+    QCoreApplication::setOrganizationName("myproxy");
+    QCoreApplication::setApplicationName("myproxy");
+    static State state;
+    S = &state;
+    for (int i = 1; i < argc; i++)
+        if (QString::fromLocal8Bit(argv[i]) == "--connect") state.enabled = true;
+    Win w;
+    w.show();
+    return app.exec();
+}

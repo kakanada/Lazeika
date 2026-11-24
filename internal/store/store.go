@@ -21,17 +21,18 @@ type Store struct {
 }
 
 type Settings struct {
-	ServerID      string
-	DisplayName   string
-	AllowRelay    bool
-	AllowExit     bool
-	Profiles      string // comma-separated
-	Domains       string // comma-separated
-	IPs           string
-	AdminHash     string
-	AdminSalt     string
-	ListenHTTPS   string
-	ListenManage  string
+	ServerID     string
+	DisplayName  string
+	AllowRelay   bool
+	AllowExit    bool
+	Profiles     string
+	Domains      string
+	IPs          string
+	PublicPort   string
+	AdminHash    string
+	AdminSalt    string
+	ListenHTTPS  string
+	ListenManage string
 }
 
 type Client struct {
@@ -114,6 +115,7 @@ func (s *Store) LoadSettings() Settings {
 		Profiles:     s.Get("profiles", "http2_site,api_chat"),
 		Domains:      s.Get("domains", ""),
 		IPs:          s.Get("ips", ""),
+		PublicPort:   s.Get("public_port", "443"),
 		AdminHash:    s.Get("admin_hash", ""),
 		AdminSalt:    s.Get("admin_salt", ""),
 		ListenHTTPS:  s.Get("listen_https", ":443"),
@@ -140,7 +142,6 @@ func (s *Store) EnsureBootstrap(dataDir string) (adminPass, mgmtKey string, err 
 		if err = s.Set("admin_hash", hex.EncodeToString(sum[:])); err != nil {
 			return "", "", err
 		}
-		_ = os.WriteFile(filepath.Join(dataDir, "admin.password"), []byte(adminPass+"\n"), 0o600)
 	}
 	keyPath := filepath.Join(dataDir, "management.key")
 	b, err := os.ReadFile(keyPath)
@@ -188,6 +189,18 @@ func (s *Store) CreateClient(user, pass, note string) (*Client, error) {
 	}
 	id, _ := res.LastInsertId()
 	return &Client{ID: id, Username: user, Note: note, Created: time.Now()}, nil
+}
+
+func (s *Store) ClientByUsername(user string) (*Client, error) {
+	c := Client{}
+	var created int64
+	err := s.DB.QueryRow(`SELECT id,username,note,created FROM clients WHERE username=?`, user).
+		Scan(&c.ID, &c.Username, &c.Note, &created)
+	if err != nil {
+		return nil, err
+	}
+	c.Created = time.Unix(created, 0)
+	return &c, nil
 }
 
 func (s *Store) CheckClient(user, pass string) (*Client, error) {

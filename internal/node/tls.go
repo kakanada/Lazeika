@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -21,10 +22,14 @@ func LoadOrMakeTLS(dataDir string, hosts []string) (*tls.Config, error) {
 	if err := os.MkdirAll(filepath.Dir(certFile), 0o700); err != nil {
 		return nil, err
 	}
-	if _, err := os.Stat(certFile); err != nil {
+	stampPath := filepath.Join(dataDir, "certs", "hosts.txt")
+	want := strings.Join(hosts, ",")
+	have, _ := os.ReadFile(stampPath)
+	if _, err := os.Stat(certFile); err != nil || string(have) != want {
 		if err := makeSelfSigned(certFile, keyFile, hosts); err != nil {
 			return nil, err
 		}
+		_ = os.WriteFile(stampPath, []byte(want), 0o600)
 	}
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {

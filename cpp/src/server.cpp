@@ -1,0 +1,1414 @@
+#include "crypto.hpp"
+#include "h2client.hpp"
+#include "json.hpp"
+#include "store.hpp"
+#include "wire.hpp"
+#include "qrcodegen.hpp"
+
+#include <nghttp2/nghttp2.h>
+#include <openssl/ssl.h>
+#include <openssl/err.h>
+
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <poll.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cstring>
+#include <ctime>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <thread>
+
+namespace mpx {
+namespace {
+struct App;
+extern App* G;
+
+std::string read_file(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return {};
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+std::string trim(std::string s) {
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+    size_t i = 0;
+    while (i < s.size() && s[i] == ' ') i++;
+    return s.substr(i);
+}
+
+bool is_proxy_path(const std::string& path) {
+    return path.rfind("/static/js/chunk-", 0) == 0 || path.rfind("/api/v1/", 0) == 0 || path.rfind("/video/", 0) == 0 ||
+           path.rfind("/cdn/v2/", 0) == 0;
+}
+
+thread_local std::string req_ip = "0.0.0.0";
+
+std::string peer_ip(int fd) {
+    sockaddr_storage ss{};
+    socklen_t sl = sizeof(ss);
+    if (getpeername(fd, (sockaddr*)&ss, &sl) != 0) return "0.0.0.0";
+    char buf[64];
+    if (ss.ss_family == AF_INET) {
+        inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in*>(&ss)->sin_addr, buf, sizeof(buf));
+        return buf;
+    }
+    if (ss.ss_family == AF_INET6) {
+        inet_ntop(AF_INET6, &reinterpret_cast<sockaddr_in6*>(&ss)->sin6_addr, buf, sizeof(buf));
+        return buf;
+    }
+    return "0.0.0.0";
+}
+
+struct LoginGate {
+    int fails = 0;
+    std::chrono::steady_clock::time_point banned_until{};
+};
+std::map<std::string, LoginGate> login_gates;
+std::mutex login_mu;
+
+enum class Gate { Ok, Bad, Banned };
+
+Gate login_gate(bool password_ok) {
+    std::lock_guard<std::mutex> g(login_mu);
+    auto now = std::chrono::steady_clock::now();
+    auto& slot = login_gates[req_ip];
+    if (slot.banned_until > now) return Gate::Banned;
+    if (password_ok) {
+        slot.fails = 0;
+        return Gate::Ok;
+    }
+    if (++slot.fails >= 10) {
+        slot.fails = 0;
+        slot.banned_until = now + std::chrono::minutes(10);
+        return Gate::Banned;
+    }
+    return Gate::Bad;
+}
+
+const char* kBanned = "Слишком много неудачных попыток. Вход с этого IP заблокирован на 10 минут.";
+
+std::string cookie_header(const std::string& tok) {
+    return "Set-Cookie: mpx=" + tok + "; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=3600\r\n";
+}
+
+thread_local std::string refresh_cookie;
+std::map<std::string, int64_t> cookie_seen;
+void remember_cookie(const std::string& tok, const std::string& role);
+void load_sessions();
+bool session_live(const std::string& tok);
+
+std::string ctype_for(const std::string& path) {
+    if (path.size() >= 5 && path.substr(path.size() - 5) == ".html") return "text/html; charset=utf-8";
+    if (path.size() >= 4 && path.substr(path.size() - 4) == ".css") return "text/css";
+    if (path.size() >= 3 && path.substr(path.size() - 3) == ".js") return "text/javascript";
+    if (path.size() >= 4 && path.substr(path.size() - 4) == ".png") return "image/png";
+    return "application/octet-stream";
+}
+
+struct App {
+    Store store;
+    std::string data_dir;
+    std::string web_root;
+    std::string peer_port = "18443";
+    bool insecure = true;
+    std::string mgmt_key;
+    std::mutex mu;
+    std::map<std::string, std::string> cookies;
+    struct Chain {
+        std::array<uint8_t, 16> id{};
+        Bytes session;
+        std::string next;
+        bool exit = false;
+        bool degraded = false;
+        std::string profile;
+        std::string slot;
+        std::string skip_mode = "auto";
+        int max_n = 1, max_m = 2, skipped = 0, skip_run = 0;
+        struct HopAddr { std::string domain, port; };
+        std::vector<HopAddr> rest;
+        std::chrono::steady_clock::time_point seen = std::chrono::steady_clock::now();
+    };
+    std::map<std::string, Chain> chains;
+    std::vector<std::string> log;
+    void add_log(const std::string& m) {
+        std::lock_guard<std::mutex> g(mu);
+        log.push_back(m);
+        if (log.size() > 2000) log.erase(log.begin(), log.begin() + (log.size() - 2000));
+        std::cerr << m << "\n";
+    }
+};
+
+App* G = nullptr;
+
+void remember_cookie(const std::string& tok, const std::string&) {
+    int64_t now = (int64_t)std::time(nullptr);
+    cookie_seen[tok] = now;
+    std::ofstream out(G->data_dir + "/sessions.txt", std::ios::trunc);
+    std::lock_guard<std::mutex> g(G->mu);
+    for (auto& kv : G->cookies) {
+        int64_t seen = cookie_seen.count(kv.first) ? cookie_seen[kv.first] : now;
+        if (now - seen > 3600) continue;
+        out << kv.first << " " << kv.second << " " << seen << "\n";
+    }
+}
+
+void load_sessions() {
+    std::ifstream in(G->data_dir + "/sessions.txt");
+    std::string tok, role;
+    int64_t seen = 0;
+    int64_t now = (int64_t)std::time(nullptr);
+    std::lock_guard<std::mutex> g(G->mu);
+    while (in >> tok >> role >> seen) {
+        if (now - seen > 3600) continue;
+        G->cookies[tok] = role;
+        cookie_seen[tok] = seen;
+    }
+}
+
+bool session_live(const std::string& tok) {
+    std::lock_guard<std::mutex> g(G->mu);
+    int64_t now = (int64_t)std::time(nullptr);
+    auto it = cookie_seen.find(tok);
+    if (it == cookie_seen.end()) cookie_seen[tok] = now;
+    if (now - cookie_seen[tok] > 3600) {
+        cookie_seen.erase(tok);
+        G->cookies.erase(tok);
+        return false;
+    }
+    cookie_seen[tok] = now;
+    refresh_cookie = tok;
+    return true;
+}
+
+std::string first_domain() {
+    std::string d = G->store.get("domains");
+    auto c = d.find(',');
+    d = trim(c == std::string::npos ? d : d.substr(0, c));
+    return d.empty() ? "localhost" : d;
+}
+
+std::string format_key(const std::string& pub, const uint8_t sec[32]) {
+    return "mpx-slot-v1\nserver_id=" + G->store.get("server_id") + "\ndomain=" + first_domain() +
+           "\nslot_public=" + pub + "\nslot_key=" + encode_key(sec) + "\n";
+}
+
+std::string role_of(const std::string& cookie) {
+    if (cookie.empty()) return {};
+    std::string role;
+    {
+        std::lock_guard<std::mutex> g(G->mu);
+        auto it = G->cookies.find(cookie);
+        if (it == G->cookies.end()) return {};
+        role = it->second;
+    }
+    if (!session_live(cookie)) return {};
+    return role;
+}
+
+std::string cookie_token(const std::string& headers) {
+    auto p = headers.find("cookie:");
+    if (p == std::string::npos) p = headers.find("Cookie:");
+    if (p == std::string::npos) return {};
+    auto line = headers.substr(p, headers.find('\n', p) - p);
+    auto m = line.find("mpx=");
+    if (m == std::string::npos) return {};
+    m += 4;
+    auto e = line.find(';', m);
+    return trim(line.substr(m, e == std::string::npos ? std::string::npos : e - m));
+}
+
+bool admin_ok(const std::string& headers, const std::string& api_key) {
+    if (!api_key.empty() && api_key == G->mgmt_key) return true;
+    return role_of(cookie_token(headers)) == "admin";
+}
+
+class SslPipe : public BytePipe {
+public:
+    SSL_CTX* ctx = nullptr;
+    SSL* ssl = nullptr;
+    int fd = -1;
+    ~SslPipe() override { close(); }
+    bool connect_to(const std::string& host, const std::string& port) {
+        addrinfo hints{};
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* res = nullptr;
+        if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0) return false;
+        fd = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+        if (fd < 0 || ::connect(fd, res->ai_addr, res->ai_addrlen) != 0) {
+            freeaddrinfo(res);
+            return false;
+        }
+        freeaddrinfo(res);
+        ctx = SSL_CTX_new(TLS_client_method());
+        SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
+        const unsigned char alpn[] = "\x02h2";
+        SSL_CTX_set_alpn_protos(ctx, alpn, sizeof(alpn) - 1);
+        ssl = SSL_new(ctx);
+        SSL_set_tlsext_host_name(ssl, host.c_str());
+        SSL_set_fd(ssl, fd);
+        if (SSL_connect(ssl) != 1) return false;
+        return true;
+    }
+    int read_some(uint8_t* buf, int cap, int timeout_ms) override {
+        pollfd p{fd, POLLIN, 0};
+        if (SSL_pending(ssl) == 0) {
+            int rc = poll(&p, 1, timeout_ms);
+            if (rc == 0) return 0;
+            if (rc < 0) return -1;
+        }
+        int n = SSL_read(ssl, buf, cap);
+        return n > 0 ? n : -1;
+    }
+    int write_all(const uint8_t* buf, int n) override {
+        int off = 0;
+        while (off < n) {
+            int w = SSL_write(ssl, buf + off, n - off);
+            if (w <= 0) return -1;
+            off += w;
+        }
+        return n;
+    }
+    void close() override {
+        if (ssl) { SSL_shutdown(ssl); SSL_free(ssl); ssl = nullptr; }
+        if (ctx) { SSL_CTX_free(ctx); ctx = nullptr; }
+        if (fd >= 0) { ::close(fd); fd = -1; }
+    }
+};
+
+bool dial_hop(const std::string& domain, const std::string& port, const std::string& path, const std::string& ctype, const Bytes& req, Bytes& resp) {
+    SslPipe pipe;
+    if (!pipe.connect_to(domain, port.empty() ? G->peer_port : port)) return false;
+    H2Post post(&pipe);
+    if (!post.open(domain, path, ctype)) return false;
+    if (!req.empty() && !post.write(req.data(), req.size())) return false;
+    uint8_t buf[8192];
+    for (int i = 0; i < 50; i++) {
+        int n = post.read_some(buf, sizeof(buf), 200);
+        if (n > 0) resp.insert(resp.end(), buf, buf + n);
+        if (resp.size() >= 26) {
+            Bytes copy = resp;
+            Frame f;
+            if (take_frame(copy, f)) return true;
+        }
+        if (n < 0) return !resp.empty();
+    }
+    return !resp.empty();
+}
+
+std::string pick_profile() {
+    std::string raw = G->store.get("profiles", "http2_site,background_sync,video,api_chat");
+    std::vector<std::string> ok;
+    std::string cur;
+    auto push = [&](std::string t) {
+        while (!t.empty() && (t.front() == ' ' || t.front() == '\n')) t.erase(t.begin());
+        while (!t.empty() && (t.back() == ' ' || t.back() == '\n')) t.pop_back();
+        if (t == "http2_site" || t == "background_sync" || t == "video" || t == "api_chat") ok.push_back(t);
+    };
+    for (char c : raw) {
+        if (c == ',') { push(cur); cur.clear(); }
+        else cur.push_back(c);
+    }
+    push(cur);
+    if (ok.empty()) ok.push_back("http2_site");
+    static std::atomic<uint32_t> turn{0};
+    return ok[turn.fetch_add(1) % ok.size()];
+}
+
+std::string camouflage_path(const std::string& profile) {
+    int n = 1 + (random_bytes(1)[0] % 40);
+    if (profile == "background_sync") return "/api/v1/sync";
+    if (profile == "api_chat") return "/api/v1/messages?cursor=" + std::to_string(n);
+    if (profile == "video") return "/video/segment-" + std::to_string(2400 + n) + ".m4s";
+    return "/static/js/chunk-" + std::to_string(2400 + n) + ".js";
+}
+
+std::string camouflage_type(const std::string& profile) {
+    if (profile == "video") return "video/mp4";
+    if (profile == "http2_site") return "application/javascript";
+    if (profile == "api_chat" || profile == "background_sync") return "application/json";
+    return "application/octet-stream";
+}
+
+std::string make_auth(const uint8_t sec[32], const std::string& slot, const std::array<uint8_t, 16>& chain, int hop) {
+    J blob = jobj({{"chain_id", jstr(b64_encode(chain.data(), 16, true))},
+                   {"hop_index", jnum(hop)},
+                   {"ts", jnum((int64_t)std::time(nullptr))},
+                   {"nonce", jstr(b64_encode(random_bytes(12).data(), 12, true))},
+                   {"slot", jstr(slot)}});
+    std::string plain = blob.dump();
+    Bytes key = hkdf_sha3(sec, 32, "auth");
+    uint8_t k[32];
+    std::memcpy(k, key.data(), 32);
+    Bytes ct = seal(k, chain.data(), 16, (const uint8_t*)plain.data(), plain.size());
+    return slot + "." + b64_encode(ct.data() + 0, ct.size(), false);
+}
+
+bool open_auth(const uint8_t sec[32], const std::array<uint8_t, 16>& chain, const std::string& b64, std::string& slot_out) {
+    Bytes raw = b64_decode(b64);
+    Bytes key = hkdf_sha3(sec, 32, "auth");
+    uint8_t k[32];
+    std::memcpy(k, key.data(), 32);
+    Bytes plain = open_aead(k, chain.data(), 16, raw.data(), raw.size());
+    if (plain.empty()) return false;
+    bool ok = false;
+    J j = J::parse(std::string(plain.begin(), plain.end()), &ok);
+    if (!ok) return false;
+    int64_t ts = j.num("ts");
+    int64_t now = (int64_t)std::time(nullptr);
+    if (std::llabs(now - ts) > 120) return false;
+    slot_out = j.str("slot");
+    return true;
+}
+
+std::string wrap_session(const uint8_t sec[32], const std::array<uint8_t, 16>& chain, const Bytes& sess) {
+    Bytes key = hkdf_sha3(sec, 32, "sess:" + hex_encode(chain.data(), 16));
+    uint8_t k[32];
+    std::memcpy(k, key.data(), 32);
+    Bytes ct = seal(k, chain.data(), 16, sess.data(), sess.size());
+    return b64_encode(ct.data(), ct.size(), false);
+}
+
+struct HttpOut {
+    int status = 200;
+    std::string type = "application/json";
+    std::string body;
+    std::string extra;
+};
+
+std::string client_view_json(const ClientRow& c) {
+    auto slots = G->store.slots_for(c.id);
+    std::ostringstream o;
+    o << "{\"id\":" << c.id << ",\"username\":\"" << c.username << "\",\"note\":\"" << c.note << "\",\"slots\":[";
+    for (size_t i = 0; i < slots.size(); i++) {
+        if (i) o << ',';
+        uint8_t sec[32];
+        std::memcpy(sec, slots[i].secret.data(), 32);
+        std::string key = format_key(slots[i].public_id, sec);
+        o << "{\"public_id\":\"" << slots[i].public_id << "\",\"key\":";
+        J js = jstr(key);
+        o << js.dump() << "}";
+    }
+    o << "]}";
+    return o.str();
+}
+
+HttpOut handle_http(const std::string& method, const std::string& path, const std::string& headers, const std::string& body) {
+    HttpOut r;
+    auto json_body = [&] { bool ok=false; return J::parse(body, &ok); };
+    if (path == "/" || path == "/index.html") {
+        r.type = "text/html; charset=utf-8";
+        r.body = read_file(G->web_root + "/decoy/index.html");
+        return r;
+    }
+    if (path.rfind("/assets/", 0) == 0) {
+        r.type = ctype_for(path);
+        r.body = read_file(G->web_root + "/decoy" + path);
+        if (r.body.empty()) r.status = 404;
+        return r;
+    }
+    if (path == "/admin" || path == "/admin/") {
+        r.type = "text/html; charset=utf-8";
+        r.body = read_file(G->web_root + "/panel/admin.html");
+        return r;
+    }
+    if (path == "/portal" || path == "/portal/") {
+        r.type = "text/html; charset=utf-8";
+        r.body = read_file(G->web_root + "/panel/portal.html");
+        return r;
+    }
+    std::string api_key;
+    auto hk = headers.find("x-api-key:");
+    if (hk == std::string::npos) hk = headers.find("X-API-Key:");
+    if (hk != std::string::npos) {
+        auto eol = headers.find('\n', hk);
+        api_key = trim(headers.substr(hk + 10, eol - hk - 10));
+    }
+    if (path == "/admin/api/password" && method == "POST") {
+        if (!admin_ok(headers, api_key)) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        J in = json_body();
+        std::string next = in.str("new");
+        if (next.size() < 8 || !G->store.check_admin(in.str("old"))) {
+            r.status = 400; r.body = "bad password"; r.type = "text/plain"; return r;
+        }
+        G->store.set_admin_password(next);
+        r.body = "{\"ok\":\"1\"}";
+        return r;
+    }
+    if (path == "/admin/api/login" && method == "POST") {
+        J in = json_body();
+        Gate gate = login_gate(G->store.check_admin(in.str("password")));
+        if (gate == Gate::Banned) { r.status = 429; r.body = kBanned; r.type = "text/plain; charset=utf-8"; return r; }
+        if (gate != Gate::Ok) { r.status = 401; r.body = "Неверный пароль"; r.type = "text/plain; charset=utf-8"; return r; }
+        std::string tok = hex_encode(random_bytes(16).data(), 16);
+        { std::lock_guard<std::mutex> g(G->mu); G->cookies[tok] = "admin"; cookie_seen[tok] = (int64_t)std::time(nullptr); }
+        remember_cookie(tok, "admin");
+        r.extra = cookie_header(tok);
+        r.body = "{\"ok\":\"1\"}";
+        return r;
+    }
+    if (path == "/admin/api/settings") {
+        if (!admin_ok(headers, api_key)) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        if (method == "POST") {
+            J in = json_body();
+            for (auto& kv : in.o) {
+                if (kv.second.type == J::BOOL) G->store.set(kv.first, kv.second.b ? "1" : "0");
+                else if (kv.second.type == J::NUM) G->store.set(kv.first, std::to_string(kv.second.n));
+                else if (kv.second.type == J::STR) G->store.set(kv.first, kv.second.s);
+            }
+        }
+        bool relay = G->store.get("allow_relay", "1") != "0";
+        bool ex = G->store.get("allow_exit", "1") != "0";
+        r.body = std::string("{\"server_id\":\"") + G->store.get("server_id") + "\",\"display_name\":\"" + G->store.get("display_name", "node") +
+                 "\",\"domains\":\"" + G->store.get("domains") + "\",\"ips\":\"" + G->store.get("ips") + "\",\"profiles\":\"" +
+                 G->store.get("profiles", "http2_site,background_sync") + "\",\"allow_relay\":" + (relay ? "true" : "false") +
+                 ",\"allow_exit\":" + (ex ? "true" : "false") + ",\"public_port\":\"" + G->store.get("public_port", G->peer_port) + "\"}";
+        return r;
+    }
+    if (path == "/admin/api/clients") {
+        if (!admin_ok(headers, api_key)) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        if (method == "POST") {
+            J in = json_body();
+            int n = (int)in.num("slots", 1);
+            if (n < 1) n = 1;
+            auto c = G->store.create_client(in.str("username"), in.str("password"), in.str("note"));
+            auto slots = G->store.add_slots(c.id, n);
+            std::ostringstream keys;
+            keys << "{\"client\":" << client_view_json(c) << ",\"keys\":[";
+            for (size_t i = 0; i < slots.size(); i++) {
+                if (i) keys << ',';
+                uint8_t sec[32];
+                std::memcpy(sec, slots[i].secret.data(), 32);
+                keys << jstr(format_key(slots[i].public_id, sec)).dump();
+            }
+            keys << "]}";
+            r.body = keys.str();
+            return r;
+        }
+        auto cs = G->store.clients();
+        std::ostringstream o;
+        o << '[';
+        for (size_t i = 0; i < cs.size(); i++) { if (i) o << ','; o << client_view_json(cs[i]); }
+        o << ']';
+        r.body = o.str();
+        return r;
+    }
+    if (path == "/admin/api/clients/delete" && method == "POST") {
+        if (!admin_ok(headers, api_key)) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        J in = json_body();
+        int64_t id = in.num("id");
+        auto slots = G->store.slots_for(id);
+        if (!G->store.delete_client(id)) { r.status = 404; r.body = "нет такого клиента"; r.type = "text/plain"; return r; }
+        std::lock_guard<std::mutex> g(G->mu);
+        for (auto it = G->chains.begin(); it != G->chains.end();) {
+            bool drop = false;
+            for (auto& sl : slots)
+                if (it->second.slot == sl.public_id) drop = true;
+            if (drop) it = G->chains.erase(it);
+            else ++it;
+        }
+        r.body = "{\"ok\":\"1\"}";
+        return r;
+    }
+    if (path == "/admin/api/slots/delete" && method == "POST") {
+        if (!admin_ok(headers, api_key)) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        J in = json_body();
+        std::string pub = in.str("public_id");
+        if (!G->store.delete_slot(pub)) { r.status = 404; r.body = "нет такого слота"; r.type = "text/plain"; return r; }
+        std::lock_guard<std::mutex> g(G->mu);
+        for (auto it = G->chains.begin(); it != G->chains.end();) {
+            if (it->second.slot == pub) it = G->chains.erase(it);
+            else ++it;
+        }
+        r.body = "{\"ok\":\"1\"}";
+        return r;
+    }
+    if (path == "/admin/api/slots" && method == "POST") {
+        if (!admin_ok(headers, api_key)) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        J in = json_body();
+        int n = (int)in.num("slots", 1);
+        auto slots = G->store.add_slots(in.num("client_id"), n < 1 ? 1 : n);
+        std::ostringstream keys;
+        keys << "{\"keys\":[";
+        for (size_t i = 0; i < slots.size(); i++) {
+            if (i) keys << ',';
+            uint8_t sec[32];
+            std::memcpy(sec, slots[i].secret.data(), 32);
+            keys << jstr(format_key(slots[i].public_id, sec)).dump();
+        }
+        keys << "]}";
+        r.body = keys.str();
+        return r;
+    }
+    if (path == "/admin/api/dashboard") {
+        if (!admin_ok(headers, api_key)) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        double cpu = 0;
+        {
+            static long long prev_idle = 0, prev_total = 0;
+            std::ifstream st("/proc/stat");
+            std::string tag;
+            long long user = 0, nice = 0, sys = 0, idle = 0, iow = 0, irq = 0, soft = 0, steal = 0;
+            st >> tag >> user >> nice >> sys >> idle >> iow >> irq >> soft >> steal;
+            long long idle_all = idle + iow;
+            long long total = user + nice + sys + idle_all + irq + soft + steal;
+            if (prev_total > 0 && total > prev_total) cpu = 100.0 * (1.0 - double(idle_all - prev_idle) / double(total - prev_total));
+            prev_idle = idle_all;
+            prev_total = total;
+        }
+        long long mem_total = 0, mem_avail = 0;
+        {
+            std::ifstream mem("/proc/meminfo");
+            std::string k, unit;
+            long long v = 0;
+            while (mem >> k >> v >> unit) {
+                if (k == "MemTotal:") mem_total = v;
+                if (k == "MemAvailable:") mem_avail = v;
+            }
+        }
+        struct statvfs fs{};
+        statvfs("/", &fs);
+        unsigned long long disk_total = (unsigned long long)fs.f_blocks * fs.f_frsize;
+        unsigned long long disk_free = (unsigned long long)fs.f_bavail * fs.f_frsize;
+        std::ostringstream o;
+        o << "{\"server_id\":\"" << G->store.get("server_id") << "\",\"display_name\":\"" << G->store.get("display_name", "node")
+          << "\",\"domains\":\"" << G->store.get("domains") << "\",\"ips\":\"" << G->store.get("ips")
+          << "\",\"public_port\":\"" << G->store.get("public_port", G->peer_port) << "\",\"cpu\":" << cpu
+          << ",\"mem_total_kb\":" << mem_total << ",\"mem_used_kb\":" << (mem_total - mem_avail)
+          << ",\"disk_total\":" << disk_total << ",\"disk_used\":" << (disk_total - disk_free) << ",\"chains\":[";
+        {
+            std::lock_guard<std::mutex> g(G->mu);
+            bool first = true;
+            for (auto& kv : G->chains) {
+                if (!first) o << ',';
+                first = false;
+                o << "{\"id\":\"" << hex_encode(kv.second.id.data(), 16) << "\",\"exit\":" << (kv.second.exit ? "true" : "false")
+                  << ",\"degraded\":" << (kv.second.degraded ? "true" : "false") << ",\"profile\":\"" << kv.second.profile
+                  << "\",\"next\":\"" << kv.second.next << "\",\"slot\":\"" << kv.second.slot << "\"}";
+            }
+        }
+        o << "]}";
+        r.body = o.str();
+        return r;
+    }
+    if (path == "/admin/api/chains") {
+        if (!admin_ok(headers, api_key)) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        std::ostringstream o;
+        o << '[';
+        bool first = true;
+        std::lock_guard<std::mutex> g(G->mu);
+        for (auto& kv : G->chains) {
+            if (!first) o << ',';
+            first = false;
+            o << "{\"id\":\"" << hex_encode(kv.second.id.data(), 16) << "\",\"exit\":" << (kv.second.exit ? "true" : "false")
+              << ",\"degraded\":" << (kv.second.degraded ? "true" : "false") << ",\"profile\":\"" << kv.second.profile
+              << "\",\"slot\":\"" << kv.second.slot << "\",\"next\":\"" << kv.second.next << "\"}";
+        }
+        o << ']';
+        r.body = o.str();
+        return r;
+    }
+    if (path == "/admin/api/log") {
+        if (!admin_ok(headers, api_key)) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        std::lock_guard<std::mutex> g(G->mu);
+        std::ostringstream o;
+        o << '[';
+        for (size_t i = 0; i < G->log.size(); i++) {
+            if (i) o << ',';
+            o << "{\"t\":\"\",\"level\":\"info\",\"msg\":" << jstr(G->log[i]).dump() << "}";
+        }
+        o << ']';
+        r.body = o.str();
+        return r;
+    }
+    if (path == "/portal/api/login" && method == "POST") {
+        J in = json_body();
+        ClientRow c;
+        bool pass_ok = G->store.check_client(in.str("username"), in.str("password"), c);
+        Gate gate = login_gate(pass_ok);
+        if (gate == Gate::Banned) { r.status = 429; r.body = kBanned; r.type = "text/plain; charset=utf-8"; return r; }
+        if (gate != Gate::Ok) { r.status = 401; r.body = "Неверный логин или пароль"; r.type = "text/plain; charset=utf-8"; return r; }
+        std::string tok = hex_encode(random_bytes(16).data(), 16);
+        { std::lock_guard<std::mutex> g(G->mu); G->cookies[tok] = "client:" + c.username; cookie_seen[tok] = (int64_t)std::time(nullptr); }
+        remember_cookie(tok, "client:" + c.username);
+        r.extra = cookie_header(tok);
+        r.body = std::string("{\"username\":\"") + c.username + "\",\"slots\":" + client_view_json(c) + "}";
+        // client_view already is an object; portal expects slots array at top. Rebuild simply:
+        r.body = "{\"username\":\"" + c.username + "\",\"display_name\":\"" + G->store.get("display_name", "node") +
+                 "\",\"server_id\":\"" + G->store.get("server_id") + "\",\"domains\":[\"" + first_domain() +
+                 "\"],\"public_port\":\"" + G->store.get("public_port", G->peer_port) + "\",\"slots\":";
+        auto slots = G->store.slots_for(c.id);
+        r.body += "[";
+        for (size_t i = 0; i < slots.size(); i++) {
+            if (i) r.body += ",";
+            uint8_t sec[32];
+            std::memcpy(sec, slots[i].secret.data(), 32);
+            r.body += "{\"public_id\":\"" + slots[i].public_id + "\",\"key\":" + jstr(format_key(slots[i].public_id, sec)).dump() + "}";
+        }
+        r.body += "]}";
+        return r;
+    }
+    if (path == "/portal/api/session") {
+        std::string who = role_of(cookie_token(headers));
+        if (who.rfind("client:", 0) != 0) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        auto c = G->store.client_by_name(who.substr(7));
+        if (c.id == 0) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        r.body = "{\"username\":\"" + c.username + "\",\"display_name\":\"" + G->store.get("display_name", "node") +
+                 "\",\"server_id\":\"" + G->store.get("server_id") + "\",\"domains\":[\"" + first_domain() +
+                 "\"],\"public_port\":\"" + G->store.get("public_port", G->peer_port) + "\",\"slots\":[";
+        auto slots = G->store.slots_for(c.id);
+        for (size_t i = 0; i < slots.size(); i++) {
+            if (i) r.body += ",";
+            uint8_t sec[32];
+            std::memcpy(sec, slots[i].secret.data(), 32);
+            r.body += "{\"public_id\":\"" + slots[i].public_id + "\",\"key\":" + jstr(format_key(slots[i].public_id, sec)).dump() + "}";
+        }
+        r.body += "]}";
+        return r;
+    }
+    if (path.rfind("/portal/api/qr", 0) == 0) {
+        std::string who = role_of(cookie_token(headers));
+        if (who.rfind("client:", 0) != 0) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        auto c = G->store.client_by_name(who.substr(7));
+        auto slots = G->store.slots_for(c.id);
+        std::string text;
+        std::string want;
+        auto q = path.find("slot=");
+        if (q != std::string::npos) want = path.substr(q + 5);
+        for (auto& sl : slots) {
+            if (want.empty() || sl.public_id == want) {
+                uint8_t sec[32];
+                std::memcpy(sec, sl.secret.data(), 32);
+                text = format_key(sl.public_id, sec);
+                break;
+            }
+        }
+        if (text.empty()) { r.status = 404; return r; }
+        auto qr = qrcodegen::QrCode::encodeText(text.c_str(), qrcodegen::QrCode::Ecc::MEDIUM);
+        int n = qr.getSize(), scale = 4, border = 2, dim = (n + border * 2) * scale;
+        std::string svg = "<svg xmlns='http://www.w3.org/2000/svg' width='" + std::to_string(dim) + "' height='" + std::to_string(dim) + "'>";
+        svg += "<rect width='100%' height='100%' fill='white'/>";
+        for (int y = 0; y < n; y++)
+            for (int x = 0; x < n; x++)
+                if (qr.getModule(x, y))
+                    svg += "<rect x='" + std::to_string((x + border) * scale) + "' y='" + std::to_string((y + border) * scale) +
+                           "' width='" + std::to_string(scale) + "' height='" + std::to_string(scale) + "' fill='black'/>";
+        svg += "</svg>";
+        r.type = "image/svg+xml";
+        r.body = svg;
+        return r;
+    }
+    if (path == "/v1/health") {
+        if (api_key != G->mgmt_key) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        r.body = std::string("{\"ok\":\"1\",\"server_id\":\"") + G->store.get("server_id") + "\"}";
+        return r;
+    }
+    r.status = 404;
+    r.type = "text/plain";
+    r.body = "not found";
+    return r;
+}
+
+std::string http_response(HttpOut r) {
+    if (!refresh_cookie.empty()) r.extra += cookie_header(refresh_cookie);
+    std::ostringstream o;
+    o << "HTTP/1.1 " << r.status << " OK\r\nContent-Type: " << r.type << "\r\nContent-Length: " << r.body.size()
+      << "\r\nConnection: close\r\n" << r.extra << "\r\n" << r.body;
+    return o.str();
+}
+
+struct HopLink {
+    SslPipe pipe;
+    H2Post* post = nullptr;
+    bool ok = false;
+    ~HopLink() { delete post; }
+};
+
+struct H2Stream {
+    std::map<std::string, std::string> hdrs;
+    Bytes in;
+    std::deque<uint8_t> out;
+    bool proxy = false;
+    bool end_out = false;
+    int up = -1;
+    std::array<uint8_t, 16> chain{};
+    Bytes session;
+    bool exit = false;
+    std::unique_ptr<HopLink> link;
+};
+
+struct H2Conn;
+
+nghttp2_ssize h2_pull(nghttp2_session*, int32_t stream_id, uint8_t* buf, size_t len, uint32_t* flags, nghttp2_data_source* src, void*);
+
+struct H2Conn {
+    SSL* ssl = nullptr;
+    int fd = -1;
+    nghttp2_session* session = nullptr;
+    std::map<int32_t, H2Stream> streams;
+};
+
+nghttp2_ssize h2_pull(nghttp2_session* session, int32_t stream_id, uint8_t* buf, size_t len, uint32_t* flags, nghttp2_data_source*, void* ud) {
+    auto* c = static_cast<H2Conn*>(ud);
+    auto it = c->streams.find(stream_id);
+    if (it == c->streams.end()) return 0;
+    auto& s = it->second;
+    if (s.out.empty()) {
+        if (s.end_out) { *flags |= NGHTTP2_DATA_FLAG_EOF; return 0; }
+        return NGHTTP2_ERR_DEFERRED;
+    }
+    size_t n = std::min(len, s.out.size());
+    for (size_t i = 0; i < n; i++) { buf[i] = s.out.front(); s.out.pop_front(); }
+    return (nghttp2_ssize)n;
+}
+
+bool bad_target(const std::string& host) {
+    in_addr a{};
+    if (inet_pton(AF_INET, host.c_str(), &a) != 1) return false;
+    uint32_t v = ntohl(a.s_addr);
+    if ((v >> 24) == 127 || (v >> 24) == 10 || (v >> 16) == 0xC0A8 || (v & 0xFFF00000) == 0xAC100000) return true;
+    return false;
+}
+
+void remember_chain(App::Chain& ch) {
+    ch.seen = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> g(G->mu);
+    G->chains[hex_encode(ch.id.data(), 16)] = ch;
+}
+
+bool open_link(H2Stream& s, App::Chain& ch) {
+    if (s.link && s.link->ok) return true;
+    s.link.reset();
+    bool may_skip = ch.skip_mode == "on" || ch.skip_mode == "auto";
+    while (!ch.rest.empty()) {
+        App::Chain::HopAddr hop = ch.rest[0];
+        s.link = std::make_unique<HopLink>();
+        std::string port = hop.port.empty() ? G->peer_port : hop.port;
+        if (!s.link->pipe.connect_to(hop.domain, port)) {
+            s.link.reset();
+            bool more = ch.rest.size() > 1;
+            bool room = ch.skipped < ch.max_m && ch.skip_run < ch.max_n;
+            if (may_skip && more && room) {
+                ch.skipped++;
+                ch.skip_run++;
+                ch.degraded = true;
+                G->add_log("skip " + hop.domain);
+                ch.rest.erase(ch.rest.begin());
+                ch.next = ch.rest[0].domain;
+                continue;
+            }
+            if (may_skip && G->store.get("allow_exit", "1") != "0" && ch.skipped < ch.max_m) {
+                ch.skipped++;
+                ch.degraded = true;
+                ch.exit = true;
+                ch.next.clear();
+                ch.rest.clear();
+                G->add_log("exit instead of " + hop.domain);
+                remember_chain(ch);
+                return false;
+            }
+            G->add_log("hop down " + hop.domain);
+            return false;
+        }
+        s.link->post = new H2Post(&s.link->pipe);
+        if (!s.link->post->open(hop.domain, camouflage_path(ch.profile), camouflage_type(ch.profile))) {
+            s.link.reset();
+            G->add_log("hop refused " + hop.domain);
+            return false;
+        }
+        s.link->ok = true;
+        ch.next = hop.domain;
+        ch.skip_run = 0;
+        remember_chain(ch);
+        return true;
+    }
+    return false;
+}
+
+void handle_proxy_bytes(H2Conn* c, int32_t sid) {
+    auto& s = c->streams[sid];
+    Frame f;
+        while (take_frame(s.in, f)) {
+        if (f.type == kPad) continue;
+        if (f.type == kAnnounce) {
+            bool ok = false;
+            J an = J::parse(std::string(f.payload.begin(), f.payload.end()), &ok);
+            std::string err = "bad announce";
+            J ack = jobj({});
+            if (ok) {
+                const J* hops = an.get("hops");
+                int idx = (int)an.num("hop_index");
+                if (hops && idx >= 0 && idx < (int)hops->a.size()) {
+                    const J& hop = hops->a[idx];
+                    std::string auth = hop.str("auth");
+                    auto dot = auth.find('.');
+                    std::string pub = dot == std::string::npos ? "" : auth.substr(0, dot);
+                    std::string b64 = dot == std::string::npos ? auth : auth.substr(dot + 1);
+                    SlotRow slot = G->store.slot_by_public(pub);
+                    std::string slot_name;
+                    uint8_t sec[32] = {};
+                    if (slot.secret.size() == 32) {
+                        std::memcpy(sec, slot.secret.data(), 32);
+                        if (open_auth(sec, f.chain, b64, slot_name)) {
+                            std::string cid = hex_encode(f.chain.data(), 16);
+                            std::string prev = an.str("prev_chain");
+                            bool last = idx == (int)hops->a.size() - 1;
+                            App::Chain ch;
+                            ch.id = f.chain;
+                            ch.slot = pub;
+                            ch.profile = pick_profile();
+                            const J* skip = an.get("skip");
+                            if (skip) {
+                                ch.skip_mode = skip->str("mode", "auto");
+                                ch.max_n = (int)skip->num("max_skip_n", 1);
+                                ch.max_m = (int)skip->num("max_skip_m", 2);
+                            }
+                            if (ch.max_n < 0) ch.max_n = 0;
+                            if (ch.max_m < 0) ch.max_m = 0;
+                            for (int i = idx + 1; i < (int)hops->a.size(); i++) {
+                                App::Chain::HopAddr h;
+                                h.domain = hops->a[i].str("domain");
+                                h.port = hops->a[i].str("port");
+                                if (h.port.empty()) h.port = G->peer_port;
+                                ch.rest.push_back(h);
+                            }
+                            if (!ch.rest.empty()) ch.next = ch.rest[0].domain;
+                            ch.exit = last;
+                            Bytes sess;
+                            if (last) {
+                                if (G->store.get("allow_exit", "1") == "0") err = "exit disabled";
+                                else {
+                                    {
+                                        std::lock_guard<std::mutex> g(G->mu);
+                                        auto it = G->chains.find(cid);
+                                        if (it != G->chains.end() && it->second.session.size() == 32) sess = it->second.session;
+                                    }
+                                    if (sess.size() != 32) sess = random_bytes(32);
+                                    ch.session = sess;
+                                    err.clear();
+                                }
+                            } else if (G->store.get("allow_relay", "1") == "0") {
+                                err = "relay disabled";
+                            } else {
+                                J fwd = an;
+                                for (auto& kv : fwd.o)
+                                    if (kv.first == "hop_index") kv.second = jnum(idx + 1);
+                                Frame nf;
+                                nf.type = kAnnounce;
+                                nf.chain = f.chain;
+                                std::string js = fwd.dump();
+                                nf.payload.assign(js.begin(), js.end());
+                                Bytes req;
+                                append_frame(req, nf);
+                                pad_to_profile(req, f.chain, ch.profile);
+                                Bytes resp;
+                                std::string next_port = hops->a[idx + 1].str("port");
+                                if (!dial_hop(ch.next, next_port, camouflage_path(ch.profile), camouflage_type(ch.profile), req, resp)) {
+                                    err = "hop unavailable:" + ch.next;
+                                } else {
+                                    Frame af;
+                                    if (take_frame(resp, af)) {
+                                        bool aok = false;
+                                        J got = J::parse(std::string(af.payload.begin(), af.payload.end()), &aok);
+                                        if (!got.str("error").empty()) err = got.str("error");
+                                        else {
+                                        Bytes raw = hex_decode(got.str("session_raw"));
+                                        if (raw.size() == 32) ch.session = raw;
+                                        ack = got;
+                                        if (ch.degraded) {
+                                            bool found = false;
+                                            for (auto& kv : ack.o)
+                                                if (kv.first == "degraded") { kv.second = jbool(true); found = true; }
+                                            if (!found) ack.o.push_back({"degraded", jbool(true)});
+                                        }
+                                        if (idx == 0 && ch.session.size() == 32) {
+                                            for (auto& kv : ack.o) {
+                                                if (kv.first == "session") kv.second = jstr(wrap_session(sec, f.chain, ch.session));
+                                                if (kv.first == "session_raw") kv.second = jstr("");
+                                            }
+                                        }
+                                        err.clear();
+                                        }
+                                    }
+                                }
+                            }
+                            if (err.empty()) {
+                                if (last) {
+                                    ack = jobj({{"chain_id", jstr(cid)},
+                                                {"session", jstr(wrap_session(sec, f.chain, sess))},
+                                                {"session_raw", jstr(hex_encode(sess.data(), 32))},
+                                                {"degraded", jbool(ch.degraded)},
+                                                {"profiles", jobj({{G->store.get("server_id"), jstr(ch.profile)}})}});
+                                }
+                                int dropped = 0;
+                                {
+                                    std::lock_guard<std::mutex> g(G->mu);
+                                    for (auto it = G->chains.begin(); it != G->chains.end();) {
+                                        if (it->second.slot == pub && it->first != cid) {
+                                            it = G->chains.erase(it);
+                                            dropped++;
+                                        } else ++it;
+                                    }
+                                }
+                                if (dropped) G->add_log("replaced " + std::to_string(dropped) + " previous chain(s) on " + pub + " prev=" + prev);
+                                remember_chain(ch);
+                            }
+                            if (err.empty()) G->add_log("chain announced profile=" + ch.profile);
+                        } else err = "auth failed";
+                    } else err = "unknown slot";
+                }
+            }
+            if (!err.empty()) ack = jobj({{"error", jstr(err)}});
+            Frame outf;
+            outf.type = err.empty() ? kAnnounceAck : kError;
+            outf.chain = f.chain;
+            std::string js = ack.dump();
+            outf.payload.assign(js.begin(), js.end());
+            Bytes enc;
+            append_frame(enc, outf);
+            s.out.insert(s.out.end(), enc.begin(), enc.end());
+            s.end_out = true;
+            nghttp2_session_resume_data(c->session, sid);
+        } else if (f.type == kControl || f.type == kData) {
+            std::string id = hex_encode(f.chain.data(), 16);
+            App::Chain ch;
+            {
+                std::lock_guard<std::mutex> g(G->mu);
+                auto it = G->chains.find(id);
+                if (it == G->chains.end()) continue;
+                ch = it->second;
+                it->second.seen = std::chrono::steady_clock::now();
+            }
+            if (ch.session.size() != 32) continue;
+            if (!ch.exit) {
+                if (!s.link || !s.link->ok) open_link(s, ch);
+                if (!ch.exit && s.link && s.link->ok && s.link->post) {
+                    Bytes enc;
+                    append_frame(enc, f);
+                    if (!s.link->post->write(enc.data(), enc.size())) {
+                        s.link->ok = false;
+                        G->add_log("relay write failed " + ch.next);
+                    }
+                    continue;
+                }
+                if (!ch.exit) continue;
+            }
+            uint8_t key[32];
+            std::memcpy(key, ch.session.data(), 32);
+            if (f.type == kControl && s.up < 0 && ch.exit) {
+                Bytes plain = open_aead(key, f.chain.data(), 16, f.payload.data(), f.payload.size());
+                bool jok = false;
+                J meta = J::parse(std::string(plain.begin(), plain.end()), &jok);
+                if (!jok) continue;
+                std::string target = meta.str("target");
+                auto colon = target.rfind(':');
+                if (colon == std::string::npos) continue;
+                std::string host = target.substr(0, colon);
+                std::string port = target.substr(colon + 1);
+                if (bad_target(host)) { G->add_log("blocked " + host); continue; }
+                addrinfo hints{};
+                hints.ai_socktype = SOCK_STREAM;
+                addrinfo* res = nullptr;
+                if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0) continue;
+                int fd = ::socket(res->ai_family, SOCK_STREAM, 0);
+                if (fd >= 0 && ::connect(fd, res->ai_addr, res->ai_addrlen) == 0) s.up = fd;
+                else if (fd >= 0) ::close(fd);
+                freeaddrinfo(res);
+                s.chain = f.chain;
+                s.session = ch.session;
+                s.exit = true;
+            } else if (f.type == kData && s.up >= 0) {
+                Bytes plain = open_aead(key, f.chain.data(), 16, f.payload.data(), f.payload.size());
+                if (!plain.empty()) ::send(s.up, plain.data(), plain.size(), MSG_NOSIGNAL);
+            }
+        }
+    }
+}
+
+int h2_on_header(nghttp2_session*, const nghttp2_frame* frame, const uint8_t* name, size_t nlen, const uint8_t* value, size_t vlen, uint8_t, void* ud) {
+    if (frame->hd.type != NGHTTP2_HEADERS || frame->headers.cat != NGHTTP2_HCAT_REQUEST) return 0;
+    auto* c = static_cast<H2Conn*>(ud);
+    auto& s = c->streams[frame->hd.stream_id];
+    s.hdrs[std::string((char*)name, nlen)] = std::string((char*)value, vlen);
+    return 0;
+}
+
+void submit_buffered(H2Conn* c, int32_t sid, HttpOut r) {
+    if (!refresh_cookie.empty()) r.extra += cookie_header(refresh_cookie);
+    auto& s = c->streams[sid];
+    s.out.assign(r.body.begin(), r.body.end());
+    s.end_out = true;
+    std::vector<std::string> names, values;
+    auto add = [&](const std::string& n, const std::string& v) { names.push_back(n); values.push_back(v); };
+    add(":status", std::to_string(r.status));
+    add("content-type", r.type);
+    add("content-length", std::to_string(r.body.size()));
+    std::istringstream extra(r.extra);
+    std::string line;
+    while (std::getline(extra, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        auto colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        std::string name = line.substr(0, colon);
+        for (char& ch : name) ch = (char)std::tolower((unsigned char)ch);
+        add(name, trim(line.substr(colon + 1)));
+    }
+    std::vector<nghttp2_nv> hdrs(names.size());
+    for (size_t i = 0; i < names.size(); i++) {
+        hdrs[i] = {(uint8_t*)names[i].data(), (uint8_t*)values[i].data(), names[i].size(), values[i].size(), NGHTTP2_NV_FLAG_NONE};
+    }
+    nghttp2_data_provider2 prd;
+    prd.source.ptr = c;
+    prd.read_callback = h2_pull;
+    nghttp2_submit_response2(c->session, sid, hdrs.data(), hdrs.size(), &prd);
+}
+
+int h2_on_frame(nghttp2_session*, const nghttp2_frame* frame, void* ud) {
+    auto* c = static_cast<H2Conn*>(ud);
+    if (frame->hd.type == NGHTTP2_HEADERS && (frame->hd.flags & NGHTTP2_FLAG_END_HEADERS)) {
+        auto& s = c->streams[frame->hd.stream_id];
+        std::string method = s.hdrs[":method"];
+        std::string path = s.hdrs[":path"];
+        auto qq = path.find('?');
+        std::string path_only = qq == std::string::npos ? path : path.substr(0, qq);
+        if (method == "POST" && is_proxy_path(path_only)) {
+            s.proxy = true;
+            std::string status = "200", type = "application/octet-stream";
+            nghttp2_nv hdrs[2];
+            const std::string ns = ":status", nt = "content-type";
+            hdrs[0] = {(uint8_t*)ns.data(), (uint8_t*)status.data(), ns.size(), status.size(), NGHTTP2_NV_FLAG_NONE};
+            hdrs[1] = {(uint8_t*)nt.data(), (uint8_t*)type.data(), nt.size(), type.size(), NGHTTP2_NV_FLAG_NONE};
+            nghttp2_data_provider2 prd;
+            prd.source.ptr = c;
+            prd.read_callback = h2_pull;
+            nghttp2_submit_response2(c->session, frame->hd.stream_id, hdrs, 2, &prd);
+        }
+    }
+    if ((frame->hd.type == NGHTTP2_DATA || frame->hd.type == NGHTTP2_HEADERS) && (frame->hd.flags & NGHTTP2_FLAG_END_STREAM)) {
+        auto& s = c->streams[frame->hd.stream_id];
+        if (!s.proxy) {
+            std::string headers;
+            for (auto& kv : s.hdrs) headers += kv.first + ": " + kv.second + "\n";
+            std::string path = s.hdrs[":path"];
+            HttpOut out = handle_http(s.hdrs[":method"], path, headers, std::string(s.in.begin(), s.in.end()));
+            submit_buffered(c, frame->hd.stream_id, out);
+        }
+    }
+    return 0;
+}
+
+int h2_on_data(nghttp2_session*, uint8_t, int32_t stream_id, const uint8_t* data, size_t len, void* ud) {
+    auto* c = static_cast<H2Conn*>(ud);
+    auto& s = c->streams[stream_id];
+    s.in.insert(s.in.end(), data, data + len);
+    if (s.proxy) handle_proxy_bytes(c, stream_id);
+    return 0;
+}
+
+void serve_h2(SSL* ssl, int fd) {
+    H2Conn conn;
+    conn.ssl = ssl;
+    conn.fd = fd;
+    nghttp2_session_callbacks* cb = nullptr;
+    nghttp2_session_callbacks_new(&cb);
+    nghttp2_session_callbacks_set_on_header_callback(cb, h2_on_header);
+    nghttp2_session_callbacks_set_on_frame_recv_callback(cb, h2_on_frame);
+    nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cb, h2_on_data);
+    nghttp2_session_server_new(&conn.session, cb, &conn);
+    nghttp2_session_callbacks_del(cb);
+    nghttp2_settings_entry iv[] = {{NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 16u << 20}, {NGHTTP2_SETTINGS_MAX_FRAME_SIZE, 1u << 20}};
+    nghttp2_submit_settings(conn.session, NGHTTP2_FLAG_NONE, iv, 2);
+    while (true) {
+        const uint8_t* data = nullptr;
+        nghttp2_ssize n;
+        while ((n = nghttp2_session_mem_send2(conn.session, &data)) > 0) {
+            int off = 0;
+            while (off < n) {
+                int w = SSL_write(ssl, data + off, (int)n - off);
+                if (w <= 0) goto done;
+                off += w;
+            }
+        }
+        pollfd fds[32];
+        int nf = 1;
+        fds[0] = {fd, POLLIN, 0};
+        std::vector<std::pair<int, int32_t>> ups;
+        std::vector<std::pair<int, int32_t>> downs;
+        for (auto& kv : conn.streams) {
+            if (kv.second.up >= 0 && nf < 32) {
+                fds[nf] = {kv.second.up, POLLIN, 0};
+                ups.push_back({nf, kv.first});
+                nf++;
+            }
+            if (kv.second.link && kv.second.link->ok && kv.second.link->pipe.fd >= 0 && nf < 32) {
+                fds[nf] = {kv.second.link->pipe.fd, POLLIN, 0};
+                downs.push_back({nf, kv.first});
+                nf++;
+            }
+        }
+        if (poll(fds, nf, 200) < 0) break;
+        if (fds[0].revents & POLLIN) {
+            uint8_t buf[16384];
+            int r = SSL_read(ssl, buf, sizeof(buf));
+            if (r <= 0) break;
+            if (nghttp2_session_mem_recv2(conn.session, buf, (size_t)r) < 0) break;
+        }
+        for (auto& up : ups) {
+            if (!(fds[up.first].revents & POLLIN)) continue;
+            auto& s = conn.streams[up.second];
+            uint8_t buf[8192];
+            int r = (int)::recv(s.up, buf, sizeof(buf), 0);
+            if (r <= 0) { ::close(s.up); s.up = -1; s.end_out = true; nghttp2_session_resume_data(conn.session, up.second); continue; }
+            if (s.session.size() != 32) continue;
+            uint8_t key[32];
+            std::memcpy(key, s.session.data(), 32);
+            Bytes ct = seal(key, s.chain.data(), 16, buf, (size_t)r);
+            Frame f;
+            f.type = kData;
+            f.chain = s.chain;
+            f.payload = ct;
+            Bytes enc;
+            append_frame(enc, f);
+            s.out.insert(s.out.end(), enc.begin(), enc.end());
+            nghttp2_session_resume_data(conn.session, up.second);
+        }
+        for (auto& dn : downs) {
+            if (!(fds[dn.first].revents & (POLLIN | POLLERR | POLLHUP))) continue;
+            auto& s = conn.streams[dn.second];
+            if (!s.link || !s.link->post) continue;
+            uint8_t buf[8192];
+            int r = s.link->post->read_some(buf, sizeof(buf), 0);
+            if (r > 0) {
+                s.out.insert(s.out.end(), buf, buf + r);
+                nghttp2_session_resume_data(conn.session, dn.second);
+            } else if (r < 0) s.link->ok = false;
+        }
+        if (nghttp2_session_want_read(conn.session) == 0 && nghttp2_session_want_write(conn.session) == 0) break;
+    }
+done:
+    for (auto& kv : conn.streams) {
+        if (kv.second.up >= 0) ::close(kv.second.up);
+        kv.second.link.reset();
+    }
+    nghttp2_session_del(conn.session);
+}
+
+void serve_h1(SSL* ssl, bool tls) {
+    std::string req;
+    char buf[4096];
+    while (req.find("\r\n\r\n") == std::string::npos) {
+        int n = tls ? SSL_read(ssl, buf, sizeof(buf)) : 0;
+        if (!tls) break;
+        if (n <= 0) return;
+        req.append(buf, buf + n);
+        if (req.size() > (1 << 20)) return;
+    }
+    auto hdr_end = req.find("\r\n\r\n");
+    if (hdr_end == std::string::npos) return;
+    std::string head = req.substr(0, hdr_end);
+    std::string rest = req.substr(hdr_end + 4);
+    std::istringstream ls(head);
+    std::string method, path, ver;
+    ls >> method >> path >> ver;
+    int len = 0;
+    std::string low = head;
+    auto cl = low.find("Content-Length:");
+    if (cl == std::string::npos) cl = low.find("content-length:");
+    if (cl != std::string::npos) len = std::atoi(low.c_str() + cl + 15);
+    while ((int)rest.size() < len) {
+        int n = SSL_read(ssl, buf, sizeof(buf));
+        if (n <= 0) break;
+        rest.append(buf, buf + n);
+    }
+    HttpOut out = handle_http(method, path, head, rest.substr(0, len));
+    std::string resp = http_response(out);
+    SSL_write(ssl, resp.data(), (int)resp.size());
+}
+
+void plain_client(int fd) {
+    refresh_cookie.clear();
+    req_ip = peer_ip(fd);
+    std::string req;
+    char buf[4096];
+    while (req.find("\r\n\r\n") == std::string::npos) {
+        int n = (int)::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) { ::close(fd); return; }
+        req.append(buf, buf + n);
+    }
+    auto hdr_end = req.find("\r\n\r\n");
+    std::string head = req.substr(0, hdr_end);
+    std::string rest = req.substr(hdr_end + 4);
+    std::istringstream ls(head);
+    std::string method, path, ver;
+    ls >> method >> path >> ver;
+    int len = 0;
+    auto cl = head.find("Content-Length:");
+    if (cl == std::string::npos) cl = head.find("content-length:");
+    if (cl != std::string::npos) len = std::atoi(head.c_str() + cl + 15);
+    while ((int)rest.size() < len) {
+        int n = (int)::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        rest.append(buf, buf + n);
+    }
+    HttpOut out = handle_http(method, path, head, rest.substr(0, len));
+    std::string resp = http_response(out);
+    ::send(fd, resp.data(), resp.size(), MSG_NOSIGNAL);
+    ::close(fd);
+}
+
+void tls_client(SSL_CTX* ctx, int fd) {
+    refresh_cookie.clear();
+    req_ip = peer_ip(fd);
+    SSL* ssl = SSL_new(ctx);
+    SSL_set_fd(ssl, fd);
+    if (SSL_accept(ssl) != 1) { SSL_free(ssl); ::close(fd); return; }
+    const unsigned char* alpn = nullptr;
+    unsigned int alpnlen = 0;
+    SSL_get0_alpn_selected(ssl, &alpn, &alpnlen);
+    if (alpn && alpnlen == 2 && std::memcmp(alpn, "h2", 2) == 0) serve_h2(ssl, fd);
+    else serve_h1(ssl, true);
+    SSL_shutdown(ssl);
+    SSL_free(ssl);
+    ::close(fd);
+}
+
+int listen_on(const std::string& addr) {
+    std::string host = "0.0.0.0";
+    std::string port = addr;
+    auto c = addr.rfind(':');
+    if (c != std::string::npos) {
+        host = addr.substr(0, c);
+        port = addr.substr(c + 1);
+        if (host.empty()) host = "0.0.0.0";
+    }
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in in{};
+    in.sin_family = AF_INET;
+    in.sin_port = htons((uint16_t)std::atoi(port.c_str()));
+    inet_pton(AF_INET, host.c_str(), &in.sin_addr);
+    if (bind(fd, (sockaddr*)&in, sizeof(in)) != 0 || listen(fd, 64) != 0) {
+        std::perror("listen");
+        return -1;
+    }
+    return fd;
+}
+
+}  // namespace
+}  // namespace mpx
+
+int main(int argc, char** argv) {
+    std::string data = "server-data", listen = ":18443", manage = "127.0.0.1:19090", web = "web", peer = "18443";
+    std::string domain_flag, ip_flag;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "-data" && i + 1 < argc) data = argv[++i];
+        else if (a == "-listen" && i + 1 < argc) listen = argv[++i];
+        else if (a == "-manage" && i + 1 < argc) manage = argv[++i];
+        else if (a == "-web" && i + 1 < argc) web = argv[++i];
+        else if (a == "-peer-port" && i + 1 < argc) peer = argv[++i];
+        else if (a == "-domain" && i + 1 < argc) domain_flag = argv[++i];
+        else if (a == "-ip" && i + 1 < argc) ip_flag = argv[++i];
+    }
+    SSL_library_init();
+    OpenSSL_add_ssl_algorithms();
+    static mpx::App app;
+    mpx::G = &app;
+    app.data_dir = data;
+    app.web_root = web;
+    app.peer_port = peer;
+    if (!app.store.open(data + "/node.db")) {
+        std::cerr << "sqlite open failed\n";
+        return 1;
+    }
+    mpx::load_sessions();
+    {
+        std::string profiles = app.store.get("profiles", "http2_site,background_sync");
+        if (profiles.find("background_sync") == std::string::npos) {
+            if (profiles.find("http2_site") == std::string::npos) profiles = "http2_site,background_sync";
+            else profiles += ",background_sync";
+            app.store.set("profiles", profiles);
+        }
+    }
+    if (app.store.get("server_id").empty()) {
+        mpx::Bytes id = mpx::random_bytes(8);
+        app.store.set("server_id", mpx::hex_encode(id.data(), id.size()));
+    }
+    if (app.store.get("domains").empty() && !domain_flag.empty()) app.store.set("domains", domain_flag);
+    if (app.store.get("ips").empty() && !ip_flag.empty()) app.store.set("ips", ip_flag);
+    if (app.store.get("public_port").empty()) app.store.set("public_port", peer);
+    if (app.store.get("allow_relay").empty()) app.store.set("allow_relay", "1");
+    if (app.store.get("allow_exit").empty()) app.store.set("allow_exit", "1");
+    if (app.store.get("display_name").empty()) app.store.set("display_name", domain_flag.empty() ? "node" : domain_flag);
+    if (app.store.get("admin_hash").empty()) {
+        static const char* alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+        mpx::Bytes raw = mpx::random_bytes(18);
+        std::string pass;
+        for (uint8_t b : raw) pass.push_back(alphabet[b % 57]);
+        app.store.set_admin_password(pass);
+        std::cerr << "admin password shown once: " << pass << "\n";
+    }
+    std::string key = mpx::trim(mpx::read_file(data + "/management.key"));
+    if (key.empty()) {
+        key = mpx::hex_encode(mpx::random_bytes(24).data(), 24);
+        std::ofstream out(data + "/management.key", std::ios::binary | std::ios::trunc);
+        out << key;
+    }
+    app.mgmt_key = key;
+    SSL_CTX* ctx = SSL_CTX_new(TLS_server_method());
+    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    const unsigned char alpn[] = "\x02h2\x08http/1.1";
+    SSL_CTX_set_alpn_select_cb(ctx, [](SSL*, const unsigned char** out, unsigned char* outlen, const unsigned char* in, unsigned int inlen, void*) -> int {
+        if (SSL_select_next_proto((unsigned char**)out, outlen, (const unsigned char*)"\x02h2\x08http/1.1", 12, in, inlen) == OPENSSL_NPN_NEGOTIATED) return SSL_TLSEXT_ERR_OK;
+        return SSL_TLSEXT_ERR_NOACK;
+    }, nullptr);
+    if (SSL_CTX_use_certificate_chain_file(ctx, (data + "/certs/server.crt").c_str()) != 1 ||
+        SSL_CTX_use_PrivateKey_file(ctx, (data + "/certs/server.key").c_str(), SSL_FILETYPE_PEM) != 1) {
+        std::cerr << "cert load failed\n";
+        return 1;
+    }
+    int lfd = mpx::listen_on(listen);
+    int mfd = mpx::listen_on(manage);
+    if (lfd < 0 || mfd < 0) return 1;
+    std::thread([mfd] {
+        while (true) {
+            int c = accept(mfd, nullptr, nullptr);
+            if (c < 0) continue;
+            std::thread(mpx::plain_client, c).detach();
+        }
+    }).detach();
+    std::thread([] {
+        while (true) {
+            std::this_thread::sleep_for(std::chrono::seconds(15));
+            auto now = std::chrono::steady_clock::now();
+            std::lock_guard<std::mutex> g(mpx::G->mu);
+            for (auto it = mpx::G->chains.begin(); it != mpx::G->chains.end();) {
+                if (now - it->second.seen > std::chrono::seconds(150)) it = mpx::G->chains.erase(it);
+                else ++it;
+            }
+        }
+    }).detach();
+    std::cerr << "myproxy-server tls " << listen << " manage " << manage << "\n";
+    while (true) {
+        int c = accept(lfd, nullptr, nullptr);
+        if (c < 0) continue;
+        std::thread(mpx::tls_client, ctx, c).detach();
+    }
+}

@@ -1,9 +1,7 @@
 package main
 
 import (
-	"encoding/json"
 	"flag"
-	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -14,6 +12,7 @@ import (
 	"myproxy/internal/clientcfg"
 	"myproxy/internal/cryptox"
 	"myproxy/internal/engine"
+	"myproxy/internal/localapi"
 	"myproxy/internal/logx"
 	"myproxy/internal/netshot"
 	"myproxy/internal/socks5"
@@ -56,8 +55,9 @@ func main() {
 	writeHeartbeat("starting")
 
 	if cfg.UseTUN {
-		lg.Add("info", "TUN requested: v1 uses SOCKS5 at "+cfg.Socks+" plus watchdog route restore; wintun adapter is staged, not default-on so this machine's own session is not captured")
+		lg.Add("info", "TUN запрошен: в этой версии трафик идёт через SOCKS "+cfg.Socks+". Системные маршруты не подменяются, чтобы не оборвать текущую сеть.")
 	}
+	eng.SetEnabled(true)
 	eng.Start()
 	go func() {
 		if err := socks5.Serve(cfg.Socks, eng, lg); err != nil {
@@ -79,41 +79,13 @@ func main() {
 
 func serveLocal(addr, key string, eng *engine.Engine, lg *logx.Ring, cfg *clientcfg.File) {
 	mux := http.NewServeMux()
-	auth := func(next http.HandlerFunc) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("X-API-Key") != key {
-				http.Error(w, "unauthorized", 401)
-				return
-			}
-			next(w, r)
-		}
-	}
-	mux.HandleFunc("/v1/health", auth(func(w http.ResponseWriter, r *http.Request) {
-		writeHeartbeat("ok")
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "status": eng.Status()})
-	}))
-	mux.HandleFunc("/v1/status", auth(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"status": eng.Status(), "log": lg.All(), "config": cfg.Config})
-	}))
-	mux.HandleFunc("/v1/log", auth(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(lg.All())
-	}))
-	mux.HandleFunc("/v1/import", auth(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		s, err := clientcfg.ParseKeyText(string(b))
-		if err != nil {
-			http.Error(w, err.Error(), 400)
-			return
-		}
-		cfg.UpsertServer(s)
-		_ = cfg.Save()
-		_ = json.NewEncoder(w).Encode(s)
-	}))
-	mux.HandleFunc("/v1/disconnect", auth(func(w http.ResponseWriter, r *http.Request) {
-		p, _ := os.FindProcess(os.Getpid())
-		_ = p.Signal(os.Interrupt)
-		_ = json.NewEncoder(w).Encode(map[string]string{"ok": "1"})
-	}))
+	localapi.Mount(mux, localapi.Deps{
+		Key: key, Eng: eng, Log: lg, Cfg: cfg,
+		OnStop: func() {
+			p, _ := os.FindProcess(os.Getpid())
+			_ = p.Signal(os.Interrupt)
+		},
+	})
 	_ = http.ListenAndServe(addr, mux)
 }
 

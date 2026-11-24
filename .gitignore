@@ -7,8 +7,12 @@
 .env
 .management.key
 secrets/
+ДОСТУП.txt
 client-data/
 server-data/
 wintun.dll
 .idea/
 .vscode/
+cpp/build/
+cpp/build-win/
+cpp-src.tar

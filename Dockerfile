@@ -1,16 +1,13 @@
-FROM golang:1.23-bookworm AS build
+FROM debian:bookworm-slim AS build
+RUN apt-get update && apt-get install -y --no-install-recommends g++ make libssl-dev libsqlite3-dev && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY go.mod go.sum* ./
-COPY . .
-RUN go mod tidy && CGO_ENABLED=0 go build -o /out/myproxy-server ./cmd/server
+COPY cpp/ /src/
+RUN make -j2
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
-COPY --from=build /out/myproxy-server /usr/local/bin/myproxy-server
+RUN apt-get update && apt-get install -y --no-install-recommends libssl3 libsqlite3-0 ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/build/myproxy-server /usr/local/bin/myproxy-server
+COPY web/ /opt/myproxy/web/
 VOLUME ["/data"]
-EXPOSE 443 9090
-ENV MYPROXY_DATA=/data
-ENV MYPROXY_LISTEN=:443
-ENV MYPROXY_MANAGE=0.0.0.0:9090
-ENV MYPROXY_PEER_PORT=443
-ENTRYPOINT ["/usr/local/bin/myproxy-server"]
+EXPOSE 18443
+ENTRYPOINT ["/usr/local/bin/myproxy-server", "-data", "/data", "-listen", ":18443", "-manage", "127.0.0.1:19090", "-web", "/opt/myproxy/web", "-peer-port", "18443"]

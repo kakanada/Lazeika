@@ -114,6 +114,51 @@ func ParseKeyText(text string) (Server, error) {
 	return s, nil
 }
 
+func (f *File) Import(text string) error {
+	text = strings.TrimSpace(text)
+	if strings.HasPrefix(text, "{") {
+		var c Config
+		if err := json.Unmarshal([]byte(text), &c); err != nil {
+			return err
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(c.Servers) > 0 {
+			f.Servers = c.Servers
+		}
+		if len(c.Chains) > 0 {
+			f.Chains = c.Chains
+		}
+		if c.Active != "" {
+			f.Active = c.Active
+		}
+		if c.PeerPort != "" {
+			f.PeerPort = c.PeerPort
+		}
+		if c.ReannounceSec != 0 {
+			f.ReannounceSec = c.ReannounceSec
+		}
+		if c.Socks != "" {
+			f.Socks = c.Socks
+		}
+		f.InsecureTLS = c.InsecureTLS || f.InsecureTLS
+		b, err := json.MarshalIndent(f.Config, "", "  ")
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(f.Path, b, 0o600)
+	}
+	s, err := ParseKeyText(text)
+	if err != nil {
+		return err
+	}
+	if s.ServerID == "" || s.SlotKey == "" {
+		return os.ErrInvalid
+	}
+	f.UpsertServer(s)
+	return f.Save()
+}
+
 func (f *File) UpsertServer(s Server) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

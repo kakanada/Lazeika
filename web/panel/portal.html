@@ -1,37 +1,99 @@
 <!DOCTYPE html>
-<html>
+<html lang="ru">
 <head>
   <meta charset="utf-8"/>
-  <title>Access portal</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>myproxy — доступ</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231a140c'/%3E%3Ccircle cx='8' cy='16' r='3' fill='%23e0a15a'/%3E%3Ccircle cx='16' cy='9' r='3' fill='%23e0a15a'/%3E%3Ccircle cx='24' cy='16' r='3' fill='%23f4efe6'/%3E%3Cpath d='M11 14.2 13.4 11.2M18.6 11.2 21 14.2' stroke='%23e0a15a' stroke-width='1.7' fill='none' stroke-linecap='round'/%3E%3C/svg%3E"/>
   <style>
-    body{font-family:system-ui,sans-serif;margin:40px auto;max-width:720px;background:#111;color:#eee}
-    input,button{padding:8px;margin:4px 0;background:#1b1b1b;color:#eee;border:1px solid #333}
-    button{background:#2d6cdf;border:0;cursor:pointer}
-    pre{background:#1a1a1a;padding:12px;overflow:auto}
+    :root { --bg:#0e1116; --panel:#171c24; --line:#2c3542; --text:#e7edf4; --muted:#93a0ae; --acc:#d6a15a; --acc-ink:#1a140c; --field:#10151c; }
+    html[data-theme="light"] { --bg:#f3efe6; --panel:#fffdf8; --line:#e4d8c4; --text:#241f18; --muted:#5e574c; --acc:#9a6230; --acc-ink:#fffaf3; --field:#ffffff; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 "Segoe UI", sans-serif; }
+    main { max-width:760px; margin:48px auto; padding:0 16px 48px; }
+    .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:18px; margin:0 0 16px; }
+    input { width:100%; background:var(--field); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; margin:6px 0; }
+    button { background:var(--acc); color:var(--acc-ink); border:0; border-radius:8px; padding:8px 14px; cursor:pointer; }
+    button.ghost { background:transparent; color:var(--text); border:1px solid var(--line); }
+    pre { white-space:pre-wrap; background:var(--field); color:var(--text); padding:12px; border-radius:8px; font-size:12px; }
+    .top { display:flex; justify-content:space-between; align-items:center; gap:12px; }
+    .muted { color:var(--muted); }
+    .err { color:#e06c6c; }
+    img.qr { background:#fff; padding:8px; border-radius:8px; }
+    h1 { font-weight:600; }
   </style>
 </head>
 <body>
-  <h1>Access portal</h1>
-  <div id="login">
-    <input id="user" placeholder="username"/>
-    <input id="pass" type="password" placeholder="password"/>
-    <button onclick="login()">Open</button>
-    <p id="err"></p>
+<main>
+  <div class="top"><h1>Кабинет</h1><button class="ghost" id="theme" type="button" onclick="toggleTheme()">Светлая тема</button></div>
+  <p class="muted">Ключи слотов для приложения на компьютере. Один ключ — одно одновременное подключение.</p>
+  <div id="login" class="card">
+    <input id="user" placeholder="логин" autocomplete="username"/>
+    <input id="pass" type="password" placeholder="пароль" autocomplete="current-password"/>
+    <button onclick="doLogin()">Открыть</button>
+    <p id="err" class="err"></p>
   </div>
   <div id="app" hidden>
-    <p>Import these keys into the client (one key per server slot).</p>
-    <pre id="keys"></pre>
+    <div class="card">
+      <div id="who"></div>
+      <p><button onclick="downloadCfg()">Скачать конфиг для приложения</button></p>
+    </div>
+    <div id="slots"></div>
   </div>
+</main>
 <script>
-async function login(){
-  try{
-    const r = await fetch('/portal/api/login',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:user.value,password:pass.value})});
-    if(!r.ok) throw new Error(await r.text());
-    const data = await r.json();
-    login.hidden=true; app.hidden=false;
-    keys.textContent = (data.keys||[]).join('\n\n');
-  }catch(e){ err.textContent=e.message; }
+async function api(path, opt) {
+  const r = await fetch(path, Object.assign({credentials:"include"}, opt||{}));
+  if (!r.ok) throw new Error(await r.text());
+  return r.json();
 }
+async function doLogin() {
+  try {
+    const data = await api("/portal/api/login", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({username:user.value, password:pass.value})});
+    show(data);
+  } catch (e) { err.textContent = e.message || "Неверный логин или пароль"; }
+}
+async function boot() {
+  try { show(await api("/portal/api/session")); } catch (e) {}
+}
+boot();
+let shownSig = "";
+function show(data) {
+  document.getElementById("login").hidden = true;
+  document.getElementById("app").hidden = false;
+  const sig = (data.server_id||"") + "|" + (data.slots||[]).map(s => s.public_id).join(",");
+  if (sig === shownSig) return;
+  shownSig = sig;
+  const domains = (data.domains||[]).join(", ");
+  who.innerHTML = `<b>${esc(data.display_name||"узел")}</b><div class="muted">server ${esc(data.server_id||"")} · ${esc(domains)} · порт ${esc(data.public_port||"")}</div>`;
+  slots.innerHTML = (data.slots||[]).map(sl => `<div class="card">
+    <div class="muted">${esc(sl.public_id)}</div>
+    <pre>${esc(sl.key)}</pre>
+    <p><button class="ghost" onclick="navigator.clipboard.writeText(this.parentElement.previousElementSibling.textContent)">Копировать</button></p>
+    <img class="qr" alt="QR" src="/portal/api/qr?slot=${encodeURIComponent(sl.public_id)}"/>
+  </div>`).join("") || `<div class="card">Слотов нет. Попросите администратора выдать ключ.</div>`;
+}
+async function downloadCfg() {
+  const r = await fetch("/portal/api/config", {credentials:"include"});
+  const b = await r.blob();
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(b);
+  a.download = "myproxy-config.json";
+  a.click();
+}
+function esc(s){ return String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme === "light" ? "light" : "dark";
+  localStorage.setItem("mpx-theme", document.documentElement.dataset.theme);
+  const b = document.getElementById("theme");
+  if (b) b.textContent = document.documentElement.dataset.theme === "light" ? "Тёмная тема" : "Светлая тема";
+}
+function toggleTheme() { applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light"); }
+applyTheme(localStorage.getItem("mpx-theme") || "dark");
+setInterval(async () => {
+  if (document.getElementById("app").hidden) return;
+  try { show(await api("/portal/api/session")); } catch (e) {}
+}, 1000);
 </script>
 </body>
 </html>

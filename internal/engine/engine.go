@@ -28,25 +28,43 @@ type Engine struct {
 	chainID [16]byte
 	sess    []byte
 	profs   map[string]string
-	ok      bool
+	ok       bool
+	enabled  bool
 	degraded bool
-	failed  string
-	stop    chan struct{}
+	failed   string
+	stop     chan struct{}
+	wake     chan struct{}
 }
 
 func New(cfg *clientcfg.File, log *logx.Ring, apiKey string) *Engine {
-	return &Engine{Cfg: cfg, Log: log, APIKey: apiKey, stop: make(chan struct{})}
+	return &Engine{Cfg: cfg, Log: log, APIKey: apiKey, stop: make(chan struct{}), wake: make(chan struct{}, 1)}
 }
 
 func (e *Engine) Status() map[string]any {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return map[string]any{
-		"connected": e.ok,
-		"degraded":  e.degraded,
+		"connected":  e.ok,
+		"enabled":    e.enabled,
+		"degraded":   e.degraded,
 		"failed_hop": e.failed,
-		"chain_id":  hex.EncodeToString(e.chainID[:]),
-		"profiles":  e.profs,
+		"chain_id":   hex.EncodeToString(e.chainID[:]),
+		"profiles":   e.profs,
+	}
+}
+
+func (e *Engine) SetEnabled(on bool) {
+	e.mu.Lock()
+	e.enabled = on
+	if !on {
+		e.ok = false
+		e.degraded = false
+		e.failed = ""
+	}
+	e.mu.Unlock()
+	select {
+	case e.wake <- struct{}{}:
+	default:
 	}
 }
 
@@ -64,18 +82,31 @@ func (e *Engine) Stop() {
 
 func (e *Engine) loop() {
 	for {
-		if err := e.announce(); err != nil {
-			e.Log.Add("error", "announce: "+err.Error())
+		e.mu.Lock()
+		on := e.enabled
+		e.mu.Unlock()
+		if on {
+			if err := e.announce(); err != nil {
+				e.mu.Lock()
+				e.ok = false
+				e.mu.Unlock()
+				e.Log.Add("error", "announce: "+err.Error())
+			}
 		}
 		sec := e.Cfg.ReannounceSec
 		if sec < 15 {
 			sec = 15
+		}
+		if !on {
+			sec = 3600
 		}
 		t := time.NewTimer(time.Duration(sec) * time.Second)
 		select {
 		case <-e.stop:
 			t.Stop()
 			return
+		case <-e.wake:
+			t.Stop()
 		case <-t.C:
 		}
 	}

@@ -1525,10 +1525,14 @@ public:
         themeBtn = new QPushButton("Светлая тема");
         themeBtn->setObjectName("ghost");
         themeBtn->setToolTip("Переключить светлую и тёмную тему окна.");
+        mapBtn = new QPushButton("Карта");
+        mapBtn->setObjectName("ghost");
+        mapBtn->setToolTip("Открыть отдельное окно с картой конечных серверов. Точка ставится по месту регистрации IP.");
         connectBtn = new QPushButton("Подключить");
         connectBtn->setObjectName("primary");
         connectBtn->setToolTip("Включить обход по собранным цепочкам или остановить его и вернуть прямой выход.");
         top->addWidget(themeBtn, 0, Qt::AlignTop);
+        top->addWidget(mapBtn, 0, Qt::AlignTop);
         top->addWidget(connectBtn, 0, Qt::AlignTop);
         lay->addLayout(top);
 
@@ -1641,24 +1645,23 @@ public:
         logBox = new QPlainTextEdit;
         logBox->setObjectName("field");
         logBox->setReadOnly(true);
+        logBox->setMaximumHeight(140);
         logLay->addWidget(logTitle);
         logLay->addWidget(logBox);
-        auto* bottom = new QHBoxLayout;
-        bottom->addWidget(logCard, 1);
-        auto* mapCard = card();
-        auto* mapLay = new QVBoxLayout(mapCard);
+        lay->addWidget(logCard);
+        mapDlg = new QDialog(this);
+        mapDlg->setWindowTitle("Серверы на карте");
+        mapDlg->resize(900, 620);
+        mapDlg->setObjectName("root");
+        mapDlg->setAttribute(Qt::WA_StyledBackground, true);
+        auto* mapLay = new QVBoxLayout(mapDlg);
         mapLay->setContentsMargins(10, 8, 10, 8);
-        mapLay->setSpacing(4);
-        auto* mapTitle = new QLabel("Серверы на карте");
-        mapTitle->setObjectName("cardTitle");
+        auto* mapHint = new QLabel("Конечные серверы текущих цепочек. Точка — место регистрации IP. Карту можно двигать и масштабировать колесом.");
+        mapHint->setObjectName("muted");
+        mapHint->setWordWrap(true);
         serverMap = new ServerMap;
-        serverMap->setToolTip("Конечные серверы, через которые сейчас идут цепочки. Карту можно двигать и масштабировать колесом.");
-        mapLay->addWidget(mapTitle);
+        mapLay->addWidget(mapHint);
         mapLay->addWidget(serverMap, 1);
-        bottom->addWidget(mapCard, 1);
-        bottom->setStretch(0, 1);
-        bottom->setStretch(1, 1);
-        lay->addLayout(bottom, 3);
 
         setCentralWidget(root);
         QFile themeFile(dataDir() + "/theme.txt");
@@ -1671,6 +1674,11 @@ public:
         connect(imp, &QPushButton::clicked, this, [this] { addServer(); });
         connect(drop, &QPushButton::clicked, this, [this] { removeServer(); });
         connect(addChain, &QPushButton::clicked, this, [this] { addChainRow(); });
+        connect(mapBtn, &QPushButton::clicked, this, [this] {
+            mapDlg->show();
+            mapDlg->raise();
+            mapDlg->activateWindow();
+        });
         connect(themeBtn, &QPushButton::clicked, this, [this] {
             dark = !dark;
             QDir().mkpath(dataDir());
@@ -2346,6 +2354,8 @@ public:
     QSpinBox* reann = nullptr;
     QCheckBox* bypassGlobal = nullptr;
     ServerMap* serverMap = nullptr;
+    QDialog* mapDlg = nullptr;
+    QPushButton* mapBtn = nullptr;
     QPushButton* themeBtn = nullptr;
     QPushButton* connectBtn = nullptr;
     QVBoxLayout* chainLay = nullptr;

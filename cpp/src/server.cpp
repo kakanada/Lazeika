@@ -242,9 +242,31 @@ std::string first_domain() {
     return d.empty() ? "localhost" : d;
 }
 
+std::string one_line(std::string s) {
+    s.erase(std::remove_if(s.begin(), s.end(), [](unsigned char c) { return c == '\n' || c == '\r'; }), s.end());
+    return s;
+}
+
 std::string format_key(const std::string& pub, const uint8_t sec[32]) {
-    return "mpx-slot-v1\nserver_id=" + G->store.get("server_id") + "\ndomain=" + first_domain() +
+    return "mpx-slot-v1\nserver_id=" + G->store.get("server_id") +
+           "\nname=" + one_line(G->store.get("display_name", "node")) +
+           "\ndomain=" + first_domain() +
+           "\nport=" + G->store.get("public_port", G->peer_port) +
            "\nslot_public=" + pub + "\nslot_key=" + encode_key(sec) + "\n";
+}
+
+std::string qr_svg(const std::string& text) {
+    auto qr = qrcodegen::QrCode::encodeText(text.c_str(), qrcodegen::QrCode::Ecc::MEDIUM);
+    int n = qr.getSize(), scale = 4, border = 2, dim = (n + border * 2) * scale;
+    std::string svg = "<svg xmlns='http://www.w3.org/2000/svg' width='" + std::to_string(dim) + "' height='" + std::to_string(dim) + "'>";
+    svg += "<rect width='100%' height='100%' fill='white'/>";
+    for (int y = 0; y < n; y++)
+        for (int x = 0; x < n; x++)
+            if (qr.getModule(x, y))
+                svg += "<rect x='" + std::to_string((x + border) * scale) + "' y='" + std::to_string((y + border) * scale) +
+                       "' width='" + std::to_string(scale) + "' height='" + std::to_string(scale) + "' fill='black'/>";
+    svg += "</svg>";
+    return svg;
 }
 
 std::string role_of(const std::string& cookie) {
@@ -815,18 +837,65 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
             }
         }
         if (text.empty()) { r.status = 404; return r; }
-        auto qr = qrcodegen::QrCode::encodeText(text.c_str(), qrcodegen::QrCode::Ecc::MEDIUM);
-        int n = qr.getSize(), scale = 4, border = 2, dim = (n + border * 2) * scale;
-        std::string svg = "<svg xmlns='http://www.w3.org/2000/svg' width='" + std::to_string(dim) + "' height='" + std::to_string(dim) + "'>";
-        svg += "<rect width='100%' height='100%' fill='white'/>";
-        for (int y = 0; y < n; y++)
-            for (int x = 0; x < n; x++)
-                if (qr.getModule(x, y))
-                    svg += "<rect x='" + std::to_string((x + border) * scale) + "' y='" + std::to_string((y + border) * scale) +
-                           "' width='" + std::to_string(scale) + "' height='" + std::to_string(scale) + "' fill='black'/>";
-        svg += "</svg>";
         r.type = "image/svg+xml";
-        r.body = svg;
+        r.body = qr_svg(text);
+        r.extra = "Cache-Control: no-cache\r\n";
+        return r;
+    }
+    if (path.rfind("/admin/api/qr", 0) == 0) {
+        if (!admin_ok(headers, api_key)) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        std::string want;
+        auto q = path.find("slot=");
+        if (q != std::string::npos) want = path.substr(q + 5);
+        auto amp = want.find('&');
+        if (amp != std::string::npos) want = want.substr(0, amp);
+        SlotRow sl = G->store.slot_by_public(want);
+        if (sl.secret.size() != 32) { r.status = 404; r.body = "not found"; r.type = "text/plain"; return r; }
+        uint8_t sec[32];
+        std::memcpy(sec, sl.secret.data(), 32);
+        r.type = "image/svg+xml";
+        r.body = qr_svg(format_key(sl.public_id, sec));
+        r.extra = "Cache-Control: no-cache\r\n";
+        return r;
+    }
+    if (path == "/portal/api/config") {
+        std::string who = role_of(cookie_token(headers));
+        if (who.rfind("client:", 0) != 0) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        auto c = G->store.client_by_name(who.substr(7));
+        if (c.id == 0) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        std::string domains = G->store.get("domains");
+        std::string dom_json = "[";
+        size_t at = 0;
+        bool any_dom = false;
+        while (at < domains.size()) {
+            auto comma = domains.find(',', at);
+            std::string one = trim(domains.substr(at, comma == std::string::npos ? std::string::npos : comma - at));
+            at = comma == std::string::npos ? domains.size() : comma + 1;
+            if (one.empty()) continue;
+            if (any_dom) dom_json += ",";
+            dom_json += jstr(one).dump();
+            any_dom = true;
+        }
+        if (!any_dom) dom_json += jstr(first_domain()).dump();
+        dom_json += "]";
+        std::ostringstream o;
+        o << "{\"name\":" << jstr(G->store.get("display_name", "node")).dump()
+          << ",\"servers\":[";
+        auto slots = G->store.slots_for(c.id);
+        for (size_t i = 0; i < slots.size(); i++) {
+            if (i) o << ',';
+            uint8_t sec[32];
+            std::memcpy(sec, slots[i].secret.data(), 32);
+            o << "{\"server_id\":" << jstr(G->store.get("server_id")).dump()
+              << ",\"name\":" << jstr(G->store.get("display_name", "node")).dump()
+              << ",\"domains\":" << dom_json
+              << ",\"port\":" << jstr(G->store.get("public_port", G->peer_port)).dump()
+              << ",\"slot_public\":" << jstr(slots[i].public_id).dump()
+              << ",\"slot_key\":" << jstr(encode_key(sec)).dump() << "}";
+        }
+        o << "]}";
+        r.body = o.str();
+        r.extra = "Cache-Control: no-cache\r\n";
         return r;
     }
     if (path == "/v1/health") {

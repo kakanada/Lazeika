@@ -15,11 +15,15 @@
     input { width:100%; background:var(--field); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; margin:6px 0; }
     button { background:var(--acc); color:var(--acc-ink); border:0; border-radius:8px; padding:8px 14px; cursor:pointer; }
     button.ghost { background:transparent; color:var(--text); border:1px solid var(--line); }
-    pre { white-space:pre-wrap; background:var(--field); color:var(--text); padding:12px; border-radius:8px; font-size:12px; }
+    pre { white-space:pre-wrap; background:var(--field); color:var(--text); padding:12px; border-radius:8px; font-size:12px; margin:0; }
     .top { display:flex; justify-content:space-between; align-items:center; gap:12px; }
     .muted { color:var(--muted); }
     .err { color:#e06c6c; }
-    img.qr { background:#fff; padding:8px; border-radius:8px; }
+    .issue { display:grid; grid-template-columns: 1fr 148px; gap:14px; align-items:start; margin-top:12px; }
+    .qr-box { text-align:center; }
+    img.qr { background:#fff; padding:8px; border-radius:8px; width:132px; height:132px; display:block; margin:0 auto 6px; }
+    .actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+    @media (max-width:640px) { .issue { grid-template-columns: 1fr; } }
     h1 { font-weight:600; }
   </style>
 </head>
@@ -66,11 +70,22 @@ function show(data) {
   shownSig = sig;
   const domains = (data.domains||[]).join(", ");
   who.innerHTML = `<b>${esc(data.display_name||"узел")}</b><div class="muted">server ${esc(data.server_id||"")} · ${esc(domains)} · порт ${esc(data.public_port||"")}</div>`;
+  window.__keys = {};
+  (data.slots||[]).forEach(sl => { window.__keys[sl.public_id] = sl.key || ""; });
   slots.innerHTML = (data.slots||[]).map(sl => `<div class="card">
-    <div class="muted">${esc(sl.public_id)}</div>
-    <pre>${esc(sl.key)}</pre>
-    <p><button class="ghost" onclick="navigator.clipboard.writeText(this.parentElement.previousElementSibling.textContent)">Копировать</button></p>
-    <img class="qr" alt="QR" src="/portal/api/qr?slot=${encodeURIComponent(sl.public_id)}"/>
+    <b>${esc(data.display_name||"узел")}</b>
+    <div class="muted">${esc(domains)} · порт ${esc(data.public_port||"")} · ${esc(sl.public_id)}</div>
+    <div class="issue">
+      <pre>${esc(sl.key)}</pre>
+      <div class="qr-box">
+        <img class="qr" alt="QR конфигурации" src="/portal/api/qr?slot=${encodeURIComponent(sl.public_id)}"/>
+        <div class="muted">QR для телефона</div>
+      </div>
+    </div>
+    <div class="actions">
+      <button class="ghost" type="button" onclick="copyText('${esc(sl.public_id)}')">Копировать</button>
+      <button class="ghost" type="button" onclick="downloadText('${esc(sl.public_id)}')">Скачать файл</button>
+    </div>
   </div>`).join("") || `<div class="card">Слотов нет. Попросите администратора выдать ключ.</div>`;
 }
 async function downloadCfg() {
@@ -82,6 +97,14 @@ async function downloadCfg() {
   a.click();
 }
 function esc(s){ return String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+function copyText(id) { navigator.clipboard.writeText((window.__keys||{})[id] || ""); }
+function downloadText(id) {
+  const text = (window.__keys||{})[id] || "";
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], {type:"text/plain"}));
+  a.download = id + ".txt";
+  a.click();
+}
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme === "light" ? "light" : "dark";
   localStorage.setItem("mpx-theme", document.documentElement.dataset.theme);

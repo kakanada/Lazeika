@@ -5,7 +5,15 @@
 #include "wire.hpp"
 
 #include <QApplication>
+#include <QClipboard>
+#include <QFileDialog>
+#include <QGuiApplication>
+#include <QHeaderView>
 #include <QIcon>
+#include <QMessageBox>
+#include <QPixmap>
+#include <QTableWidget>
+#include <QTimer>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCoreApplication>
@@ -29,6 +37,7 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSet>
 #include <QSpinBox>
 #include <QStyle>
 #include <QTabWidget>
@@ -79,9 +88,12 @@
 #endif
 
 struct ServerInfo {
-    QString id, slot, key, port;
+    QString id, slot, key, port, name;
     QStringList domains;
-    QString title() const { return domains.isEmpty() ? id : domains.first(); }
+    QString title() const {
+        if (!name.trimmed().isEmpty()) return name.trimmed();
+        return domains.isEmpty() ? id : domains.first();
+    }
 };
 
 struct Rule {
@@ -220,6 +232,7 @@ void save_state() {
     std::vector<mpx::J> sarr, carr;
     for (const auto& s : servers) {
         sarr.push_back(mpx::jobj({{"server_id", mpx::jstr(s.id.toStdString())},
+                                   {"name", mpx::jstr(s.name.toStdString())},
                                    {"domains", jlist(s.domains)},
                                    {"slot_public", mpx::jstr(s.slot.toStdString())},
                                    {"slot_key", mpx::jstr(s.key.toStdString())},
@@ -277,6 +290,7 @@ void load_state() {
         for (auto& s : servers->a) {
             ServerInfo info;
             info.id = QString::fromStdString(s.str("server_id"));
+            info.name = QString::fromStdString(s.str("name"));
             info.domains = jstrings(s.get("domains"));
             if (info.domains.isEmpty() && !s.str("domain").empty()) info.domains << QString::fromStdString(s.str("domain"));
             info.slot = QString::fromStdString(s.str("slot_public"));
@@ -343,6 +357,7 @@ ServerInfo server_from_text(const QString& text) {
         if (p.size() < 2) continue;
         QString v = p.mid(1).join("=").trimmed();
         if (p[0] == "server_id") info.id = v;
+        if (p[0] == "name") info.name = v;
         if (p[0] == "domain") info.domains = v.split(',', Qt::SkipEmptyParts);
         if (p[0] == "slot_public") info.slot = v;
         if (p[0] == "slot_key") info.key = v;
@@ -1723,29 +1738,34 @@ public:
         serverLay->setSpacing(6);
         auto* serverTitle = new QLabel("Серверы");
         serverTitle->setObjectName("cardTitle");
-        serverTitle->setToolTip("Список узлов, из которых собираются звенья. Добавление сюда цепочку не меняет.");
-        servers = new QListWidget;
-        servers->setObjectName("field");
-        import = new QPlainTextEdit;
-        import->setObjectName("field");
-        import->setPlaceholderText("Ключ mpx-slot-v1 с портала узла");
-        import->setFixedHeight(46);
-        auto* imp = new QPushButton("Добавить сервер");
-        imp->setObjectName("ghost");
-        imp->setToolTip("Прочитать ключ слота из поля выше и добавить сервер в список. Сам по себе он в цепочку не встаёт.");
-        auto* drop = new QPushButton("Убрать сервер");
-        drop->setObjectName("ghost");
-        drop->setToolTip("Убрать выбранный сервер из списка. Звенья, где он уже стоит, остаются, пока вы их не поменяете.");
+        serverTitle->setToolTip("Узлы, из которых собираются звенья. Правый щелчок добавляет или удаляет сервер. Сам по себе список цепочку не меняет.");
+        servers = new QTableWidget(0, 4);
+        servers->setObjectName("servers");
+        servers->setAttribute(Qt::WA_StyledBackground, true);
+        servers->setHorizontalHeaderLabels({"Флаг", "Название", "Состояние", "Пинг"});
+        servers->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
+        servers->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+        servers->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Fixed);
+        servers->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Fixed);
+        servers->setColumnWidth(0, 52);
+        servers->setColumnWidth(2, 96);
+        servers->setColumnWidth(3, 68);
+        servers->horizontalHeader()->setStretchLastSection(false);
+        servers->verticalHeader()->hide();
+        servers->setSelectionBehavior(QAbstractItemView::SelectRows);
+        servers->setSelectionMode(QAbstractItemView::SingleSelection);
+        servers->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        servers->setShowGrid(false);
+        servers->setWordWrap(false);
+        servers->setTextElideMode(Qt::ElideRight);
+        servers->setIconSize(QSize(28, 20));
+        servers->setContextMenuPolicy(Qt::CustomContextMenu);
+        servers->setToolTip("Правый щелчок: добавить сервер из буфера, файла или текста, либо удалить выделенный.");
+        if (auto* flagHead = servers->horizontalHeaderItem(0)) flagHead->setToolTip("Страна, где зарегистрирован IP сервера");
+        if (auto* stateHead = servers->horizontalHeaderItem(2)) stateHead->setToolTip("Зелёный — узел ответил, красный — нет ответа");
+        if (auto* pingHead = servers->horizontalHeaderItem(3)) pingHead->setToolTip("Время установки TCP-соединения. Обновляется раз в 10 секунд");
         serverLay->addWidget(serverTitle);
         serverLay->addWidget(servers, 1);
-        serverLay->addWidget(import);
-        auto* serverBtns = new QHBoxLayout;
-        serverBtns->setSpacing(6);
-        imp->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        drop->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        serverBtns->addWidget(imp);
-        serverBtns->addWidget(drop);
-        serverLay->addLayout(serverBtns);
         left->addWidget(serverCard, 1);
         body->addLayout(left, 2);
 
@@ -1840,8 +1860,10 @@ public:
         syncWidgets();
         uiGen++;
 
-        connect(imp, &QPushButton::clicked, this, [this] { addServer(); });
-        connect(drop, &QPushButton::clicked, this, [this] { removeServer(); });
+        geoNet = new QNetworkAccessManager(this);
+        geoNet->setProxy(QNetworkProxy::NoProxy);
+        connect(geoNet, &QNetworkAccessManager::finished, this, [this](QNetworkReply* reply) { onGeoReply(reply); });
+        connect(servers, &QWidget::customContextMenuRequested, this, [this](const QPoint& pos) { serverMenu(pos); });
         connect(addChain, &QPushButton::clicked, this, [this] { addChainRow(); });
         connect(mapBtn, &QPushButton::clicked, this, [this] {
             mapDlg->show();
@@ -1951,6 +1973,12 @@ public:
             QFrame#entry { background: #2c261c; border: 1px solid #8a6a3b; border-radius: 12px; }
             QFrame#hop { background: #243044; border: 1px solid #3d516c; border-radius: 12px; }
             QLineEdit, QPlainTextEdit, QListWidget, QComboBox, QSpinBox { background: #10141c; color: #f2f5f8; border: 1px solid #3a4256; border-radius: 8px; padding: 4px 6px; }
+            QTableWidget#servers { background: #10141c; color: #f2f5f8; border: 1px solid #3a4256; border-radius: 8px; gridline-color: transparent; alternate-background-color: #161b26; selection-background-color: #2a3142; selection-color: #f4efe6; }
+            QTableWidget#servers::item { padding: 2px 6px; }
+            QHeaderView::section { background: #171c27; color: #a9b4c4; border: 0; border-bottom: 1px solid #31384a; padding: 6px 8px; font-weight: 600; }
+            QMenu { background: #1c2230; color: #e8edf5; border: 1px solid #31384a; padding: 4px; }
+            QMenu::item { padding: 6px 16px; }
+            QMenu::item:selected { background: #2a3142; }
             QPushButton#primary { background: #e0a15a; color: #24180d; border: 0; border-radius: 8px; padding: 6px 12px; font-weight: 600; }
             QPushButton#ghost { background: transparent; color: #e8edf5; border: 1px solid #4a5368; border-radius: 8px; padding: 4px 8px; }
             QPushButton#ghost:hover { background: #2a3142; }
@@ -1971,6 +1999,12 @@ public:
             QFrame#entry { background: #fff6e8; border: 1px solid #c4924e; border-radius: 12px; }
             QFrame#hop { background: #f7f4ee; border: 1px solid #d5cbbd; border-radius: 12px; }
             QLineEdit, QPlainTextEdit, QListWidget, QComboBox, QSpinBox { background: #ffffff; color: #1b160f; border: 1px solid #d9cbb6; border-radius: 8px; padding: 4px 6px; }
+            QTableWidget#servers { background: #ffffff; color: #1b160f; border: 1px solid #d9cbb6; border-radius: 8px; gridline-color: transparent; alternate-background-color: #f7f1e6; selection-background-color: #f0e2cc; selection-color: #1b160f; }
+            QTableWidget#servers::item { padding: 2px 6px; }
+            QHeaderView::section { background: #fffdf8; color: #5e574c; border: 0; border-bottom: 1px solid #e4d8c4; padding: 6px 8px; font-weight: 600; }
+            QMenu { background: #fffdf8; color: #241f18; border: 1px solid #e4d8c4; padding: 4px; }
+            QMenu::item { padding: 6px 16px; }
+            QMenu::item:selected { background: #f0e2cc; }
             QPushButton#primary { background: #9a6230; color: #fffaf3; border: 0; border-radius: 8px; padding: 6px 12px; font-weight: 600; }
             QPushButton#ghost { background: transparent; color: #241f18; border: 1px solid #c9b89a; border-radius: 8px; padding: 4px 8px; }
             QTabWidget::pane { border: 0; background: #ffffff; }
@@ -1998,15 +2032,234 @@ public:
         bypassGlobal->setChecked(S->bypass_global);
     }
 
+    struct SrvLive {
+        int ping = -1;
+        bool pinging = false;
+        QString cc, country;
+        bool geoBusy = false;
+        std::chrono::steady_clock::time_point geoNext{};
+    };
+
+    static QPixmap dotIcon(const QColor& color) {
+        QPixmap px(28, 20);
+        px.fill(Qt::transparent);
+        QPainter p(&px);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setPen(Qt::NoPen);
+        p.setBrush(color);
+        p.drawEllipse(QRectF(8, 4, 12, 12));
+        return px;
+    }
+
+    static QPixmap letterFlag(const QString& cc) {
+        QPixmap px(28, 20);
+        px.fill(Qt::transparent);
+        QPainter p(&px);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor("#2a3142"));
+        p.drawRoundedRect(QRectF(0.5, 0.5, 27, 19), 3, 3);
+        if (!cc.isEmpty()) {
+            p.setPen(QColor("#f4efe6"));
+            QFont f = p.font();
+            f.setPixelSize(10);
+            f.setBold(true);
+            p.setFont(f);
+            p.drawText(px.rect(), Qt::AlignCenter, cc.left(2).toUpper());
+        }
+        return px;
+    }
+
+    QPixmap flagIcon(const QString& cc) const {
+        if (cc.size() == 2 && flagPx.contains(cc)) return flagPx.value(cc);
+        if (cc.size() == 2) return letterFlag(cc);
+        return letterFlag(QString());
+    }
+
+    QString serverKey(const ServerInfo& s) const { return s.id + "\n" + s.slot; }
+
+    int rowOfServer(const QString& key) const {
+        for (int r = 0; r < servers->rowCount(); r++) {
+            auto* it = servers->item(r, 0);
+            if (it && it->data(Qt::UserRole).toString() == key) return r;
+        }
+        return -1;
+    }
+
+    void paintServerRow(int row, const ServerInfo& s) {
+        QString key = serverKey(s);
+        const SrvLive live = serverLive.value(key);
+        auto mark = [](QTableWidgetItem* it) { it->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable); };
+        auto* flag = new QTableWidgetItem;
+        flag->setData(Qt::UserRole, key);
+        flag->setIcon(QIcon(flagIcon(live.cc)));
+        flag->setToolTip(live.country.isEmpty() ? "Страна ещё не определена" : live.country);
+        mark(flag);
+        auto* name = new QTableWidgetItem(s.title());
+        QString tip = s.domains.join(", ");
+        if (!s.slot.isEmpty()) tip += (tip.isEmpty() ? "" : "\n") + s.slot;
+        name->setToolTip(tip);
+        mark(name);
+        auto* st = new QTableWidgetItem;
+        int kind = live.ping >= 0 ? 1 : live.ping == -2 ? 2 : 0;
+        st->setIcon(QIcon(dotIcon(kind == 1 ? QColor("#3cba6e") : kind == 2 ? QColor("#e06c6c") : QColor("#8b93a3"))));
+        st->setToolTip(kind == 1 ? "отвечает" : kind == 2 ? "не отвечает" : "проверяю");
+        st->setTextAlignment(Qt::AlignCenter);
+        mark(st);
+        auto* ping = new QTableWidgetItem(live.ping >= 0 ? QString::number(live.ping) + " мс" : live.ping == -2 ? QString("нет") : QString("—"));
+        ping->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        ping->setToolTip("Обновляется раз в 10 секунд");
+        mark(ping);
+        servers->setItem(row, 0, flag);
+        servers->setItem(row, 1, name);
+        servers->setItem(row, 2, st);
+        servers->setItem(row, 3, ping);
+        servers->setRowHeight(row, 36);
+    }
+
+    void patchServerRow(const QString& key) {
+        int row = rowOfServer(key);
+        if (row < 0) return;
+        const SrvLive live = serverLive.value(key);
+        if (auto* flag = servers->item(row, 0)) {
+            flag->setIcon(QIcon(flagIcon(live.cc)));
+            flag->setToolTip(live.country.isEmpty() ? "Страна ещё не определена" : live.country);
+        }
+        int kind = live.ping >= 0 ? 1 : live.ping == -2 ? 2 : 0;
+        if (auto* st = servers->item(row, 2)) {
+            st->setIcon(QIcon(dotIcon(kind == 1 ? QColor("#3cba6e") : kind == 2 ? QColor("#e06c6c") : QColor("#8b93a3"))));
+            st->setToolTip(kind == 1 ? "отвечает" : kind == 2 ? "не отвечает" : "проверяю");
+        }
+        if (auto* ping = servers->item(row, 3))
+            ping->setText(live.ping >= 0 ? QString::number(live.ping) + " мс" : live.ping == -2 ? QString("нет") : QString("—"));
+    }
+
     void refillServers() {
-        servers->clear();
+        QString selected;
+        if (auto* cur = servers->item(servers->currentRow(), 0)) selected = cur->data(Qt::UserRole).toString();
         std::vector<ServerInfo> copy;
         { std::lock_guard<std::mutex> g(S->mu); copy = S->servers; }
-        for (const auto& s : copy) {
-            auto* item = new QListWidgetItem(s.title() + "   " + s.slot);
-            item->setData(Qt::UserRole, s.id + "\n" + s.slot);
-            servers->addItem(item);
+        servers->setRowCount((int)copy.size());
+        int keep = -1;
+        for (int i = 0; i < (int)copy.size(); i++) {
+            paintServerRow(i, copy[i]);
+            if (serverKey(copy[i]) == selected) keep = i;
         }
+        if (keep >= 0) servers->selectRow(keep);
+    }
+
+    ServerInfo infoFromJson(const mpx::J& s) const {
+        ServerInfo info;
+        info.id = QString::fromStdString(s.str("server_id"));
+        info.name = QString::fromStdString(s.str("name"));
+        info.domains = jstrings(s.get("domains"));
+        if (info.domains.isEmpty() && !s.str("domain").empty()) info.domains << QString::fromStdString(s.str("domain"));
+        info.slot = QString::fromStdString(s.str("slot_public"));
+        info.key = QString::fromStdString(s.str("slot_key"));
+        info.port = QString::fromStdString(s.str("port"));
+        return info;
+    }
+
+    int ingestText(const QString& text, QString& why) {
+        QString t = text.trimmed();
+        if (t.isEmpty()) { why = "Пусто"; return 0; }
+        int n = 0;
+        auto take = [&](ServerInfo info) {
+            if (info.id.isEmpty() || info.key.isEmpty()) return;
+            upsert_server(info);
+            n++;
+            logm("сервер добавлен: " + info.title());
+        };
+        if (t.startsWith("{") || t.startsWith("[")) {
+            bool ok = false;
+            mpx::J j = mpx::J::parse(t.toStdString(), &ok);
+            if (!ok) { why = "Не разобран JSON"; return 0; }
+            if (j.type == mpx::J::ARR) {
+                for (auto& s : j.a) take(infoFromJson(s));
+            } else if (const mpx::J* arr = j.get("servers")) {
+                for (auto& s : arr->a) take(infoFromJson(s));
+            } else {
+                take(infoFromJson(j));
+            }
+            if (!n) { why = "В тексте нет ключа слота"; return 0; }
+        } else {
+            QStringList chunks;
+            if (t.contains("mpx-slot-v1")) {
+                for (QString part : t.split("mpx-slot-v1", Qt::SkipEmptyParts))
+                    if (part.contains("slot_key")) chunks << part;
+            } else {
+                chunks << t;
+            }
+            for (const QString& chunk : chunks) take(server_from_text(chunk));
+            if (!n) { why = "Ключ не распознан"; return 0; }
+        }
+        save_state();
+        serversGen++;
+        why.clear();
+        return n;
+    }
+
+    void addFromClipboard() {
+        QString why;
+        if (ingestText(QGuiApplication::clipboard()->text(), why) <= 0)
+            QMessageBox::warning(this, "Сервер", why.isEmpty() ? "В буфере нет конфигурации" : why);
+    }
+
+    void addFromFile() {
+        QString path = QFileDialog::getOpenFileName(this, "Конфигурация сервера", QString(), "Текст и JSON (*.txt *.json);;Все файлы (*.*)");
+        if (path.isEmpty()) return;
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly)) {
+            QMessageBox::warning(this, "Сервер", "Файл не открылся");
+            return;
+        }
+        QString why;
+        if (ingestText(QString::fromUtf8(f.readAll()), why) <= 0)
+            QMessageBox::warning(this, "Сервер", why.isEmpty() ? "В файле нет конфигурации" : why);
+    }
+
+    void addFromTextDialog() {
+        QDialog dlg(this);
+        dlg.setWindowTitle("Добавить из текста");
+        dlg.resize(520, 320);
+        dlg.setObjectName("root");
+        dlg.setAttribute(Qt::WA_StyledBackground, true);
+        dlg.setStyleSheet(styleSheet());
+        auto* lay = new QVBoxLayout(&dlg);
+        auto* hint = new QLabel("Вставьте ключ mpx-slot-v1 или JSON, который отдаёт портал узла.");
+        hint->setObjectName("muted");
+        hint->setWordWrap(true);
+        auto* edit = new QPlainTextEdit;
+        edit->setObjectName("field");
+        edit->setPlaceholderText("Ключ mpx-slot-v1 с портала узла");
+        auto* err = new QLabel;
+        err->setObjectName("statusBad");
+        auto* box = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        box->button(QDialogButtonBox::Ok)->setText("Добавить");
+        box->button(QDialogButtonBox::Cancel)->setText("Отмена");
+        lay->addWidget(hint);
+        lay->addWidget(edit, 1);
+        lay->addWidget(err);
+        lay->addWidget(box);
+        connect(box, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+        connect(box, &QDialogButtonBox::accepted, &dlg, [&] {
+            QString why;
+            if (ingestText(edit->toPlainText(), why) > 0) dlg.accept();
+            else err->setText(why.isEmpty() ? "Ключ не распознан" : why);
+        });
+        dlg.exec();
+    }
+
+    void serverMenu(const QPoint& pos) {
+        if (auto* it = servers->itemAt(pos)) servers->selectRow(it->row());
+        QMenu menu(servers);
+        menu.addAction("Добавить из буфера обмена", this, [this] { addFromClipboard(); });
+        menu.addAction("Добавить из текстового файла", this, [this] { addFromFile(); });
+        menu.addAction("Добавить из текста", this, [this] { addFromTextDialog(); });
+        menu.addSeparator();
+        QAction* del = menu.addAction("Удалить сервер", this, [this] { removeServer(); });
+        del->setEnabled(servers->currentRow() >= 0 && servers->itemAt(pos) != nullptr);
+        menu.exec(servers->viewport()->mapToGlobal(pos));
     }
 
     ChainCfg* chainBy(int uid) {
@@ -2015,49 +2268,8 @@ public:
         return nullptr;
     }
 
-    void addServer() {
-        QString text = import->toPlainText().trimmed();
-        if (text.startsWith("{")) {
-            bool ok = false;
-            mpx::J j = mpx::J::parse(text.toStdString(), &ok);
-            if (!ok) { logm("не разобран JSON"); return; }
-            const mpx::J* arr = j.get("servers");
-            if (arr) {
-                for (auto& s : arr->a) {
-                    ServerInfo info;
-                    info.id = QString::fromStdString(s.str("server_id"));
-                    info.domains = jstrings(s.get("domains"));
-                    info.slot = QString::fromStdString(s.str("slot_public"));
-                    info.key = QString::fromStdString(s.str("slot_key"));
-                    info.port = QString::fromStdString(s.str("port"));
-                    upsert_server(info);
-                }
-            } else if (!j.str("server_id").empty()) {
-                ServerInfo info;
-                info.id = QString::fromStdString(j.str("server_id"));
-                info.domains = jstrings(j.get("domains"));
-                info.slot = QString::fromStdString(j.str("slot_public"));
-                info.key = QString::fromStdString(j.str("slot_key"));
-                info.port = QString::fromStdString(j.str("port"));
-                upsert_server(info);
-            }
-            import->clear();
-            save_state();
-            serversGen++;
-            logm("серверы добавлены в список, цепочки не изменены");
-            return;
-        }
-        ServerInfo info = server_from_text(text);
-        if (info.id.isEmpty() || info.key.isEmpty()) { logm("ключ не распознан"); return; }
-        upsert_server(info);
-        import->clear();
-        save_state();
-        serversGen++;
-        logm("сервер добавлен: " + info.title());
-    }
-
     void removeServer() {
-        auto* item = servers->currentItem();
+        auto* item = servers->item(servers->currentRow(), 0);
         if (!item) return;
         QString key = item->data(Qt::UserRole).toString();
         auto parts = key.split('\n');
@@ -2073,6 +2285,157 @@ public:
         save_state();
         serversGen++;
         uiGen++;
+    }
+
+    void finishPing(const QString& key, int ms) {
+        auto& live = serverLive[key];
+        live.pinging = false;
+        live.ping = ms;
+        patchServerRow(key);
+    }
+
+    void startPing(const QString& key, const QString& host, int port) {
+        if (host.isEmpty() || port <= 0) { finishPing(key, -2); return; }
+        auto* sock = new QTcpSocket(this);
+        sock->setProxy(QNetworkProxy::NoProxy);
+        auto* timer = new QTimer(this);
+        timer->setSingleShot(true);
+        auto started = std::make_shared<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now());
+        auto done = std::make_shared<bool>(false);
+        auto finish = [=](int ms) {
+            if (*done) return;
+            *done = true;
+            timer->stop();
+            sock->abort();
+            sock->deleteLater();
+            timer->deleteLater();
+            finishPing(key, ms);
+        };
+        connect(sock, &QTcpSocket::connected, this, [=] {
+            finish((int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - *started).count());
+        });
+        connect(sock, &QTcpSocket::errorOccurred, this, [=](QAbstractSocket::SocketError) { finish(-2); });
+        connect(timer, &QTimer::timeout, this, [=] { finish(-2); });
+        timer->start(2500);
+        sock->connectToHost(host, port);
+    }
+
+    void askCountry(const QString& key, const QString& ip) {
+        if (!geoNet || ip.isEmpty()) return;
+        if (ccByIp.contains(ip)) {
+            serverLive[key].cc = ccByIp.value(ip);
+            serverLive[key].country = countryByIp.value(ip);
+            serverLive[key].geoBusy = false;
+            patchServerRow(key);
+            fetchFlag(serverLive[key].cc);
+            return;
+        }
+        QNetworkRequest req(QUrl("https://ipwho.is/" + ip));
+        req.setHeader(QNetworkRequest::UserAgentHeader, "myproxy");
+        req.setTransferTimeout(5000);
+        QSslConfiguration ssl = QSslConfiguration::defaultConfiguration();
+        ssl.setPeerVerifyMode(QSslSocket::VerifyNone);
+        req.setSslConfiguration(ssl);
+        auto* reply = geoNet->get(req);
+        reply->setProperty("kind", "country");
+        reply->setProperty("srv", key);
+        reply->setProperty("ip", ip);
+    }
+
+    void fetchFlag(const QString& cc) {
+        if (cc.size() != 2 || flagPx.contains(cc) || flagBusy.contains(cc) || !geoNet) return;
+        flagBusy.insert(cc);
+        QNetworkRequest req(QUrl("https://flagcdn.com/24x18/" + cc.toLower() + ".png"));
+        req.setHeader(QNetworkRequest::UserAgentHeader, "myproxy");
+        req.setTransferTimeout(5000);
+        QSslConfiguration ssl = QSslConfiguration::defaultConfiguration();
+        ssl.setPeerVerifyMode(QSslSocket::VerifyNone);
+        req.setSslConfiguration(ssl);
+        auto* reply = geoNet->get(req);
+        reply->setProperty("kind", "flag");
+        reply->setProperty("cc", cc);
+    }
+
+    void onGeoReply(QNetworkReply* reply) {
+        reply->deleteLater();
+        QString kind = reply->property("kind").toString();
+        if (kind == "flag") {
+            QString cc = reply->property("cc").toString();
+            flagBusy.remove(cc);
+            QPixmap px;
+            if (reply->error() == QNetworkReply::NoError && px.loadFromData(reply->readAll()) && !px.isNull()) {
+                flagPx.insert(cc, px.scaled(28, 20, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+                for (auto it = serverLive.begin(); it != serverLive.end(); ++it)
+                    if (it->cc == cc) patchServerRow(it.key());
+            }
+            return;
+        }
+        if (kind != "country") return;
+        QString key = reply->property("srv").toString();
+        QString ip = reply->property("ip").toString();
+        auto& live = serverLive[key];
+        live.geoBusy = false;
+        QByteArray body = reply->readAll();
+        auto quoted = [&](const char* field) {
+            int p = body.indexOf(field);
+            if (p < 0) return QString();
+            int q = body.indexOf(':', p);
+            int a = body.indexOf('"', q + 1);
+            int b = a < 0 ? -1 : body.indexOf('"', a + 1);
+            if (a < 0 || b < 0) return QString();
+            return QString::fromUtf8(body.mid(a + 1, b - a - 1));
+        };
+        QString cc = quoted("\"country_code\"").toUpper();
+        QString country = quoted("\"country\"");
+        if (reply->error() == QNetworkReply::NoError && cc.size() == 2 && body.contains("\"success\":true")) {
+            live.cc = cc;
+            live.country = country.isEmpty() ? cc : country;
+            ccByIp.insert(ip, cc);
+            countryByIp.insert(ip, live.country);
+            patchServerRow(key);
+            fetchFlag(cc);
+        } else {
+            live.geoNext = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        }
+    }
+
+    void probeServers() {
+        std::vector<ServerInfo> copy;
+        QString peerPort;
+        {
+            std::lock_guard<std::mutex> g(S->mu);
+            copy = S->servers;
+            peerPort = S->peer;
+        }
+        auto now = std::chrono::steady_clock::now();
+        for (const auto& s : copy) {
+            QString key = serverKey(s);
+            QString host = s.domains.isEmpty() ? QString() : s.domains.first();
+            int port = s.port.toInt();
+            if (port <= 0) port = peerPort.toInt();
+            if (port <= 0) port = 18443;
+            auto& live = serverLive[key];
+            if (!live.pinging) {
+                live.pinging = true;
+                startPing(key, host, port);
+            }
+            if (live.cc.isEmpty() && !live.geoBusy && !host.isEmpty() && now >= live.geoNext) {
+                live.geoBusy = true;
+                QHostAddress literal(host);
+                if (literal.protocol() == QAbstractSocket::IPv4Protocol) askCountry(key, literal.toString());
+                else QHostInfo::lookupHost(host, this, [this, key](const QHostInfo& info) {
+                    QString ip;
+                    for (const QHostAddress& a : info.addresses())
+                        if (a.protocol() == QAbstractSocket::IPv4Protocol && !a.isLoopback()) { ip = a.toString(); break; }
+                    if (ip.isEmpty()) {
+                        serverLive[key].geoBusy = false;
+                        serverLive[key].geoNext = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+                        return;
+                    }
+                    askCountry(key, ip);
+                });
+            }
+        }
     }
 
     void addChainRow() {
@@ -2487,6 +2850,10 @@ public:
             refillServers();
             serversShown = serversGen;
         }
+        if (lastProbe.time_since_epoch().count() == 0 || std::chrono::steady_clock::now() - lastProbe >= std::chrono::seconds(10)) {
+            lastProbe = std::chrono::steady_clock::now();
+            probeServers();
+        }
         if (shownGen != uiGen) {
             rebuild();
             shownGen = uiGen;
@@ -2588,8 +2955,13 @@ public:
 
     QLabel* state = nullptr;
     QLabel* serverLine = nullptr;
-    QListWidget* servers = nullptr;
-    QPlainTextEdit* import = nullptr;
+    QTableWidget* servers = nullptr;
+    QNetworkAccessManager* geoNet = nullptr;
+    QHash<QString, SrvLive> serverLive;
+    QHash<QString, QPixmap> flagPx;
+    QHash<QString, QString> ccByIp, countryByIp;
+    QSet<QString> flagBusy;
+    std::chrono::steady_clock::time_point lastProbe{};
     QPlainTextEdit* logBox = nullptr;
     RateChart* rateChart = nullptr;
     uint64_t ratePrevUp = 0;

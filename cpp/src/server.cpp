@@ -23,6 +23,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -147,6 +148,7 @@ struct App {
         struct HopAddr { std::string domain, port; };
         std::vector<HopAddr> rest;
         std::chrono::steady_clock::time_point seen = std::chrono::steady_clock::now();
+        uint64_t generation = 0;
         uint64_t up_bytes = 0;
         uint64_t down_bytes = 0;
         uint64_t snap_up = 0;
@@ -171,6 +173,7 @@ struct App {
         bool ever = false;
         uint64_t up = 0;
         uint64_t down = 0;
+        uint64_t generation = 0;
     };
     std::map<std::string, SlotLive> slots_live;
     struct GeoFix {
@@ -451,11 +454,14 @@ std::string client_view_json(const ClientRow& c) {
                 ip = live.ip;
             }
         }
+        auto steady = std::chrono::steady_clock::now();
         for (auto& kv : G->chains) {
             for (auto& sl : slots) {
                 if (kv.second.slot != sl.public_id) continue;
+                any_ever = true;
                 up_bps += kv.second.up_bps;
                 down_bps += kv.second.down_bps;
+                if (steady - kv.second.seen < std::chrono::seconds(120)) any_live = true;
             }
         }
     }
@@ -896,34 +902,47 @@ void queue_geo(const std::string& ip) {
         G->geo[ip].pending = true;
     }
     std::thread([ip] {
-        std::string body, cmd = "curl -fsS --max-time 5 https://ipwho.is/" + ip;
-        FILE* fp = popen(cmd.c_str(), "r");
-        if (fp) {
+        auto load = [&](const std::string& cmd) {
+            std::string body;
+            FILE* fp = popen(cmd.c_str(), "r");
+            if (!fp) return body;
             char buf[1024];
             while (fgets(buf, sizeof(buf), fp)) body += buf;
             pclose(fp);
-        }
-        auto grab_num = [&](const char* key, double& out) {
+            return body;
+        };
+        auto grab_num = [](const std::string& body, const char* key, double& out) {
             auto p = body.find(key);
             if (p == std::string::npos) return false;
-            p = body.find(':', p);
-            if (p == std::string::npos) return false;
-            out = std::atof(body.c_str() + p + 1);
-            return true;
+            p += std::strlen(key);
+            while (p < body.size() && (body[p] == ' ' || body[p] == ':')) p++;
+            char* end = nullptr;
+            out = std::strtod(body.c_str() + p, &end);
+            return end != body.c_str() + p;
         };
-        auto grab_str = [&](const char* key) {
+        auto grab_str = [](const std::string& body, const char* key) {
             auto p = body.find(key);
             if (p == std::string::npos) return std::string();
-            auto q = body.find(':', p);
-            auto a = body.find('"', q + 1);
+            auto q = body.find(':', p + std::strlen(key));
+            auto a = q == std::string::npos ? std::string::npos : body.find('"', q + 1);
             auto b = a == std::string::npos ? std::string::npos : body.find('"', a + 1);
             if (a == std::string::npos || b == std::string::npos) return std::string();
             return body.substr(a + 1, b - a - 1);
         };
-        double lat = 0, lon = 0;
-        bool ok = body.find("\"success\":true") != std::string::npos && grab_num("\"latitude\"", lat) && grab_num("\"longitude\"", lon);
-        std::string city = ok ? grab_str("\"city\"") : "";
-        std::string country = ok ? grab_str("\"country\"") : "";
+        std::string who = load("curl -fsS --max-time 5 https://ipwho.is/" + ip);
+        std::string api = load("curl -fsS --max-time 5 http://ip-api.com/json/" + ip + "?fields=status,lat,lon,city,country,query");
+        double lat = 0, lon = 0, alat = 0, alon = 0;
+        bool who_ok = who.find("\"success\":true") != std::string::npos && grab_num(who, "\"latitude\"", lat) && grab_num(who, "\"longitude\"", lon);
+        bool api_ok = api.find("\"status\":\"success\"") != std::string::npos && grab_num(api, "\"lat\"", alat) && grab_num(api, "\"lon\"", alon);
+        if (api_ok && !(std::fabs(alat) < 0.5 && std::fabs(alon) < 0.5)) {
+            lat = alat;
+            lon = alon;
+        }
+        bool ok = (who_ok || api_ok) && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180 && !(std::fabs(lat) < 0.5 && std::fabs(lon) < 0.5);
+        std::string city = api_ok ? grab_str(api, "\"city\"") : "";
+        std::string country = api_ok ? grab_str(api, "\"country\"") : "";
+        if (city.empty()) city = grab_str(who, "\"city\"");
+        if (country.empty()) country = grab_str(who, "\"country\"");
         std::string place = city;
         if (!country.empty()) place = place.empty() ? country : place + ", " + country;
         std::lock_guard<std::mutex> g(G->mu);
@@ -1216,17 +1235,10 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                                                 {"degraded", jbool(ch.degraded)},
                                                 {"profiles", jobj({{G->store.get("server_id"), jstr(ch.profile)}})}});
                                 }
-                                int dropped = 0;
                                 {
                                     std::lock_guard<std::mutex> g(G->mu);
-                                    for (auto it = G->chains.begin(); it != G->chains.end();) {
-                                        if (it->second.slot == pub && it->first != cid) {
-                                            it = G->chains.erase(it);
-                                            dropped++;
-                                        } else ++it;
-                                    }
+                                    ch.generation = ++G->slots_live[pub].generation;
                                 }
-                                if (dropped) G->add_log("replaced " + std::to_string(dropped) + " previous chain(s) on " + pub + " prev=" + prev);
                                 remember_chain(ch);
                             }
                             if (err.empty()) G->add_log("chain announced profile=" + ch.profile);
@@ -1256,6 +1268,14 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                 it->second.seen = std::chrono::steady_clock::now();
             }
             if (ch.session.size() != 32) continue;
+            touch_slot(c, ch.slot);
+            if (f.type == kData && ch.generation > 0) {
+                std::lock_guard<std::mutex> g(G->mu);
+                for (auto it = G->chains.begin(); it != G->chains.end();) {
+                    if (it->second.slot == ch.slot && it->second.generation < ch.generation) it = G->chains.erase(it);
+                    else ++it;
+                }
+            }
             if (!ch.exit) {
                 if (!s.link || !s.link->ok) open_link(s, ch);
                 if (!ch.exit && s.link && s.link->ok && s.link->post) {

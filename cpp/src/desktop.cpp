@@ -521,8 +521,9 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
     if (!post.write(req.data(), req.size())) return fail("обрыв записи");
     mpx::Bytes resp;
     uint8_t buf[4096];
-    for (int i = 0; i < 40 && resp.size() < 26; i++) {
-        int n = post.read_some(buf, sizeof(buf), 300);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    while (resp.size() < 26 && std::chrono::steady_clock::now() < deadline) {
+        int n = post.read_some(buf, sizeof(buf), 200);
         if (n > 0) resp.insert(resp.end(), buf, buf + n);
         if (n < 0) break;
     }
@@ -542,8 +543,8 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
     if (sess.size() != 32) return fail("сессионный ключ");
     c.session = sess;
     c.degraded = ack.flag("degraded");
-    logm(QString("announce OK %1 id=%2 маскировка=%3 домен=%4, проба трафика").arg(c.name, c.id_hex, QString::fromStdString(face), first_domain));
-    {
+    logm(QString("announce OK %1 id=%2 маскировка=%3 домен=%4%5").arg(c.name, c.id_hex, QString::fromStdString(face), first_domain, rotate ? QString(", проба трафика") : QString("")));
+    if (rotate) {
         mpx::QtPipe probePipe;
         mpx::H2Post probe(&probePipe);
         bool probeOk = probePipe.connect_host(first_domain, first_port.toUShort(), insecure) &&
@@ -559,11 +560,11 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
             mpx::append_frame(enc, cf);
             probeOk = probe.write(enc.data(), enc.size());
             uint8_t pbuf[512];
-            int pn = probe.read_some(pbuf, sizeof(pbuf), 700);
+            int pn = probe.read_some(pbuf, sizeof(pbuf), 1500);
             if (pn < 0) probeOk = false;
             logm(QString("probe %1 id=%2 result=%3 read=%4").arg(c.name, c.id_hex.left(16), probeOk ? "pass" : "fail").arg(pn));
         } else logm(QString("probe %1 не открылся").arg(c.name));
-        if (!probeOk) logm(QString("probe %1 сервер уже сменил цепочку, оставляю новую id=%2").arg(c.name, c.id_hex.left(16)));
+        if (!probeOk) return fail("проба новой цепочки не прошла, трафик остаётся на прежней");
     }
     if (!c.hops.empty()) {
         QString ip = pipe.peer_ip();
@@ -1241,17 +1242,44 @@ public:
             if (!ip.isEmpty()) {
                 pending_.remove(ip);
                 QByteArray body = reply->readAll();
-                if (body.contains("\"success\":true")) {
-                    auto num = [&](const char* key, double& out) {
+                bool fallback = reply->property("fallback").toBool();
+                auto num = [&](const char* key, double& out) {
+                    int p = body.indexOf(key);
+                    if (p < 0) return false;
+                    p += (int)std::strlen(key);
+                    while (p < body.size() && (body[p] == ' ' || body[p] == ':')) p++;
+                    bool ok = false;
+                    out = body.mid(p).toDouble(&ok);
+                    return ok;
+                };
+                double lat = 0, lon = 0;
+                bool parsed = false;
+                if (!fallback && body.contains("\"status\":\"success\"")) parsed = num("\"lat\"", lat) && num("\"lon\"", lon);
+                if (fallback && body.contains("\"success\":true")) parsed = num("\"latitude\"", lat) && num("\"longitude\"", lon);
+                bool useful = parsed && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180 && !(std::fabs(lat) < 0.5 && std::fabs(lon) < 0.5);
+                if (useful) {
+                    geo_.insert(ip, {lat, lon});
+                    auto city = [&](const char* key) {
                         int p = body.indexOf(key);
-                        if (p < 0) return false;
-                        p = body.indexOf(':', p);
-                        if (p < 0) return false;
-                        out = body.mid(p + 1).trimmed().toDouble();
-                        return true;
+                        if (p < 0) return QString();
+                        int q = body.indexOf(':', p);
+                        int a = body.indexOf('"', q + 1);
+                        int b = body.indexOf('"', a + 1);
+                        if (a < 0 || b < 0) return QString();
+                        return QString::fromUtf8(body.mid(a + 1, b - a - 1));
                     };
-                    double lat = 0, lon = 0;
-                    if (num("\"latitude\"", lat) && num("\"longitude\"", lon)) geo_.insert(ip, {lat, lon});
+                    QString place = city("\"city\"");
+                    QString country = city("\"country\"");
+                    if (!country.isEmpty()) place = place.isEmpty() ? country : place + ", " + country;
+                    if (!place.isEmpty()) places_.insert(ip, place);
+                } else if (!fallback && !geo_.contains(ip)) {
+                    pending_.insert(ip);
+                    QNetworkRequest req(QUrl("https://ipwho.is/" + ip));
+                    req.setHeader(QNetworkRequest::UserAgentHeader, "myproxy");
+                    auto* again = net_.get(req);
+                    again->setProperty("geo", ip);
+                    again->setProperty("fallback", true);
+                    return;
                 }
                 rebuild();
                 return;
@@ -1273,10 +1301,11 @@ public:
         for (const auto& t : want_)
             if (!geo_.contains(t.first) && !pending_.contains(t.first)) {
                 pending_.insert(t.first);
-                QNetworkRequest req(QUrl("https://ipwho.is/" + t.first));
+                QNetworkRequest req(QUrl("http://ip-api.com/json/" + t.first + "?fields=status,lat,lon,city,country,query"));
                 req.setHeader(QNetworkRequest::UserAgentHeader, "myproxy");
                 auto* reply = net_.get(req);
                 reply->setProperty("geo", t.first);
+                reply->setProperty("fallback", false);
             }
         rebuild();
     }
@@ -1396,10 +1425,12 @@ private:
         for (const auto& t : want_) {
             auto it = geo_.constFind(t.first);
             if (it == geo_.constEnd()) continue;
+            auto loc = it.value();
             Pin pin;
-            pin.lat = it->first;
-            pin.lon = it->second;
+            pin.lat = loc.first;
+            pin.lon = loc.second;
             pin.label = t.second;
+            if (places_.contains(t.first)) pin.label += "\n" + places_.value(t.first);
             next.push_back(pin);
             sig += t.first + ";";
         }
@@ -1436,6 +1467,7 @@ private:
     }
     QNetworkAccessManager net_;
     QHash<QString, QPair<double, double>> geo_;
+    QHash<QString, QString> places_;
     QSet<QString> pending_;
     QHash<QString, Tile> tiles_;
     QVector<QPair<QString, QString>> want_;

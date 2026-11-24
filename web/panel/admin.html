@@ -317,7 +317,7 @@ function ensureMap(c) {
   if (!row) return;
   const box = row.querySelector(".map-box");
   const empty = row.querySelector(".map-empty");
-  const show = c.state === "подключено" && c.ip && !isPrivate(c.ip);
+  const show = (c.state === "подключено" || c.state === "переподключается") && c.ip && !isPrivate(c.ip);
   if (!show) {
     empty.textContent = "Нет подключения";
     empty.classList.remove("hidden");

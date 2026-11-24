@@ -13,7 +13,7 @@ bool QtPipe::connect_host(const QString& host, quint16 port, bool insecure) {
     sock_.setProxy(QNetworkProxy::NoProxy);
     sock_.setSslConfiguration(conf);
     sock_.connectToHostEncrypted(host, port);
-    if (!sock_.waitForEncrypted(12000)) {
+    if (!sock_.waitForEncrypted(7000)) {
         err_ = sock_.errorString();
         return false;
     }

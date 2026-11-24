@@ -124,6 +124,7 @@ struct ChainCfg {
         }
     };
     std::vector<Hop> hops;
+    std::chrono::steady_clock::time_point last_advance{};
     bool ready = false;
     bool degraded = false;
     int force_gen = 0;
@@ -417,21 +418,29 @@ void publish_hop_ips(std::vector<ChainCfg>& chains) {
         }
 }
 
-bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const QString& peer, bool insecure, bool bypass_global) {
+bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const QString& peer, bool insecure, bool bypass_global, int reannounce_sec) {
     if (c.hops.empty()) { c.status = "нет звеньев"; logm(c.name + ": нет звеньев, объявление пропущено"); return false; }
     std::vector<int> old_picks;
     for (auto& h : c.hops) {
         h.sync();
         old_picks.push_back(h.pick);
     }
-    if (c.ready) {
+    bool multi = false;
+    for (const auto& h : c.hops)
+        if (h.choices.size() > 1) multi = true;
+    auto now = std::chrono::steady_clock::now();
+    bool due = false;
+    if (c.ready && multi && c.last_advance.time_since_epoch().count() != 0)
+        due = now - c.last_advance >= std::chrono::seconds(reannounce_sec < 5 ? 5 : reannounce_sec);
+    if (due) {
         for (auto& h : c.hops) {
             int before = h.pick;
             QString beforeDom = h.domain;
             h.advance();
             if (h.pick != before)
-                logm(QString("strategy %1 звено %2 -> %3 (вариант %4/%5)").arg(c.name, beforeDom, h.domain).arg(h.pick + 1).arg(h.choices.size()));
+                logm(QString("strategy %1 звено %2 -> %3 (вариант %4/%5), держу %6 с").arg(c.name, beforeDom, h.domain).arg(h.pick + 1).arg(h.choices.size()).arg(reannounce_sec));
         }
+        c.last_advance = now;
     }
     std::string sig;
     for (const auto& h : c.hops) sig += h.server_id.toStdString() + "@" + h.domain.toStdString() + "|";
@@ -592,6 +601,7 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
         }
     }
     c.ready = true;
+    if (c.last_advance.time_since_epoch().count() == 0) c.last_advance = std::chrono::steady_clock::now();
     c.applied_gen = c.force_gen;
     markPhase(c, Face::Live, "работает");
     c.prev_hex.clear();
@@ -605,6 +615,7 @@ void announce_all() {
     std::vector<ServerInfo> servers;
     QString peer;
     bool insecure = true, bypass = true, on = false;
+    int every = 60;
     {
         std::lock_guard<std::mutex> g(S->mu);
         on = S->enabled;
@@ -613,6 +624,7 @@ void announce_all() {
         peer = S->peer;
         insecure = S->insecure;
         bypass = S->bypass_global;
+        every = S->reannounce;
     }
     publish_hop_ips(chains);
     if (!on) return;
@@ -637,7 +649,7 @@ void announce_all() {
                     }
                 }
         }
-        if (!announce_chain(c, servers, peer, insecure, bypass)) stuck = true;
+        if (!announce_chain(c, servers, peer, insecure, bypass, every)) stuck = true;
     }
     std::lock_guard<std::mutex> g(S->mu);
     S->fast_retry = stuck;
@@ -657,6 +669,7 @@ void announce_all() {
             dst.phase = src.phase;
             dst.face_since = src.face_since;
             dst.applied_gen = src.applied_gen;
+            dst.last_advance = src.last_advance;
             if (dst.force_gen < src.force_gen) dst.force_gen = src.force_gen;
             dst.status = src.status;
             dst.hops = src.hops;
@@ -1099,22 +1112,22 @@ public:
         QString proc = clientProcessName(local);
         int wantUid = -1;
         int fallbackUid = -1;
-        QString routeName, routeId;
+        QString routeName, routeId, routeVia;
         {
             std::lock_guard<std::mutex> g(S->mu);
             for (const auto& c : S->chains) {
                 if (!c.enabled) continue;
                 if (c.fallback) { if (fallbackUid < 0) fallbackUid = c.uid; continue; }
-                if (ruleMatches(c.entry, proc, hostOnly)) { wantUid = c.uid; routeName = c.name; routeId = c.id_hex; break; }
+                if (ruleMatches(c.entry, proc, hostOnly)) { wantUid = c.uid; routeName = c.name; routeId = c.id_hex; routeVia = c.hops.empty() ? QString() : c.hops[0].domain; break; }
             }
             if (wantUid < 0) wantUid = fallbackUid;
             if (wantUid >= 0 && routeName.isEmpty()) {
                 for (const auto& c : S->chains)
-                    if (c.uid == wantUid) { routeName = c.name; routeId = c.id_hex; }
+                    if (c.uid == wantUid) { routeName = c.name; routeId = c.id_hex; routeVia = c.hops.empty() ? QString() : c.hops[0].domain; }
             }
         }
         bool matched = wantUid >= 0;
-        logm(QString("route proc=%1 target=%2 -> %3 chain=%4").arg(proc.isEmpty() ? QString("-") : proc, target, matched ? routeName : QString("direct"), matched ? routeId.left(16) : QString("-")));
+        logm(QString("route proc=%1 target=%2 -> %3 chain=%4 via=%5").arg(proc.isEmpty() ? QString("-") : proc, target, matched ? routeName : QString("direct"), matched ? routeId.left(16) : QString("-"), matched ? routeVia : QString("-")));
         if (!matched) {
             QTcpSocket up;
             up.connectToHost(hostOnly, target.mid(colon + 1).toUShort());

@@ -209,19 +209,27 @@ function drawRates(series) {
   g.clearRect(0, 0, w, h);
   const N = 300;
   const pts = series || [];
+  const left = 64;
   const plotH = h - bottom - 8;
-  const xOf = (slot) => 4 + (slot / (N - 1)) * (w - 8);
+  const xOf = (slot) => left + (slot / (N - 1)) * (w - left - 8);
   let max = 1;
   for (const p of pts) max = Math.max(max, p[0] || 0, p[1] || 0);
-  g.strokeStyle = "rgba(147,160,174,.28)";
-  g.lineWidth = 1;
-  for (let i = 1; i <= 3; i++) {
-    const y = 8 + (plotH * i) / 4;
+  g.font = "11px Segoe UI";
+  g.textAlign = "right";
+  g.textBaseline = "middle";
+  g.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--muted").trim() || "#93a0ae";
+  for (let i = 0; i <= 4; i++) {
+    const frac = i / 4;
+    const y = 8 + plotH * (1 - frac);
+    g.strokeStyle = "rgba(147,160,174,.35)";
+    g.lineWidth = 1;
     g.beginPath();
-    g.moveTo(4, y);
-    g.lineTo(w - 4, y);
+    g.moveTo(left, y);
+    g.lineTo(w - 8, y);
     g.stroke();
+    g.fillText(fmtRate(max * frac), left - 6, y);
   }
+  g.textAlign = "left";
   const marks = [[N - 1, "сейчас"], [N - 1 - 60, "−1 мин"], [N - 1 - 120, "−2 мин"], [N - 1 - 180, "−3 мин"], [N - 1 - 240, "−4 мин"], [0, "−5 мин"]];
   g.strokeStyle = "rgba(147,160,174,.55)";
   g.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--muted").trim() || "#93a0ae";

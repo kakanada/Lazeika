@@ -31,6 +31,7 @@
 #include <QScrollArea>
 #include <QSpinBox>
 #include <QStyle>
+#include <QTabWidget>
 #include <QTextCursor>
 #include <QThread>
 #include <QStandardPaths>
@@ -45,6 +46,7 @@
 #include <QNetworkProxy>
 #include <QElapsedTimer>
 #include <QPainter>
+#include <QPainterPath>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -1076,6 +1078,9 @@ bool ruleMatches(const Rule& rule, const QString& proc, const QString& host) {
     return false;
 }
 
+std::atomic<uint64_t> trafficUp{0};
+std::atomic<uint64_t> trafficDown{0};
+
 class HttpDial : public QThread {
 public:
     QTcpSocket* local = nullptr;
@@ -1135,8 +1140,14 @@ public:
             if (!up.waitForConnected(8000)) { local->disconnectFromHost(); return; }
             if (!pending.isEmpty()) up.write(pending);
             while (!isInterruptionRequested()) {
-                if (local->waitForReadyRead(15)) up.write(local->readAll());
-                if (up.waitForReadyRead(15)) local->write(up.readAll());
+                if (local->waitForReadyRead(15)) {
+                    QByteArray in = local->readAll();
+                    if (!in.isEmpty()) { trafficUp.fetch_add((uint64_t)in.size()); up.write(in); }
+                }
+                if (up.waitForReadyRead(15)) {
+                    QByteArray in = up.readAll();
+                    if (!in.isEmpty()) { trafficDown.fetch_add((uint64_t)in.size()); local->write(in); }
+                }
                 if (local->state() == QAbstractSocket::UnconnectedState || up.state() == QAbstractSocket::UnconnectedState) break;
             }
             local->disconnectFromHost();
@@ -1215,12 +1226,12 @@ public:
         };
         QByteArray meta = QString("{\"proto\":\"tcp\",\"target\":\"%1\"}").arg(target).toUtf8();
         send_frame(mpx::kControl, meta);
-        if (!pending.isEmpty()) send_frame(mpx::kData, pending);
+        if (!pending.isEmpty()) { trafficUp.fetch_add((uint64_t)pending.size()); send_frame(mpx::kData, pending); }
         mpx::Bytes inbox;
         while (!isInterruptionRequested()) {
             if (local->waitForReadyRead(15)) {
                 QByteArray in = local->readAll();
-                if (!in.isEmpty()) send_frame(mpx::kData, in);
+                if (!in.isEmpty()) { trafficUp.fetch_add((uint64_t)in.size()); send_frame(mpx::kData, in); }
             }
             uint8_t buf[8192];
             int n = post.read_some(buf, sizeof(buf), 15);
@@ -1230,7 +1241,7 @@ public:
                 while (mpx::take_frame(inbox, f)) {
                     if (f.type == mpx::kPad) continue;
                     mpx::Bytes plain = mpx::open_aead(key, chain.data(), 16, f.payload.data(), f.payload.size());
-                    if (!plain.empty()) local->write((const char*)plain.data(), (int)plain.size());
+                    if (!plain.empty()) { trafficDown.fetch_add(plain.size()); local->write((const char*)plain.data(), (int)plain.size()); }
                 }
             }
             if (local->state() == QAbstractSocket::UnconnectedState) break;
@@ -1572,6 +1583,84 @@ private:
     QPoint last_;
 };
 
+class RateChart : public QWidget {
+public:
+    explicit RateChart(QWidget* parent = nullptr) : QWidget(parent) { setMinimumHeight(160); }
+    void push(double upBps, double downBps) {
+        up_.push_back(upBps);
+        down_.push_back(downBps);
+        if (up_.size() > 300) { up_.remove(0, up_.size() - 300); down_.remove(0, down_.size() - 300); }
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        const QColor ink = palette().color(QPalette::Text);
+        const QColor muted = palette().color(QPalette::PlaceholderText);
+        p.fillRect(rect(), palette().color(QPalette::Base));
+        const int left = 62, bottom = 18, top = 8, right = 8;
+        const int plotW = qMax(10, width() - left - right);
+        const int plotH = qMax(10, height() - top - bottom);
+        const int n = up_.size();
+        double maxV = 1;
+        for (int i = 0; i < n; i++) maxV = qMax(maxV, qMax(up_[i], down_[i]));
+        auto yOf = [&](double v) { return top + plotH - (v / maxV) * plotH; };
+        auto xOf = [&](int slot) { return left + (slot / 299.0) * plotW; };
+        p.setPen(QPen(muted, 1));
+        QFont f = p.font();
+        f.setPointSize(8);
+        p.setFont(f);
+        for (int i = 0; i <= 4; i++) {
+            double frac = i / 4.0;
+            int y = (int)yOf(maxV * frac);
+            p.setPen(QPen(muted, 1));
+            p.drawLine(left, y, left + plotW, y);
+            p.setPen(ink);
+            p.drawText(QRect(0, y - 8, left - 4, 16), Qt::AlignRight | Qt::AlignVCenter, rateText(maxV * frac));
+        }
+        const QList<QPair<int, QString>> marks = {{299, "сейчас"}, {239, "−1 мин"}, {179, "−2 мин"}, {119, "−3 мин"}, {59, "−4 мин"}, {0, "−5 мин"}};
+        for (const auto& mark : marks) {
+            int x = (int)xOf(mark.first);
+            p.setPen(QPen(muted, 1));
+            p.drawLine(x, top, x, top + plotH);
+            p.setPen(ink);
+            QRect box(x - 28, height() - bottom + 1, 56, bottom - 1);
+            if (mark.first == 0) box.moveLeft(x);
+            if (mark.first >= 299) box.moveLeft(x - 52);
+            p.drawText(box, Qt::AlignHCenter | Qt::AlignTop, mark.second);
+        }
+        auto stroke = [&](const QVector<double>& series, const QColor& color) {
+            if (series.isEmpty()) return;
+            QPainterPath path;
+            bool started = false;
+            for (int slot = 0; slot < 300; slot++) {
+                int at = series.size() - 300 + slot;
+                if (at < 0) continue;
+                QPointF pt(xOf(slot), yOf(series[at]));
+                if (!started) { path.moveTo(pt); started = true; }
+                else path.lineTo(pt);
+            }
+            p.setPen(QPen(color, 1.7));
+            p.setBrush(Qt::NoBrush);
+            p.drawPath(path);
+        };
+        stroke(down_, QColor("#2f9e62"));
+        stroke(up_, QColor("#e0a15a"));
+    }
+
+private:
+    static QString rateText(double bytesPerSec) {
+        double n = qMax(0.0, bytesPerSec);
+        const char* u[] = {"Б/с", "КБ/с", "МБ/с", "ГБ/с"};
+        int i = 0;
+        while (n >= 1024 && i < 3) { n /= 1024; i++; }
+        return (i == 0 ? QString::number((int)n) : QString::number(n, 'f', n >= 100 ? 0 : 1)) + " " + u[i];
+    }
+    QVector<double> up_, down_;
+};
+
 class Win : public QMainWindow {
 public:
     Win() {
@@ -1708,14 +1797,16 @@ public:
         auto* logLay = new QVBoxLayout(logCard);
         logLay->setContentsMargins(10, 8, 10, 8);
         logLay->setSpacing(4);
-        auto* logTitle = new QLabel("Журнал");
-        logTitle->setObjectName("cardTitle");
         logBox = new QPlainTextEdit;
         logBox->setObjectName("field");
         logBox->setReadOnly(true);
-        logBox->setMaximumHeight(140);
-        logLay->addWidget(logTitle);
-        logLay->addWidget(logBox);
+        rateChart = new RateChart;
+        auto* tabs = new QTabWidget;
+        tabs->addTab(logBox, "Журнал");
+        tabs->addTab(rateChart, "Скорость");
+        tabs->setDocumentMode(true);
+        logLay->addWidget(tabs);
+        logCard->setMinimumHeight(200);
         lay->addWidget(logCard);
         mapDlg = new QDialog(this);
         mapDlg->setWindowTitle("Серверы на карте");
@@ -1853,6 +1944,8 @@ public:
             QPushButton#primary { background: #e0a15a; color: #24180d; border: 0; border-radius: 8px; padding: 6px 12px; font-weight: 600; }
             QPushButton#ghost { background: transparent; color: #e8edf5; border: 1px solid #4a5368; border-radius: 8px; padding: 4px 8px; }
             QPushButton#ghost:hover { background: #2a3142; }
+            QTabBar::tab { color: #a9b4c4; padding: 4px 12px; }
+            QTabBar::tab:selected { color: #f4efe6; border-bottom: 2px solid #e0a15a; }
         )" : R"(
             QWidget#root, QMainWindow, QScrollArea, QScrollArea > QWidget > QWidget { background: #f3efe6; color: #241f18; font: 14px "Segoe UI"; }
             QLabel, QCheckBox { color: #241f18; background: transparent; }
@@ -1868,6 +1961,8 @@ public:
             QLineEdit, QPlainTextEdit, QListWidget, QComboBox, QSpinBox { background: #ffffff; color: #1b160f; border: 1px solid #d9cbb6; border-radius: 8px; padding: 4px 6px; }
             QPushButton#primary { background: #9a6230; color: #fffaf3; border: 0; border-radius: 8px; padding: 6px 12px; font-weight: 600; }
             QPushButton#ghost { background: transparent; color: #241f18; border: 1px solid #c9b89a; border-radius: 8px; padding: 4px 8px; }
+            QTabBar::tab { color: #5e574c; padding: 4px 12px; }
+            QTabBar::tab:selected { color: #1b160f; border-bottom: 2px solid #9a6230; }
         )";
         setStyleSheet(QString::fromUtf8(qss));
         themeBtn->setText(dark ? "Светлая тема" : "Тёмная тема");
@@ -2454,6 +2549,22 @@ public:
         }
         connectBtn->setText(on ? "Отключить" : "Подключить");
         QString joined = lines.join("\n");
+        if (rateChart) {
+            auto now = std::chrono::steady_clock::now();
+            uint64_t upNow = trafficUp.load(), downNow = trafficDown.load();
+            if (rateSampleAt.time_since_epoch().count() == 0) {
+                rateSampleAt = now;
+                ratePrevUp = upNow;
+                ratePrevDown = downNow;
+            } else if (now - rateSampleAt >= std::chrono::seconds(1)) {
+                double dt = std::chrono::duration<double>(now - rateSampleAt).count();
+                if (dt < 0.2) dt = 0.2;
+                rateChart->push((upNow - ratePrevUp) / dt, (downNow - ratePrevDown) / dt);
+                ratePrevUp = upNow;
+                ratePrevDown = downNow;
+                rateSampleAt = now;
+            }
+        }
         if (logBox->toPlainText() != joined) {
             logBox->setPlainText(joined);
             logBox->moveCursor(QTextCursor::End);
@@ -2465,6 +2576,10 @@ public:
     QListWidget* servers = nullptr;
     QPlainTextEdit* import = nullptr;
     QPlainTextEdit* logBox = nullptr;
+    RateChart* rateChart = nullptr;
+    uint64_t ratePrevUp = 0;
+    uint64_t ratePrevDown = 0;
+    std::chrono::steady_clock::time_point rateSampleAt{};
     QLineEdit* peer = nullptr;
     QSpinBox* reann = nullptr;
     QCheckBox* bypassGlobal = nullptr;

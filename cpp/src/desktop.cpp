@@ -1585,7 +1585,14 @@ private:
 
 class RateChart : public QWidget {
 public:
-    explicit RateChart(QWidget* parent = nullptr) : QWidget(parent) { setMinimumHeight(160); }
+    explicit RateChart(QWidget* parent = nullptr) : QWidget(parent) { setMinimumHeight(160); setDark(true); }
+    void setDark(bool on) {
+        dark_ = on;
+        bg_ = on ? QColor("#10141c") : QColor("#ffffff");
+        ink_ = on ? QColor("#f2f5f8") : QColor("#1b160f");
+        grid_ = on ? QColor("#3a4256") : QColor("#d9cbb6");
+        update();
+    }
     void push(double upBps, double downBps) {
         up_.push_back(upBps);
         down_.push_back(downBps);
@@ -1597,9 +1604,9 @@ protected:
     void paintEvent(QPaintEvent*) override {
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
-        const QColor ink = palette().color(QPalette::Text);
-        const QColor muted = palette().color(QPalette::PlaceholderText);
-        p.fillRect(rect(), palette().color(QPalette::Base));
+        const QColor ink = ink_;
+        const QColor muted = grid_;
+        p.fillRect(rect(), bg_);
         const int left = 62, bottom = 18, top = 8, right = 8;
         const int plotW = qMax(10, width() - left - right);
         const int plotH = qMax(10, height() - top - bottom);
@@ -1658,6 +1665,8 @@ private:
         while (n >= 1024 && i < 3) { n /= 1024; i++; }
         return (i == 0 ? QString::number((int)n) : QString::number(n, 'f', n >= 100 ? 0 : 1)) + " " + u[i];
     }
+    bool dark_ = true;
+    QColor bg_, ink_, grid_;
     QVector<double> up_, down_;
 };
 
@@ -1802,6 +1811,7 @@ public:
         logBox->setReadOnly(true);
         rateChart = new RateChart;
         auto* tabs = new QTabWidget;
+        tabs->setAttribute(Qt::WA_StyledBackground, true);
         tabs->addTab(logBox, "Журнал");
         tabs->addTab(rateChart, "Скорость");
         tabs->setDocumentMode(true);
@@ -1944,8 +1954,10 @@ public:
             QPushButton#primary { background: #e0a15a; color: #24180d; border: 0; border-radius: 8px; padding: 6px 12px; font-weight: 600; }
             QPushButton#ghost { background: transparent; color: #e8edf5; border: 1px solid #4a5368; border-radius: 8px; padding: 4px 8px; }
             QPushButton#ghost:hover { background: #2a3142; }
-            QTabBar::tab { color: #a9b4c4; padding: 4px 12px; }
-            QTabBar::tab:selected { color: #f4efe6; border-bottom: 2px solid #e0a15a; }
+            QTabWidget::pane { border: 0; background: #10141c; }
+            QTabBar { background: transparent; }
+            QTabBar::tab { color: #a9b4c4; background: transparent; padding: 4px 12px; }
+            QTabBar::tab:selected { color: #f4efe6; background: transparent; border-bottom: 2px solid #e0a15a; }
         )" : R"(
             QWidget#root, QMainWindow, QScrollArea, QScrollArea > QWidget > QWidget { background: #f3efe6; color: #241f18; font: 14px "Segoe UI"; }
             QLabel, QCheckBox { color: #241f18; background: transparent; }
@@ -1961,10 +1973,13 @@ public:
             QLineEdit, QPlainTextEdit, QListWidget, QComboBox, QSpinBox { background: #ffffff; color: #1b160f; border: 1px solid #d9cbb6; border-radius: 8px; padding: 4px 6px; }
             QPushButton#primary { background: #9a6230; color: #fffaf3; border: 0; border-radius: 8px; padding: 6px 12px; font-weight: 600; }
             QPushButton#ghost { background: transparent; color: #241f18; border: 1px solid #c9b89a; border-radius: 8px; padding: 4px 8px; }
-            QTabBar::tab { color: #5e574c; padding: 4px 12px; }
-            QTabBar::tab:selected { color: #1b160f; border-bottom: 2px solid #9a6230; }
+            QTabWidget::pane { border: 0; background: #ffffff; }
+            QTabBar { background: transparent; }
+            QTabBar::tab { color: #5e574c; background: transparent; padding: 4px 12px; }
+            QTabBar::tab:selected { color: #1b160f; background: transparent; border-bottom: 2px solid #9a6230; }
         )";
         setStyleSheet(QString::fromUtf8(qss));
+        if (rateChart) rateChart->setDark(dark);
         themeBtn->setText(dark ? "Светлая тема" : "Тёмная тема");
     }
 

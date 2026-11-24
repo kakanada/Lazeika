@@ -37,6 +37,9 @@
     .checks label { display:flex; gap:8px; align-items:center; color:var(--text); font-size:14px; }
     h1 { font-size:22px; margin:0 0 14px; }
     .hidden { display:none; }
+    canvas#rate { width:100%; height:180px; display:block; background:var(--field); border:1px solid var(--line); border-radius:10px; }
+    .leg.down { color:#2f9e62; }
+    .leg.up { color:var(--acc); }
   </style>
 </head>
 <body>
@@ -60,7 +63,15 @@
     <main>
       <section id="tab-dash">
         <h1>Обзор</h1>
-        <div class="card" id="dash"><p class="muted">загрузка…</p></div>
+        <div class="card" id="dash">
+          <div class="muted" id="dash-id">загрузка…</div>
+          <p id="dash-host"></p>
+          <p id="dash-sys"></p>
+          <p id="dash-flow"></p>
+          <canvas id="rate" width="900" height="180"></canvas>
+          <p class="muted"><span class="leg down">загрузка</span> · <span class="leg up">выгрузка</span> · окно 5 минут, справа текущая скорость</p>
+          <table id="dash-chains"><tbody></tbody></table>
+        </div>
       </section>
       <section id="tab-node" class="hidden">
         <h1>Узел</h1>
@@ -107,7 +118,7 @@
       </section>
       <section id="tab-chains" class="hidden">
         <h1>Объявленные клиентами</h1>
-        <p class="muted">Сервер не строит цепочки. Здесь видно то, что клиенты уже объявили на этом узле.</p>
+        <p class="muted">Сервер не строит цепочки. Здесь видно то, что клиенты уже объявили, и сколько байт реально прошло через каждую.</p>
         <div class="card"><table id="chains"><tbody></tbody></table></div>
       </section>
       <section id="tab-log" class="hidden">
@@ -148,16 +159,77 @@ async function boot() {
 }
 boot();
 function kb(n){ if(!n) return "0"; if(n>1024*1024) return (n/1024/1024).toFixed(1)+" ГБ"; if(n>1024) return (n/1024).toFixed(0)+" МБ"; return n+" КБ"; }
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  const u = ["Б", "КБ", "МБ", "ГБ"];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  const text = i === 0 ? String(Math.round(n)) : (n >= 100 ? n.toFixed(0) : n.toFixed(1));
+  return text + " " + u[i];
+}
+function fmtRate(n) { return fmtBytes(n) + "/с"; }
+function flowCell(c) {
+  return `загрузка ${fmtBytes(c.down_bytes)} · выгрузка ${fmtBytes(c.up_bytes)}`;
+}
+function rateCell(c) {
+  return `загрузка ${fmtRate(c.down_bps)} · выгрузка ${fmtRate(c.up_bps)}`;
+}
+function drawRates(series) {
+  const canvas = document.getElementById("rate");
+  if (!canvas) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth || 640;
+  const h = 180;
+  if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
+  }
+  const g = canvas.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  const N = 300;
+  const pts = series || [];
+  let max = 1;
+  for (const p of pts) max = Math.max(max, p[0] || 0, p[1] || 0);
+  g.strokeStyle = "rgba(147,160,174,.35)";
+  g.lineWidth = 1;
+  for (let i = 1; i <= 3; i++) {
+    const y = 8 + ((h - 16) * i) / 4;
+    g.beginPath();
+    g.moveTo(4, y);
+    g.lineTo(w - 4, y);
+    g.stroke();
+  }
+  function line(idx, color) {
+    g.beginPath();
+    g.strokeStyle = color;
+    g.lineWidth = 2;
+    let started = false;
+    for (let i = 0; i < N; i++) {
+      const at = pts.length - N + i;
+      if (at < 0) continue;
+      const x = 4 + (i / (N - 1)) * (w - 8);
+      const y = h - 8 - ((pts[at][idx] || 0) / max) * (h - 16);
+      if (!started) { g.moveTo(x, y); started = true; }
+      else g.lineTo(x, y);
+    }
+    g.stroke();
+  }
+  line(1, "#2f9e62");
+  line(0, getComputedStyle(document.documentElement).getPropertyValue("--acc").trim() || "#d6a15a");
+}
 async function refresh() {
   try {
     const d = await api("/admin/api/dashboard");
     const mem = d.mem_total_kb ? Math.round(100*(d.mem_used_kb/d.mem_total_kb)) : 0;
     const disk = d.disk_total ? Math.round(100*(d.disk_used/d.disk_total)) : 0;
-    const chains = (d.chains||[]).map(c => `<tr><td>${esc((c.id||"").slice(0,12))}</td><td>${c.exit?"выход":"транзит"}</td><td>${esc(c.profile||"")}</td><td>${esc(c.next||"—")}</td></tr>`).join("");
-    document.getElementById("dash").innerHTML = `<div class="muted">server id ${esc(d.server_id||"")}</div>
-      <p>${esc(d.display_name||"")} · ${esc(d.domains||"")} · ${esc(d.ips||"")} · порт ${esc(d.public_port||"")}</p>
-      <p>ЦП ${Math.max(0, Math.round(d.cpu||0))}% · ОЗУ ${mem}% (${kb(d.mem_used_kb)} из ${kb(d.mem_total_kb)}) · диск ${disk}% (${kb(Math.round((d.disk_used||0)/1024))} из ${kb(Math.round((d.disk_total||0)/1024))})</p>
-      <table><tr><th>цепочка</th><th>роль</th><th>профиль</th><th>дальше</th></tr>${chains || `<tr><td class="muted">нет активных</td></tr>`}</table>`;
+    document.getElementById("dash-id").textContent = "server id " + (d.server_id || "");
+    document.getElementById("dash-host").textContent = `${d.display_name || ""} · ${d.domains || ""} · ${d.ips || ""} · порт ${d.public_port || ""}`;
+    document.getElementById("dash-sys").textContent = `ЦП ${Math.max(0, Math.round(d.cpu||0))}% · ОЗУ ${mem}% (${kb(d.mem_used_kb)} из ${kb(d.mem_total_kb)}) · диск ${disk}% (${kb(Math.round((d.disk_used||0)/1024))} из ${kb(Math.round((d.disk_total||0)/1024))})`;
+    document.getElementById("dash-flow").textContent = `Цепочек ${d.chain_count || (d.chains||[]).length} · загрузка ${fmtRate(d.down_bps)} · выгрузка ${fmtRate(d.up_bps)} · всего прошло ${fmtBytes(d.down_bytes)} / ${fmtBytes(d.up_bytes)}`;
+    drawRates(d.series || []);
+    const rows = (d.chains||[]).map(c => `<tr><td>${esc((c.id||"").slice(0,12))}</td><td>${c.exit?"выход":"транзит"}</td><td>${flowCell(c)}</td><td>${rateCell(c)}</td></tr>`).join("");
+    document.querySelector("#dash-chains tbody").innerHTML = `<tr><th>цепочка</th><th>роль</th><th>прошло</th><th>скорость</th></tr>${rows || `<tr><td class="muted">нет активных</td></tr>`}`;
   } catch (e) {}
   const editingNode = document.activeElement && document.activeElement.closest && document.activeElement.closest("#tab-node");
   const s = await api("/admin/api/settings");
@@ -187,8 +259,8 @@ async function refresh() {
   });
   }
   const ch = await api("/admin/api/chains") || [];
-  chains.querySelector("tbody").innerHTML = `<tr><th>id</th><th>роль</th><th>профиль</th><th>дальше</th><th>слот</th></tr>` + ch.map(c =>
-    `<tr><td>${c.id.slice(0,12)}</td><td>${c.exit?"выход":"транзит"} ${c.degraded?'<span class="pill bad">деградация</span>':''}</td><td>${esc(c.profile||"")}</td><td>${esc(c.next||"—")}</td><td>${esc(c.slot||"")}</td></tr>`
+  chains.querySelector("tbody").innerHTML = `<tr><th>id</th><th>роль</th><th>профиль</th><th>дальше</th><th>прошло</th><th>скорость</th></tr>` + ch.map(c =>
+    `<tr><td>${c.id.slice(0,12)}</td><td>${c.exit?"выход":"транзит"} ${c.degraded?'<span class="pill bad">деградация</span>':''}</td><td>${esc(c.profile||"")}</td><td>${esc(c.next||"—")}</td><td>${flowCell(c)}</td><td>${rateCell(c)}</td></tr>`
   ).join("") || `<tr><td class="muted">Клиенты ещё не объявили цепочек</td></tr>`;
   const lg = await api("/admin/api/log") || [];
   const text = lg.map(e => `${e.t} [${e.level}] ${e.msg}`).join("\n");

@@ -30,6 +30,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <deque>
 #include <sstream>
 #include <thread>
 
@@ -144,8 +145,23 @@ struct App {
         struct HopAddr { std::string domain, port; };
         std::vector<HopAddr> rest;
         std::chrono::steady_clock::time_point seen = std::chrono::steady_clock::now();
+        uint64_t up_bytes = 0;
+        uint64_t down_bytes = 0;
+        uint64_t snap_up = 0;
+        uint64_t snap_down = 0;
+        uint64_t up_bps = 0;
+        uint64_t down_bps = 0;
     };
     std::map<std::string, Chain> chains;
+    uint64_t total_up = 0;
+    uint64_t total_down = 0;
+    uint64_t snap_up = 0;
+    uint64_t snap_down = 0;
+    uint64_t up_bps = 0;
+    uint64_t down_bps = 0;
+    std::chrono::steady_clock::time_point rate_at{};
+    struct RatePoint { uint64_t up = 0, down = 0; };
+    std::deque<RatePoint> series;
     std::vector<std::string> log;
     void add_log(const std::string& m) {
         std::lock_guard<std::mutex> g(mu);
@@ -426,11 +442,13 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
     }
     if (path == "/admin" || path == "/admin/") {
         r.type = "text/html; charset=utf-8";
+        r.extra = "Cache-Control: no-cache\r\n";
         r.body = read_file(G->web_root + "/panel/admin.html");
         return r;
     }
     if (path == "/portal" || path == "/portal/") {
         r.type = "text/html; charset=utf-8";
+        r.extra = "Cache-Control: no-cache\r\n";
         r.body = read_file(G->web_root + "/panel/portal.html");
         return r;
     }
@@ -600,7 +618,15 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
                 first = false;
                 o << "{\"id\":\"" << hex_encode(kv.second.id.data(), 16) << "\",\"exit\":" << (kv.second.exit ? "true" : "false")
                   << ",\"degraded\":" << (kv.second.degraded ? "true" : "false") << ",\"profile\":\"" << kv.second.profile
-                  << "\",\"next\":\"" << kv.second.next << "\",\"slot\":\"" << kv.second.slot << "\"}";
+                  << "\",\"next\":\"" << kv.second.next << "\",\"slot\":\"" << kv.second.slot
+                  << "\",\"up_bytes\":" << kv.second.up_bytes << ",\"down_bytes\":" << kv.second.down_bytes
+                  << ",\"up_bps\":" << kv.second.up_bps << ",\"down_bps\":" << kv.second.down_bps << "}";
+            }
+            o << "],\"chain_count\":" << G->chains.size() << ",\"up_bytes\":" << G->total_up << ",\"down_bytes\":" << G->total_down
+              << ",\"up_bps\":" << G->up_bps << ",\"down_bps\":" << G->down_bps << ",\"series\":[";
+            for (size_t i = 0; i < G->series.size(); i++) {
+                if (i) o << ',';
+                o << "[" << G->series[i].up << "," << G->series[i].down << "]";
             }
         }
         o << "]}";
@@ -618,7 +644,9 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
             first = false;
             o << "{\"id\":\"" << hex_encode(kv.second.id.data(), 16) << "\",\"exit\":" << (kv.second.exit ? "true" : "false")
               << ",\"degraded\":" << (kv.second.degraded ? "true" : "false") << ",\"profile\":\"" << kv.second.profile
-              << "\",\"slot\":\"" << kv.second.slot << "\",\"next\":\"" << kv.second.next << "\"}";
+              << "\",\"slot\":\"" << kv.second.slot << "\",\"next\":\"" << kv.second.next
+              << "\",\"up_bytes\":" << kv.second.up_bytes << ",\"down_bytes\":" << kv.second.down_bytes
+              << ",\"up_bps\":" << kv.second.up_bps << ",\"down_bps\":" << kv.second.down_bps << "}";
         }
         o << ']';
         r.body = o.str();
@@ -750,6 +778,7 @@ struct H2Stream {
     std::array<uint8_t, 16> chain{};
     Bytes session;
     bool exit = false;
+    Bytes down_acc;
     std::unique_ptr<HopLink> link;
 };
 
@@ -788,8 +817,58 @@ bool bad_target(const std::string& host) {
 
 void remember_chain(App::Chain& ch) {
     ch.seen = std::chrono::steady_clock::now();
+    std::string id = hex_encode(ch.id.data(), 16);
     std::lock_guard<std::mutex> g(G->mu);
-    G->chains[hex_encode(ch.id.data(), 16)] = ch;
+    auto it = G->chains.find(id);
+    if (it != G->chains.end()) {
+        ch.up_bytes = it->second.up_bytes;
+        ch.down_bytes = it->second.down_bytes;
+        ch.snap_up = it->second.snap_up;
+        ch.snap_down = it->second.snap_down;
+        ch.up_bps = it->second.up_bps;
+        ch.down_bps = it->second.down_bps;
+    }
+    G->chains[id] = ch;
+}
+
+void note_traffic(const std::string& id, uint64_t up, uint64_t down) {
+    if (!up && !down) return;
+    std::lock_guard<std::mutex> g(G->mu);
+    auto it = G->chains.find(id);
+    if (it != G->chains.end()) {
+        it->second.up_bytes += up;
+        it->second.down_bytes += down;
+    }
+    G->total_up += up;
+    G->total_down += down;
+}
+
+void sample_rates() {
+    auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> g(G->mu);
+    double dt = 1;
+    if (G->rate_at.time_since_epoch().count() != 0)
+        dt = std::chrono::duration<double>(now - G->rate_at).count();
+    if (dt < 0.2) dt = 0.2;
+    auto spd = [&](uint64_t cur, uint64_t prev) {
+        double v = double(cur - prev) / dt;
+        if (v < 0) v = 0;
+        return (uint64_t)(v + 0.5);
+    };
+    G->up_bps = spd(G->total_up, G->snap_up);
+    G->down_bps = spd(G->total_down, G->snap_down);
+    G->snap_up = G->total_up;
+    G->snap_down = G->total_down;
+    G->rate_at = now;
+    for (auto& kv : G->chains) {
+        auto& c = kv.second;
+        c.up_bps = spd(c.up_bytes, c.snap_up);
+        c.down_bps = spd(c.down_bytes, c.snap_down);
+        c.snap_up = c.up_bytes;
+        c.snap_down = c.down_bytes;
+    }
+    G->series.push_back({G->up_bps, G->down_bps});
+    while (G->series.size() > 300) G->series.pop_front();
 }
 
 bool open_link(H2Stream& s, App::Chain& ch) {
@@ -1004,6 +1083,11 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                     if (!s.link->post->write(enc.data(), enc.size())) {
                         s.link->ok = false;
                         G->add_log("relay write failed " + ch.next);
+                    } else if (f.type == kData) {
+                        uint8_t key[32];
+                        std::memcpy(key, ch.session.data(), 32);
+                        Bytes plain = open_aead(key, f.chain.data(), 16, f.payload.data(), f.payload.size());
+                        if (!plain.empty()) note_traffic(id, plain.size(), 0);
                     }
                     continue;
                 }
@@ -1035,7 +1119,13 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                 s.exit = true;
             } else if (f.type == kData && s.up >= 0) {
                 Bytes plain = open_aead(key, f.chain.data(), 16, f.payload.data(), f.payload.size());
-                if (!plain.empty()) ::send(s.up, plain.data(), plain.size(), MSG_NOSIGNAL);
+                int sent = 0;
+                while (sent < (int)plain.size()) {
+                    int n = ::send(s.up, plain.data() + sent, plain.size() - sent, MSG_NOSIGNAL);
+                    if (n <= 0) break;
+                    sent += n;
+                }
+                if (sent > 0) note_traffic(id, (uint64_t)sent, 0);
             }
         }
     }
@@ -1186,6 +1276,7 @@ void serve_h2(SSL* ssl, int fd) {
             Bytes enc;
             append_frame(enc, f);
             s.out.insert(s.out.end(), enc.begin(), enc.end());
+            note_traffic(hex_encode(s.chain.data(), 16), 0, (uint64_t)r);
             nghttp2_session_resume_data(conn.session, up.second);
         }
         for (auto& dn : downs) {
@@ -1196,6 +1287,23 @@ void serve_h2(SSL* ssl, int fd) {
             int r = s.link->post->read_some(buf, sizeof(buf), 0);
             if (r > 0) {
                 s.out.insert(s.out.end(), buf, buf + r);
+                s.down_acc.insert(s.down_acc.end(), buf, buf + r);
+                Frame fr;
+                while (take_frame(s.down_acc, fr)) {
+                    if (fr.type != kData) continue;
+                    std::string cid = hex_encode(fr.chain.data(), 16);
+                    Bytes sess;
+                    {
+                        std::lock_guard<std::mutex> g(G->mu);
+                        auto it = G->chains.find(cid);
+                        if (it == G->chains.end() || it->second.session.size() != 32) continue;
+                        sess = it->second.session;
+                    }
+                    uint8_t key[32];
+                    std::memcpy(key, sess.data(), 32);
+                    Bytes plain = open_aead(key, fr.chain.data(), 16, fr.payload.data(), fr.payload.size());
+                    if (!plain.empty()) note_traffic(cid, 0, plain.size());
+                }
                 nghttp2_session_resume_data(conn.session, dn.second);
             } else if (r < 0) s.link->ok = false;
         }
@@ -1392,6 +1500,18 @@ int main(int argc, char** argv) {
             int c = accept(mfd, nullptr, nullptr);
             if (c < 0) continue;
             std::thread(mpx::plain_client, c).detach();
+        }
+    }).detach();
+    std::thread([] {
+        {
+            std::lock_guard<std::mutex> g(mpx::G->mu);
+            mpx::G->rate_at = std::chrono::steady_clock::now();
+            mpx::G->snap_up = mpx::G->total_up;
+            mpx::G->snap_down = mpx::G->total_down;
+        }
+        while (true) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            mpx::sample_rates();
         }
     }).detach();
     std::thread([] {

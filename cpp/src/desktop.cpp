@@ -308,6 +308,14 @@ QStringList jstrings(const mpx::J* v) {
     return out;
 }
 
+QStringList jlines(const mpx::J* v) {
+    QStringList out;
+    if (!v) return out;
+    for (auto& item : v->a)
+        if (item.type == mpx::J::STR) out << QString::fromStdString(item.s);
+    return out;
+}
+
 mpx::J jlist(const QStringList& xs) {
     std::vector<mpx::J> a;
     for (const QString& s : xs) a.push_back(mpx::jstr(s.toStdString()));
@@ -422,9 +430,9 @@ void load_state() {
             cfg.max_n = (int)c.num("max_skip_n", 1);
             cfg.max_m = (int)c.num("max_skip_m", 2);
             if (const mpx::J* e = c.get("entry")) {
-                cfg.entry.apps = jstrings(e->get("apps"));
-                cfg.entry.domains = jstrings(e->get("domains"));
-                cfg.entry.ips = jstrings(e->get("ips"));
+                cfg.entry.apps = jlines(e->get("apps"));
+                cfg.entry.domains = jlines(e->get("domains"));
+                cfg.entry.ips = jlines(e->get("ips"));
             }
             if (const mpx::J* hops = c.get("hops")) {
                 for (auto& h : hops->a) {
@@ -1306,12 +1314,18 @@ protected:
     }
 };
 
+QString ruleToken(const QString& raw) {
+    QString s = raw.trimmed();
+    int hash = s.indexOf('#');
+    if (hash >= 0) s = s.left(hash).trimmed();
+    return s;
+}
+
 QStringList textLines(QPlainTextEdit* e) {
     QStringList out;
     for (QString s : e->toPlainText().split('\n')) {
-        s = s.trimmed();
-        if (s.isEmpty() || s.startsWith("#")) continue;
-        out << s;
+        if (s.endsWith('\r')) s.chop(1);
+        out << s.trimmed();
     }
     return out;
 }
@@ -1546,18 +1560,19 @@ QString clientProcessName(QTcpSocket*) { return {}; }
 #endif
 
 bool ruleMatches(const Rule& rule, const QString& proc, const QString& host) {
-    for (QString app : rule.apps) {
-        app = app.trimmed();
+    for (const QString& raw : rule.apps) {
+        QString app = ruleToken(raw);
         if (!app.isEmpty() && proc.compare(app, Qt::CaseInsensitive) == 0) return true;
     }
     QString h = host.toLower();
-    for (QString domain : rule.domains) {
-        domain = domain.trimmed().toLower();
+    for (const QString& raw : rule.domains) {
+        QString domain = ruleToken(raw).toLower();
         if (domain.isEmpty()) continue;
         if (h == domain || h.endsWith("." + domain)) return true;
     }
-    for (QString ip : rule.ips) {
-        if (h == ip.trimmed()) return true;
+    for (const QString& raw : rule.ips) {
+        QString ip = ruleToken(raw);
+        if (!ip.isEmpty() && h == ip) return true;
     }
     return false;
 }
@@ -3200,36 +3215,49 @@ public:
         QDialog dlg(this);
         dress(&dlg);
         dlg.setWindowTitle("Вход цепочки");
+        dlg.resize(1080, 640);
+        dlg.setMinimumSize(900, 520);
         auto* lay = new QVBoxLayout(&dlg);
-        auto* hint = new QLabel("В цепочку попадает только то, что здесь перечислено. Пустые поля ничего не забирают. По одному значению на строку.");
+        auto* hint = new QLabel("В цепочку попадает только то, что здесь перечислено. По одному значению на строку. Строка с # — заметка: она сохраняется и в отбор не входит. Пустые строки тоже сохраняются.");
+        hint->setObjectName("muted");
         hint->setWordWrap(true);
         auto* apps = new QPlainTextEdit(rule.apps.join("\n"));
         auto* domains = new QPlainTextEdit(rule.domains.join("\n"));
+        auto* ips = new QPlainTextEdit(rule.ips.join("\n"));
+        apps->setPlaceholderText("chrome.exe");
+        domains->setPlaceholderText("example.com");
+        ips->setPlaceholderText("1.2.3.4");
+        auto* cols = new QHBoxLayout;
+        cols->setSpacing(12);
+        auto column = [&](const QString& title, QPlainTextEdit* edit) {
+            auto* box = new QVBoxLayout;
+            auto* lab = new QLabel(title);
+            lab->setObjectName("cardTitle");
+            edit->setMinimumHeight(360);
+            box->addWidget(lab);
+            box->addWidget(edit, 1);
+            cols->addLayout(box, 1);
+        };
+        column("Приложения", apps);
+        column("Домены", domains);
+        column("IP", ips);
         auto* rest = new QCheckBox("Весь остальной трафик, который не забрали цепочки выше");
         rest->setChecked(false);
         {
             std::lock_guard<std::mutex> g(S->mu);
             if (ChainCfg* c = chainBy(uid)) rest->setChecked(c->fallback);
         }
-        auto* ips = new QPlainTextEdit(rule.ips.join("\n"));
-        apps->setPlaceholderText("chrome.exe");
-        domains->setPlaceholderText("example.com");
-        ips->setPlaceholderText("1.2.3.4");
-        apps->setFixedHeight(70);
-        domains->setFixedHeight(70);
-        ips->setFixedHeight(70);
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        if (auto* ok = buttons->button(QDialogButtonBox::Ok)) ok->setText("ОК");
+        if (auto* cancel = buttons->button(QDialogButtonBox::Cancel)) cancel->setText("Отмена");
+        auto* bottom = new QHBoxLayout;
+        bottom->addWidget(rest, 1);
+        bottom->addWidget(buttons);
         lay->addWidget(hint);
-        lay->addWidget(new QLabel("Приложения"));
-        lay->addWidget(apps);
-        lay->addWidget(new QLabel("Домены"));
-        lay->addWidget(domains);
-        lay->addWidget(new QLabel("IP"));
-        lay->addWidget(ips);
-        lay->addWidget(rest);
-        auto* box = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-        lay->addWidget(box);
-        connect(box, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
-        connect(box, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+        lay->addLayout(cols, 1);
+        lay->addLayout(bottom);
+        connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
         if (dlg.exec() != QDialog::Accepted) return;
         {
             std::lock_guard<std::mutex> g(S->mu);
@@ -3439,7 +3467,13 @@ public:
     }
 
     QString entryText(const Rule& r) const {
-        int n = r.apps.size() + r.domains.size() + r.ips.size();
+        auto count = [](const QStringList& xs) {
+            int n = 0;
+            for (const QString& s : xs)
+                if (!ruleToken(s).isEmpty()) n++;
+            return n;
+        };
+        int n = count(r.apps) + count(r.domains) + count(r.ips);
         if (n == 0) return "ничего не забирает";
         return QString::number(n) + " правил";
     }
@@ -3545,9 +3579,9 @@ public:
             cfg.max_n = (int)c.num("max_skip_n", 1);
             cfg.max_m = (int)c.num("max_skip_m", 2);
             if (const mpx::J* e = c.get("entry")) {
-                cfg.entry.apps = jstrings(e->get("apps"));
-                cfg.entry.domains = jstrings(e->get("domains"));
-                cfg.entry.ips = jstrings(e->get("ips"));
+                cfg.entry.apps = jlines(e->get("apps"));
+                cfg.entry.domains = jlines(e->get("domains"));
+                cfg.entry.ips = jlines(e->get("ips"));
             }
             if (const mpx::J* hops = c.get("hops")) {
                 for (auto& h : hops->a) {

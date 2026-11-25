@@ -42,6 +42,7 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSet>
+#include <QTimeZone>
 #include <QSpinBox>
 #include <QStyle>
 #include <QTabWidget>
@@ -200,6 +201,7 @@ struct AppSettings {
     int reannounce = 60;
     bool reannounceSet = false;
     QString pingHost = "1.1.1.1";
+    QString timeProfile = "native";
     QString logPath;
     qint64 logMaxBytes = 1024 * 1024;
 };
@@ -230,6 +232,8 @@ void loadAppSettings() {
     }
     QString host = QString::fromStdString(j.str("ping_host"));
     if (!host.trimmed().isEmpty()) GSettings.pingHost = host.trimmed();
+    QString profile = QString::fromStdString(j.str("time_profile"));
+    if (!profile.trimmed().isEmpty()) GSettings.timeProfile = profile.trimmed();
     GSettings.logPath = QString::fromStdString(j.str("log_path"));
     int mb = (int)j.num("log_max_mb", 1);
     if (mb < 1) mb = 1;
@@ -245,6 +249,7 @@ void saveAppSettings() {
                           {"allow_bypass", mpx::jbool(s.allowBypass)},
                           {"reannounce_sec", mpx::jnum(s.reannounce)},
                           {"ping_host", mpx::jstr(s.pingHost.toStdString())},
+                          {"time_profile", mpx::jstr(s.timeProfile.toStdString())},
                           {"log_path", mpx::jstr(s.logPath.toStdString())},
                           {"log_max_mb", mpx::jnum((int)(s.logMaxBytes / (1024 * 1024)))}});
     QDir().mkpath(dataDir());
@@ -1020,9 +1025,11 @@ void installCaptureProxy() {
     ensureProxyGuard();
 }
 
+void restoreSavedTime();
 void releaseCaptureProxy() {
     restoreSystemProxy(true);
     clearIfOurProxy();
+    restoreSavedTime();
 }
 
 void undoFirefoxOverride() {
@@ -1042,11 +1049,183 @@ void undoFirefoxOverride() {
     }
 }
 
+QString timeBackupPath() { return dataDir() + "/time-backup.bin"; }
+
+struct TimeBackup {
+    uint32_t magic = 0x315A4D54;
+    uint32_t geoid = 0;
+    DYNAMIC_TIME_ZONE_INFORMATION tz{};
+};
+
+const wchar_t* windowsZoneName(const QString& iana, const QString& cc) {
+    struct Row { const char* iana; const wchar_t* win; };
+    static const Row rows[] = {
+        {"Europe/Amsterdam", L"W. Europe Standard Time"},
+        {"Europe/Berlin", L"W. Europe Standard Time"},
+        {"Europe/Stockholm", L"W. Europe Standard Time"},
+        {"Europe/Oslo", L"W. Europe Standard Time"},
+        {"Europe/Copenhagen", L"Romance Standard Time"},
+        {"Europe/Paris", L"Romance Standard Time"},
+        {"Europe/Madrid", L"Romance Standard Time"},
+        {"Europe/Rome", L"W. Europe Standard Time"},
+        {"Europe/Brussels", L"Romance Standard Time"},
+        {"Europe/Zurich", L"W. Europe Standard Time"},
+        {"Europe/Vienna", L"W. Europe Standard Time"},
+        {"Europe/London", L"GMT Standard Time"},
+        {"Europe/Dublin", L"GMT Standard Time"},
+        {"Europe/Lisbon", L"GMT Standard Time"},
+        {"Europe/Moscow", L"Russian Standard Time"},
+        {"Europe/Helsinki", L"FLE Standard Time"},
+        {"Europe/Kyiv", L"FLE Standard Time"},
+        {"Europe/Kiev", L"FLE Standard Time"},
+        {"Europe/Warsaw", L"Central European Standard Time"},
+        {"Europe/Prague", L"Central Europe Standard Time"},
+        {"Europe/Budapest", L"Central Europe Standard Time"},
+        {"Europe/Athens", L"GTB Standard Time"},
+        {"Europe/Bucharest", L"GTB Standard Time"},
+        {"Europe/Istanbul", L"Turkey Standard Time"},
+        {"America/New_York", L"Eastern Standard Time"},
+        {"America/Chicago", L"Central Standard Time"},
+        {"America/Denver", L"Mountain Standard Time"},
+        {"America/Los_Angeles", L"Pacific Standard Time"},
+        {"America/Toronto", L"Eastern Standard Time"},
+        {"Asia/Tokyo", L"Tokyo Standard Time"},
+        {"Asia/Seoul", L"Korea Standard Time"},
+        {"Asia/Shanghai", L"China Standard Time"},
+        {"Asia/Hong_Kong", L"China Standard Time"},
+        {"Asia/Singapore", L"Singapore Standard Time"},
+        {"Asia/Dubai", L"Arabian Standard Time"},
+        {"Asia/Kolkata", L"India Standard Time"},
+        {"Australia/Sydney", L"AUS Eastern Standard Time"},
+        {"UTC", L"UTC"},
+    };
+    for (const auto& row : rows)
+        if (iana == QLatin1String(row.iana)) return row.win;
+    if (cc == "NL" || cc == "DE" || cc == "SE" || cc == "NO" || cc == "IT" || cc == "CH" || cc == "AT") return L"W. Europe Standard Time";
+    if (cc == "FR" || cc == "ES" || cc == "BE" || cc == "DK") return L"Romance Standard Time";
+    if (cc == "GB" || cc == "IE" || cc == "PT") return L"GMT Standard Time";
+    if (cc == "RU") return L"Russian Standard Time";
+    if (cc == "FI" || cc == "UA" || cc == "EE" || cc == "LV" || cc == "LT") return L"FLE Standard Time";
+    if (cc == "PL") return L"Central European Standard Time";
+    if (cc == "US") return L"Eastern Standard Time";
+    if (cc == "CA") return L"Eastern Standard Time";
+    if (cc == "JP") return L"Tokyo Standard Time";
+    if (cc == "CN" || cc == "HK") return L"China Standard Time";
+    if (cc == "SG") return L"Singapore Standard Time";
+    if (cc == "AU") return L"AUS Eastern Standard Time";
+    return L"UTC";
+}
+
+QHash<QString, GEOID> geoIsoMap;
+BOOL CALLBACK collectGeoId(GEOID id) {
+    wchar_t iso[8] = {};
+    if (GetGeoInfoW(id, GEO_ISO2, iso, 8, 0) > 0) geoIsoMap.insert(QString::fromWCharArray(iso).toUpper(), id);
+    return TRUE;
+}
+
+GEOID geoIdForCountry(const QString& cc) {
+    static bool ready = false;
+    if (!ready) {
+        EnumSystemGeoID(GEOCLASS_NATION, 0, collectGeoId);
+        ready = true;
+    }
+    return geoIsoMap.value(cc.toUpper(), 0);
+}
+
+QString countryFromGeo(GEOID id) {
+    wchar_t iso[8] = {};
+    if (id && GetGeoInfoW(id, GEO_ISO2, iso, 8, 0) > 0) return QString::fromWCharArray(iso).toUpper();
+    return {};
+}
+
+bool readWindowsZone(const wchar_t* keyName, DYNAMIC_TIME_ZONE_INFORMATION& dtz) {
+    std::wstring path = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones\\";
+    path += keyName;
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, KEY_READ, &key) != ERROR_SUCCESS) return false;
+    BYTE tzi[64] = {};
+    DWORD n = sizeof(tzi), typ = 0;
+    bool ok = RegQueryValueExW(key, L"TZI", nullptr, &typ, tzi, &n) == ERROR_SUCCESS && n >= 44;
+    wchar_t stdName[32] = {}, dltName[32] = {};
+    DWORD ns = sizeof(stdName);
+    RegQueryValueExW(key, L"Std", nullptr, &typ, (BYTE*)stdName, &ns);
+    ns = sizeof(dltName);
+    RegQueryValueExW(key, L"Dlt", nullptr, &typ, (BYTE*)dltName, &ns);
+    RegCloseKey(key);
+    if (!ok) return false;
+    ZeroMemory(&dtz, sizeof(dtz));
+    dtz.Bias = *reinterpret_cast<LONG*>(tzi);
+    dtz.StandardBias = *reinterpret_cast<LONG*>(tzi + 4);
+    dtz.DaylightBias = *reinterpret_cast<LONG*>(tzi + 8);
+    std::memcpy(&dtz.StandardDate, tzi + 12, sizeof(SYSTEMTIME));
+    std::memcpy(&dtz.DaylightDate, tzi + 28, sizeof(SYSTEMTIME));
+    wcsncpy(dtz.StandardName, stdName, 31);
+    wcsncpy(dtz.DaylightName, dltName, 31);
+    wcsncpy(dtz.TimeZoneKeyName, keyName, 127);
+    return true;
+}
+
+void restoreSavedTime() {
+    QFile f(timeBackupPath());
+    if (!f.open(QIODevice::ReadOnly)) return;
+    TimeBackup bak;
+    if (f.read(reinterpret_cast<char*>(&bak), sizeof(bak)) != (qint64)sizeof(bak) || bak.magic != 0x315A4D54) {
+        f.close();
+        QFile::remove(timeBackupPath());
+        return;
+    }
+    f.close();
+    SetDynamicTimeZoneInformation(&bak.tz);
+    if (bak.geoid) SetUserGeoID((GEOID)bak.geoid);
+    QFile::remove(timeBackupPath());
+    SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"intl", SMTO_ABORTIFHUNG, 200, nullptr);
+}
+
+bool applyRegionTime(const wchar_t* zone, GEOID geo) {
+    DYNAMIC_TIME_ZONE_INFORMATION dtz{};
+    if (!readWindowsZone(zone, dtz)) return false;
+    if (!QFile::exists(timeBackupPath())) {
+        TimeBackup bak;
+        bak.geoid = (uint32_t)GetUserGeoID(GEOCLASS_NATION);
+        GetDynamicTimeZoneInformation(&bak.tz);
+        QDir().mkpath(dataDir());
+        QFile f(timeBackupPath());
+        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) f.write(reinterpret_cast<const char*>(&bak), sizeof(bak));
+    }
+    BOOL tzOk = SetDynamicTimeZoneInformation(&dtz);
+    BOOL geoOk = geo ? SetUserGeoID(geo) : FALSE;
+    SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"intl", SMTO_ABORTIFHUNG, 200, nullptr);
+    return tzOk || geoOk;
+}
+
+struct PlaceZone {
+    QString cc, country, iana;
+    int offset = 0;
+};
+QHash<QString, PlaceZone> placeByIp;
+std::mutex placeMu;
+
+void syncRegionTime(bool connected) {
+    QString profile = "native";
+    { std::lock_guard<std::mutex> g(settingsMu); profile = GSettings.timeProfile.trimmed(); }
+    if (!connected || profile.isEmpty() || profile == "native") {
+        restoreSavedTime();
+        return;
+    }
+    QString cc = profile.section('|', 0, 0);
+    QString iana = profile.section('|', 1, 1);
+    GEOID geo = geoIdForCountry(cc);
+    const wchar_t* zone = windowsZoneName(iana, cc);
+    if (!applyRegionTime(zone, geo)) logm("Не удалось переключить время компьютера на регион сервера.");
+    else logm(QString("Время компьютера переключено на регион %1.").arg(cc));
+}
+
 int proxyGuard(unsigned long pid) {
     HANDLE ph = OpenProcess(SYNCHRONIZE, FALSE, pid);
     if (!ph) return 1;
     WaitForSingleObject(ph, INFINITE);
     CloseHandle(ph);
+    restoreSavedTime();
     wchar_t appdata[MAX_PATH];
     if (!GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH)) return 0;
     std::wstring path = std::wstring(appdata) + L"\\myproxy\\proxy-backup.txt";
@@ -1314,8 +1493,10 @@ public:
             bool on = !QString::fromUtf8(body).contains("false");
             { std::lock_guard<std::mutex> g(S->mu); S->enabled = on; S->announce_now = on; if (on) S->fast_retry = true; if (!on) S->status = "Выключено"; }
 #ifdef _WIN32
-            if (on) installCaptureProxy();
-            else releaseCaptureProxy();
+            if (on) {
+                installCaptureProxy();
+                syncRegionTime(true);
+            } else releaseCaptureProxy();
 #endif
             finishJson(200, "{\"ok\":true}");
             return;
@@ -2203,6 +2384,11 @@ public:
         if (auto* pingHead = servers->horizontalHeaderItem(3)) pingHead->setToolTip("Проверка связи раз в 10 секунд");
         serverLay->addWidget(serverTitle);
         serverLay->addWidget(servers, 1);
+        timeZoneBox = new QComboBox;
+        timeZoneBox->setObjectName("field");
+        timeZoneBox->setIconSize(QSize(22, 16));
+        timeZoneBox->setToolTip("На время подключения компьютер переходит на время и страну выбранного сервера. «Родное» ничего не меняет.");
+        serverLay->addWidget(timeZoneBox);
         left->addWidget(serverCard, 1);
         body->addLayout(left, 2);
 
@@ -2299,6 +2485,20 @@ public:
         geoNet->setProxy(QNetworkProxy::NoProxy);
         connect(geoNet, &QNetworkAccessManager::finished, this, [this](QNetworkReply* reply) { onGeoReply(reply); });
         connect(servers, &QWidget::customContextMenuRequested, this, [this](const QPoint& pos) { serverMenu(pos); });
+        connect(timeZoneBox, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
+            if (!timeZoneBox || timeZoneBox->signalsBlocked()) return;
+            QString id = timeZoneBox->currentData().toString();
+            if (id.isEmpty()) id = "native";
+            {
+                std::lock_guard<std::mutex> g(settingsMu);
+                GSettings.timeProfile = id;
+            }
+            saveAppSettings();
+            bool on = false;
+            { std::lock_guard<std::mutex> g(S->mu); on = S->enabled; }
+            if (on) syncRegionTime(true);
+        });
+        refreshTimeMenu();
         connect(addChain, &QPushButton::clicked, this, [this] { addChainRow(); });
         connect(mapBtn, &QPushButton::clicked, this, [this] {
             mapDlg->show();
@@ -2322,8 +2522,11 @@ public:
         startProxy();
 #ifdef _WIN32
         ensureProxyGuard();
-        if (S->enabled) installCaptureProxy();
-        else if (proxyIsOurs(currentProxyServer())) releaseCaptureProxy();
+        restoreSavedTime();
+        if (S->enabled) {
+            installCaptureProxy();
+            syncRegionTime(true);
+        } else if (proxyIsOurs(currentProxyServer())) releaseCaptureProxy();
         undoFirefoxOverride();
         watchNetwork();
         connect(qApp, &QApplication::aboutToQuit, this, [] { releaseCaptureProxy(); });
@@ -2356,8 +2559,10 @@ public:
         if (actPower) actPower->setText(on ? "Отключить" : "Подключить");
         connectBtn->setText(on ? "Отключить" : "Подключить");
 #ifdef _WIN32
-        if (on) installCaptureProxy();
-        else releaseCaptureProxy();
+        if (on) {
+            installCaptureProxy();
+            syncRegionTime(true);
+        } else releaseCaptureProxy();
 #endif
     }
 
@@ -2845,12 +3050,94 @@ public:
             live.country = country.isEmpty() ? cc : country;
             ccByIp.insert(ip, cc);
             countryByIp.insert(ip, live.country);
+            {
+                int tzAt = body.indexOf("\"timezone\"");
+                QString iana;
+                int offset = 0;
+                if (tzAt >= 0) {
+                    int idAt = body.indexOf("\"id\"", tzAt);
+                    if (idAt >= 0 && idAt < tzAt + 180) {
+                        int q = body.indexOf(':', idAt);
+                        int a = body.indexOf('"', q + 1);
+                        int b = a < 0 ? -1 : body.indexOf('"', a + 1);
+                        if (a >= 0 && b > a) iana = QString::fromUtf8(body.mid(a + 1, b - a - 1));
+                    }
+                    int offAt = body.indexOf("\"offset\"", tzAt);
+                    if (offAt >= 0 && offAt < tzAt + 220) {
+                        int q = body.indexOf(':', offAt);
+                        offset = body.mid(q + 1).trimmed().toInt();
+                    }
+                }
+                std::lock_guard<std::mutex> g(placeMu);
+                placeByIp.insert(ip, {cc, live.country, iana, offset});
+            }
             patchServerRow(key);
             fetchFlag(cc);
             refreshHopFlags();
+            refreshTimeMenu();
         } else {
             live.geoNext = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         }
+    }
+
+    QString zoneClock(const QString& iana, int offset) const {
+        if (!iana.isEmpty()) {
+            QTimeZone tz(iana.toUtf8());
+            if (tz.isValid()) return QDateTime::currentDateTimeUtc().toTimeZone(tz).toString("HH:mm");
+        }
+        if (offset) return QDateTime::currentDateTimeUtc().addSecs(offset).toString("HH:mm");
+        return QDateTime::currentDateTime().toString("HH:mm");
+    }
+
+    void refreshTimeMenu() {
+        if (!timeZoneBox) return;
+        GEOID homeId = GetUserGeoID(GEOCLASS_NATION);
+        QFile bak(timeBackupPath());
+        if (bak.open(QIODevice::ReadOnly)) {
+            TimeBackup saved;
+            if (bak.read(reinterpret_cast<char*>(&saved), sizeof(saved)) == (qint64)sizeof(saved) && saved.magic == 0x315A4D54 && saved.geoid)
+                homeId = (GEOID)saved.geoid;
+        }
+        QString homeCc = countryFromGeo(homeId);
+        if (homeCc.size() == 2) fetchFlag(homeCc);
+        struct Row { QString id, text, cc; };
+        QVector<Row> rows;
+        rows.push_back({"native", "Родное  " + QDateTime::currentDateTime().toString("HH:mm"), homeCc});
+        QSet<QString> seen;
+        {
+            std::lock_guard<std::mutex> g(placeMu);
+            for (auto it = placeByIp.cbegin(); it != placeByIp.cend(); ++it) {
+                const PlaceZone& place = it.value();
+                if (place.cc.size() != 2) continue;
+                QString id = place.cc + "|" + place.iana;
+                if (seen.contains(id)) continue;
+                seen.insert(id);
+                QString name = place.country.isEmpty() ? place.cc : place.country;
+                rows.push_back({id, name + "  " + zoneClock(place.iana, place.offset), place.cc});
+                fetchFlag(place.cc);
+            }
+        }
+        QString sig;
+        for (const auto& row : rows) sig += row.id + ";";
+        QString keep = timeZoneBox->count() ? timeZoneBox->currentData().toString() : QString();
+        if (keep.isEmpty()) {
+            std::lock_guard<std::mutex> g(settingsMu);
+            keep = GSettings.timeProfile.isEmpty() ? "native" : GSettings.timeProfile;
+        }
+        timeZoneBox->blockSignals(true);
+        if (sig != tzSig || timeZoneBox->count() != rows.size()) {
+            timeZoneBox->clear();
+            for (const auto& row : rows) timeZoneBox->addItem(QIcon(flagIcon(row.cc)), row.text, row.id);
+            int at = timeZoneBox->findData(keep);
+            timeZoneBox->setCurrentIndex(at < 0 ? 0 : at);
+            tzSig = sig;
+        } else {
+            for (int i = 0; i < rows.size(); i++) {
+                timeZoneBox->setItemText(i, rows[i].text);
+                timeZoneBox->setItemIcon(i, QIcon(flagIcon(rows[i].cc)));
+            }
+        }
+        timeZoneBox->blockSignals(false);
     }
 
     void probeServers() {
@@ -3795,6 +4082,10 @@ public:
             startChainPings();
         }
         refreshHopFlags();
+        if (lastTzUi.time_since_epoch().count() == 0 || std::chrono::steady_clock::now() - lastTzUi >= std::chrono::seconds(30)) {
+            lastTzUi = std::chrono::steady_clock::now();
+            refreshTimeMenu();
+        }
         if (shownGen != uiGen) {
             rebuild();
             shownGen = uiGen;
@@ -3901,6 +4192,9 @@ public:
     QLabel* state = nullptr;
     QLabel* serverLine = nullptr;
     QTableWidget* servers = nullptr;
+    QComboBox* timeZoneBox = nullptr;
+    QString tzSig;
+    std::chrono::steady_clock::time_point lastTzUi{};
     QNetworkAccessManager* geoNet = nullptr;
     QHash<QString, SrvLive> serverLive;
     QHash<QString, QPixmap> flagPx;
@@ -3963,6 +4257,7 @@ int main(int argc, char** argv) {
         startProxy();
 #ifdef _WIN32
         installCaptureProxy();
+        syncRegionTime(true);
         undoFirefoxOverride();
         watchNetwork();
 #endif

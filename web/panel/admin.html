@@ -53,6 +53,12 @@
     .leaflet-container { font:12px/1.3 "Segoe UI", sans-serif; background:#d7e3df; }
     .issue { display:grid; grid-template-columns: minmax(0, 1fr); gap:12px; align-items:start; }
     .issue > * { min-width: 0; }
+    .subtabs { display:flex; gap:8px; margin:0 0 14px; flex-wrap:wrap; }
+    .subtabs button { background:transparent; color:var(--text); border:1px solid var(--line); }
+    .subtabs button.on { background:var(--on); border-color:transparent; }
+    .filter-cols { display:grid; grid-template-columns: 1fr 1fr; gap:14px; }
+    .filter-cols textarea { min-height: 340px; font: 13px/1.45 Consolas, monospace; resize:vertical; }
+    @media (max-width: 800px) { .filter-cols { grid-template-columns: 1fr; } }
     .qr-box { width: 148px; max-width: 100%; text-align:center; justify-self:start; }
     img.qr { background:#fff; padding:6px; border-radius:8px; width:132px; height:132px; max-width:100%; object-fit:contain; display:block; margin:0 auto 6px; }
     pre { overflow-wrap:anywhere; }
@@ -73,7 +79,7 @@
       <button class="on" data-tab="dash" onclick="tab('dash')">Обзор</button>
       <button data-tab="node" onclick="tab('node')">Узел</button>
       <button data-tab="clients" onclick="tab('clients')">Клиенты</button>
-      <button data-tab="chains" onclick="tab('chains')">Цепочки</button>
+      <button data-tab="filter" onclick="tab('filter')">Фильтр</button>
       <button data-tab="log" onclick="tab('log')">Журнал</button>
     </nav>
     <main>
@@ -136,10 +142,31 @@
         <input id="cfilter" placeholder="логин или заметка" oninput="paintClients(lastClients)"/>
         <div id="clients"></div>
       </section>
-      <section id="tab-chains" class="hidden">
-        <h1>Объявленные клиентами</h1>
-        <p class="muted">Сервер не строит цепочки. Здесь видно то, что клиенты уже объявили, и сколько байт реально прошло через каждую.</p>
-        <div class="card"><table id="chains"><tbody></tbody></table></div>
+      <section id="tab-filter" class="hidden">
+        <h1>Фильтр</h1>
+        <div class="subtabs">
+          <button type="button" id="filter-tab-pass" class="on" onclick="filterTab('pass')">Проходящий трафик</button>
+          <button type="button" id="filter-tab-exit" onclick="filterTab('exit')">Выходящий трафик</button>
+        </div>
+        <p class="muted">По одному адресу на строку. example.com закрывает и его поддомены. Для сети можно написать маску, например 203.0.113.0/24. Строка с # — заметка, пустые строки сохраняются.</p>
+        <div id="filter-pass">
+          <p>Соединение, которое этот узел передаёт дальше по цепочке. Адреса из списков до следующего узла не доходят.</p>
+          <div class="filter-cols">
+            <div><label>Домены</label><textarea id="pass-domains" placeholder="example.com"></textarea></div>
+            <div><label>IP</label><textarea id="pass-ips" placeholder="1.2.3.4"></textarea></div>
+          </div>
+          <p><button type="button" onclick="saveFilter('pass')">Применить</button> <span id="pass-msg" class="muted"></span></p>
+          <p class="muted" id="pass-count"></p>
+        </div>
+        <div id="filter-exit" class="hidden">
+          <p>Соединение, которое этот узел открывает сам. Адреса из списков не открываются. Если имя указывает на запрещённый IP, соединение тоже не открывается.</p>
+          <div class="filter-cols">
+            <div><label>Домены</label><textarea id="exit-domains" placeholder="example.com"></textarea></div>
+            <div><label>IP</label><textarea id="exit-ips" placeholder="1.2.3.4"></textarea></div>
+          </div>
+          <p><button type="button" onclick="saveFilter('exit')">Применить</button> <span id="exit-msg" class="muted"></span></p>
+          <p class="muted" id="exit-count"></p>
+        </div>
       </section>
       <section id="tab-log" class="hidden">
         <h1>Журнал</h1>
@@ -159,11 +186,52 @@ async function api(path, opt) {
   return t ? JSON.parse(t) : null;
 }
 function tab(name) {
+  if (name === "chains") name = "filter";
   localStorage.setItem("mpx-tab", name);
   document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b.dataset.tab===name));
-  ["dash","node","clients","chains","log"].forEach(n => document.getElementById("tab-"+n).classList.toggle("hidden", n!==name));
-  if (name==="dash" || name==="chains" || name==="log" || name==="clients" || name==="node") refresh();
+  ["dash","node","clients","filter","log"].forEach(n => document.getElementById("tab-"+n).classList.toggle("hidden", n!==name));
+  if (name==="dash" || name==="filter" || name==="log" || name==="clients" || name==="node") refresh();
   if (name==="clients") setTimeout(() => { Object.values(maps).forEach(m => m.map.invalidateSize()); paintClients(lastClients); }, 60);
+  if (name==="filter") filterTab(localStorage.getItem("mpx-filter") || "pass");
+}
+const filterSnap = {};
+function filterTab(name) {
+  if (name !== "exit") name = "pass";
+  localStorage.setItem("mpx-filter", name);
+  document.getElementById("filter-pass").classList.toggle("hidden", name !== "pass");
+  document.getElementById("filter-exit").classList.toggle("hidden", name !== "exit");
+  document.getElementById("filter-tab-pass").classList.toggle("on", name === "pass");
+  document.getElementById("filter-tab-exit").classList.toggle("on", name === "exit");
+}
+async function paintFilter() {
+  const f = await api("/admin/api/filter");
+  const pairs = [["pass-domains","pass_domains"],["pass-ips","pass_ips"],["exit-domains","exit_domains"],["exit-ips","exit_ips"]];
+  const focused = document.activeElement && document.activeElement.tagName === "TEXTAREA" && document.activeElement.closest("#tab-filter");
+  for (const [id, key] of pairs) {
+    const el = document.getElementById(id);
+    const v = f[key] || "";
+    if (focused && document.activeElement === el) continue;
+    if (filterSnap[id] !== undefined && el.value !== filterSnap[id] && el.value !== v) continue;
+    if (el.value !== v) el.value = v;
+    filterSnap[id] = v;
+  }
+  document.getElementById("pass-count").textContent = "С запуска узла заблокировано: " + (f.pass_blocked || 0);
+  document.getElementById("exit-count").textContent = "С запуска узла заблокировано: " + (f.exit_blocked || 0);
+}
+async function saveFilter(which) {
+  const msg = document.getElementById(which + "-msg");
+  try {
+    const r = await api("/admin/api/filter", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({
+      pass_domains: document.getElementById("pass-domains").value,
+      pass_ips: document.getElementById("pass-ips").value,
+      exit_domains: document.getElementById("exit-domains").value,
+      exit_ips: document.getElementById("exit-ips").value
+    })});
+    ["pass-domains","pass-ips","exit-domains","exit-ips"].forEach(id => { filterSnap[id] = document.getElementById(id).value; });
+    const n = which === "exit" ? r.exit_rules : r.pass_rules;
+    msg.textContent = "Применено. Правил: " + (n || 0);
+    paintFilter();
+  } catch (e) { msg.textContent = "Не удалось сохранить"; }
 }
 async function doLogin() {
   try {
@@ -466,10 +534,7 @@ async function refresh() {
     profiles.forEach(p => { const el = document.getElementById("p_"+p); if (el) el.checked = on.has(p); });
   }
   paintClients(await api("/admin/api/clients") || []);
-  const ch = await api("/admin/api/chains") || [];
-  chains.querySelector("tbody").innerHTML = `<tr><th>id</th><th>роль</th><th>профиль</th><th>дальше</th><th>прошло</th><th>скорость</th></tr>` + ch.map(c =>
-    `<tr><td title="${esc(c.id)}">${c.id.slice(0,12)}</td><td>${c.exit?"выход":"транзит"} ${c.degraded?'<span class="pill bad">деградация</span>':''}</td><td>${esc(c.profile||"")}</td><td>${esc(c.next||"—")}</td><td>${flowCell(c)}</td><td>${rateCell(c)}</td></tr>`
-  ).join("") || `<tr><td class="muted">Клиенты ещё не объявили цепочек</td></tr>`;
+  try { await paintFilter(); } catch (e) {}
   lastLog = await api("/admin/api/log") || [];
   paintLog();
 }

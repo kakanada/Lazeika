@@ -189,6 +189,13 @@ struct App {
         std::string place;
     };
     std::map<std::string, GeoFix> geo;
+    struct NetFilter {
+        std::vector<std::string> domains;
+        std::vector<std::string> ips;
+    };
+    NetFilter pass_filter, exit_filter;
+    uint64_t pass_blocked = 0;
+    uint64_t exit_blocked = 0;
     std::vector<std::string> log;
     void add_log(const std::string& m) {
         std::lock_guard<std::mutex> g(mu);
@@ -199,6 +206,134 @@ struct App {
 };
 
 App* G = nullptr;
+
+std::string lower_copy(std::string s) {
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+std::string filter_token(std::string s) {
+    if (!s.empty() && s.back() == '\r') s.pop_back();
+    s = trim(s);
+    auto hash = s.find('#');
+    if (hash != std::string::npos) s = s.substr(0, hash);
+    s = trim(s);
+    if (s.size() >= 2 && s[0] == '*' && s[1] == '.') s = s.substr(2);
+    while (!s.empty() && s.back() == '.') s.pop_back();
+    return lower_copy(s);
+}
+
+App::NetFilter parse_filter(const std::string& domains, const std::string& ips) {
+    App::NetFilter f;
+    auto take = [&](const std::string& text, std::vector<std::string>& into) {
+        std::string line;
+        std::istringstream in(text);
+        while (std::getline(in, line)) {
+            std::string t = filter_token(line);
+            if (!t.empty()) into.push_back(t);
+        }
+    };
+    take(domains, f.domains);
+    take(ips, f.ips);
+    return f;
+}
+
+bool looks_ip(const std::string& s) {
+    auto slash = s.find('/');
+    std::string addr = slash == std::string::npos ? s : s.substr(0, slash);
+    in_addr v4{};
+    in6_addr v6{};
+    return inet_pton(AF_INET, addr.c_str(), &v4) == 1 || inet_pton(AF_INET6, addr.c_str(), &v6) == 1;
+}
+
+bool ip_match(const std::string& host, const std::string& rule) {
+    auto slash = rule.find('/');
+    std::string addr = slash == std::string::npos ? rule : rule.substr(0, slash);
+    in_addr hip{}, rip{};
+    if (inet_pton(AF_INET, host.c_str(), &hip) == 1 && inet_pton(AF_INET, addr.c_str(), &rip) == 1) {
+        int bits = 32;
+        if (slash != std::string::npos) {
+            bits = std::atoi(rule.c_str() + slash + 1);
+            if (bits < 0 || bits > 32) return false;
+        }
+        uint32_t mask = bits == 0 ? 0u : (0xFFFFFFFFu << (32 - bits));
+        return (ntohl(hip.s_addr) & mask) == (ntohl(rip.s_addr) & mask);
+    }
+    in6_addr h6{}, r6{};
+    if (slash == std::string::npos && inet_pton(AF_INET6, host.c_str(), &h6) == 1 && inet_pton(AF_INET6, addr.c_str(), &r6) == 1)
+        return std::memcmp(&h6, &r6, sizeof(h6)) == 0;
+    return false;
+}
+
+bool domain_hit(const std::string& host, const std::string& rule) {
+    if (host.empty() || rule.empty()) return false;
+    if (host == rule) return true;
+    return host.size() > rule.size() && host[host.size() - rule.size() - 1] == '.' &&
+           host.compare(host.size() - rule.size(), rule.size(), rule) == 0;
+}
+
+bool host_listed(const std::string& host_raw, const App::NetFilter& f) {
+    std::string host = filter_token(host_raw);
+    if (host.empty()) return false;
+    for (const auto& d : f.domains) {
+        if (looks_ip(d)) {
+            if (ip_match(host, d)) return true;
+            continue;
+        }
+        if (domain_hit(host, d)) return true;
+    }
+    for (const auto& ip : f.ips)
+        if (ip_match(host, ip)) return true;
+    return false;
+}
+
+bool addr_listed(const std::string& ip, const App::NetFilter& f) {
+    for (const auto& d : f.domains)
+        if (looks_ip(d) && ip_match(ip, d)) return true;
+    for (const auto& x : f.ips)
+        if (ip_match(ip, x)) return true;
+    return false;
+}
+
+std::string host_of_target(const std::string& target) {
+    if (target.empty()) return {};
+    if (target.front() == '[') {
+        auto end = target.find(']');
+        if (end != std::string::npos) return target.substr(1, end - 1);
+    }
+    auto colon = target.rfind(':');
+    if (colon != std::string::npos && colon > 0) {
+        std::string port = target.substr(colon + 1);
+        bool digits = !port.empty() && std::all_of(port.begin(), port.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
+        if (digits) return target.substr(0, colon);
+    }
+    return target;
+}
+
+void reload_filters() {
+    std::string pd = G->store.get("filter_pass_domains");
+    std::string pi = G->store.get("filter_pass_ips");
+    std::string ed = G->store.get("filter_exit_domains");
+    std::string ei = G->store.get("filter_exit_ips");
+    App::NetFilter pass = parse_filter(pd, pi);
+    App::NetFilter exit = parse_filter(ed, ei);
+    std::lock_guard<std::mutex> g(G->mu);
+    G->pass_filter = std::move(pass);
+    G->exit_filter = std::move(exit);
+}
+
+bool filter_hit(const std::string& host, bool exit_side) {
+    App::NetFilter f;
+    {
+        std::lock_guard<std::mutex> g(G->mu);
+        f = exit_side ? G->exit_filter : G->pass_filter;
+    }
+    if (!host_listed(host, f)) return false;
+    std::lock_guard<std::mutex> g(G->mu);
+    if (exit_side) G->exit_blocked++;
+    else G->pass_blocked++;
+    return true;
+}
 
 void remember_cookie(const std::string& tok, const std::string&) {
     int64_t now = (int64_t)std::time(nullptr);
@@ -614,6 +749,41 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
                  ",\"allow_exit\":" + (ex ? "true" : "false") + ",\"public_port\":\"" + G->store.get("public_port", G->peer_port) + "\"}";
         return r;
     }
+    if (path == "/admin/api/filter") {
+        if (!admin_ok(headers, api_key)) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        if (method == "POST") {
+            J in = json_body();
+            auto field = [&](const char* k) { return in.str(k); };
+            std::string pd = field("pass_domains"), pi = field("pass_ips"), ed = field("exit_domains"), ei = field("exit_ips");
+            if (pd.size() > 200000 || pi.size() > 200000 || ed.size() > 200000 || ei.size() > 200000) {
+                r.status = 400; r.body = "Слишком длинный список"; r.type = "text/plain; charset=utf-8"; return r;
+            }
+            G->store.set("filter_pass_domains", pd);
+            G->store.set("filter_pass_ips", pi);
+            G->store.set("filter_exit_domains", ed);
+            G->store.set("filter_exit_ips", ei);
+            reload_filters();
+            G->add_log("Фильтр адресов обновлён");
+        }
+        std::string pd = G->store.get("filter_pass_domains");
+        std::string pi = G->store.get("filter_pass_ips");
+        std::string ed = G->store.get("filter_exit_domains");
+        std::string ei = G->store.get("filter_exit_ips");
+        uint64_t pb = 0, eb = 0;
+        int pr = 0, er = 0;
+        {
+            std::lock_guard<std::mutex> g(G->mu);
+            pb = G->pass_blocked;
+            eb = G->exit_blocked;
+            pr = (int)(G->pass_filter.domains.size() + G->pass_filter.ips.size());
+            er = (int)(G->exit_filter.domains.size() + G->exit_filter.ips.size());
+        }
+        r.body = "{\"pass_domains\":" + jstr(pd).dump() + ",\"pass_ips\":" + jstr(pi).dump() +
+                 ",\"exit_domains\":" + jstr(ed).dump() + ",\"exit_ips\":" + jstr(ei).dump() +
+                 ",\"pass_blocked\":" + std::to_string(pb) + ",\"exit_blocked\":" + std::to_string(eb) +
+                 ",\"pass_rules\":" + std::to_string(pr) + ",\"exit_rules\":" + std::to_string(er) + "}";
+        return r;
+    }
     if (path == "/admin/api/clients") {
         if (!admin_ok(headers, api_key)) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
         if (method == "POST") {
@@ -939,6 +1109,7 @@ struct H2Stream {
     std::array<uint8_t, 16> chain{};
     Bytes session;
     bool exit = false;
+    bool blocked = false;
     Bytes down_acc;
     std::unique_ptr<HopLink> link;
 };
@@ -1368,6 +1539,19 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                 }
             }
             if (!ch.exit) {
+                if (!s.blocked && f.type == kControl) {
+                    uint8_t key[32];
+                    std::memcpy(key, ch.session.data(), 32);
+                    Bytes plain = open_aead(key, f.chain.data(), 16, f.payload.data(), f.payload.size());
+                    bool jok = false;
+                    J meta = J::parse(std::string(plain.begin(), plain.end()), &jok);
+                    std::string host = jok ? host_of_target(meta.str("target")) : std::string();
+                    if (!host.empty() && filter_hit(host, false)) {
+                        s.blocked = true;
+                        G->add_log("Заблокирован проходящий адрес " + host);
+                    }
+                }
+                if (s.blocked) continue;
                 if (!s.link || !s.link->ok) open_link(s, ch);
                 if (!ch.exit && s.link && s.link->ok && s.link->post) {
                     Bytes enc;
@@ -1387,6 +1571,7 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
             }
             uint8_t key[32];
             std::memcpy(key, ch.session.data(), 32);
+            if (s.blocked) continue;
             if (f.type == kControl && s.up < 0 && ch.exit) {
                 Bytes plain = open_aead(key, f.chain.data(), 16, f.payload.data(), f.payload.size());
                 bool jok = false;
@@ -1398,10 +1583,34 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                 std::string host = target.substr(0, colon);
                 std::string port = target.substr(colon + 1);
                 if (bad_target(host)) { G->add_log("blocked " + host); continue; }
+                if (filter_hit(host, true)) {
+                    s.blocked = true;
+                    G->add_log("Заблокирован исходящий адрес " + host);
+                    continue;
+                }
                 addrinfo hints{};
                 hints.ai_socktype = SOCK_STREAM;
                 addrinfo* res = nullptr;
                 if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0) continue;
+                bool resolved_blocked = false;
+                std::string blocked_ip;
+                {
+                    App::NetFilter filt;
+                    { std::lock_guard<std::mutex> g(G->mu); filt = G->exit_filter; }
+                    for (addrinfo* p = res; p; p = p->ai_next) {
+                        char buf[64] = {};
+                        if (p->ai_family == AF_INET) inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in*>(p->ai_addr)->sin_addr, buf, sizeof(buf));
+                        else if (p->ai_family == AF_INET6) inet_ntop(AF_INET6, &reinterpret_cast<sockaddr_in6*>(p->ai_addr)->sin6_addr, buf, sizeof(buf));
+                        if (buf[0] && addr_listed(buf, filt)) { resolved_blocked = true; blocked_ip = buf; break; }
+                    }
+                }
+                if (resolved_blocked) {
+                    { std::lock_guard<std::mutex> g(G->mu); G->exit_blocked++; }
+                    s.blocked = true;
+                    freeaddrinfo(res);
+                    G->add_log("Заблокирован исходящий адрес " + host + " (" + blocked_ip + ")");
+                    continue;
+                }
                 int fd = ::socket(res->ai_family, SOCK_STREAM, 0);
                 if (fd >= 0 && ::connect(fd, res->ai_addr, res->ai_addrlen) == 0) s.up = fd;
                 else if (fd >= 0) ::close(fd);
@@ -1758,6 +1967,7 @@ int main(int argc, char** argv) {
     if (app.store.get("public_port").empty()) app.store.set("public_port", peer);
     if (app.store.get("allow_relay").empty()) app.store.set("allow_relay", "1");
     if (app.store.get("allow_exit").empty()) app.store.set("allow_exit", "1");
+    mpx::reload_filters();
     if (app.store.get("display_name").empty()) app.store.set("display_name", domain_flag.empty() ? "node" : domain_flag);
     if (app.store.get("admin_hash").empty()) {
         static const char* alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";

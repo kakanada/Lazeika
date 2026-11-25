@@ -739,15 +739,53 @@ QString regString(HKEY key, const wchar_t* name) {
     return QString::fromWCharArray(buf);
 }
 
-void restoreSystemProxy() {
+bool proxyIsOurs(const QString& server) {
+    return server.contains("127.0.0.1:1080");
+}
+
+QString currentProxyServer() {
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return {};
+    QString server = regString(key, L"ProxyServer");
+    RegCloseKey(key);
+    return server;
+}
+
+void publishProxy() {
+    InternetSetOptionW(nullptr, INTERNET_OPTION_SETTINGS_CHANGED, nullptr, 0);
+    InternetSetOptionW(nullptr, INTERNET_OPTION_REFRESH, nullptr, 0);
+}
+
+void clearIfOurProxy() {
+    if (!proxyIsOurs(currentProxyServer())) return;
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) return;
+    DWORD en = 0;
+    RegSetValueExW(key, L"ProxyEnable", 0, REG_DWORD, (BYTE*)&en, sizeof(en));
+    std::wstring empty;
+    RegSetValueExW(key, L"ProxyServer", 0, REG_SZ, (BYTE*)empty.c_str(), 2);
+    RegCloseKey(key);
+    publishProxy();
+}
+
+void restoreSystemProxy(bool removeBackup = true) {
     QFile f(proxyBackupPath());
-    if (!f.open(QIODevice::ReadOnly)) return;
+    if (!f.open(QIODevice::ReadOnly)) {
+        clearIfOurProxy();
+        return;
+    }
     QString enable, server, over, autoconfig;
     for (const QString& line : QString::fromUtf8(f.readAll()).split('\n')) {
         if (line.startsWith("enable=")) enable = line.mid(7).trimmed();
         else if (line.startsWith("server=")) server = line.mid(7);
         else if (line.startsWith("override=")) over = line.mid(9);
         else if (line.startsWith("autoconfig=")) autoconfig = line.mid(11);
+    }
+    f.close();
+    if (proxyIsOurs(server)) {
+        clearIfOurProxy();
+        if (removeBackup) QFile::remove(proxyBackupPath());
+        return;
     }
     HKEY key;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) return;
@@ -758,10 +796,8 @@ void restoreSystemProxy() {
     RegSetValueExW(key, L"ProxyOverride", 0, REG_SZ, (BYTE*)wo.c_str(), DWORD((wo.size() + 1) * 2));
     RegSetValueExW(key, L"AutoConfigURL", 0, REG_SZ, (BYTE*)wa.c_str(), DWORD((wa.size() + 1) * 2));
     RegCloseKey(key);
-    InternetSetOptionW(nullptr, INTERNET_OPTION_SETTINGS_CHANGED, nullptr, 0);
-    InternetSetOptionW(nullptr, INTERNET_OPTION_REFRESH, nullptr, 0);
-    f.close();
-    QFile::remove(proxyBackupPath());
+    publishProxy();
+    if (removeBackup) QFile::remove(proxyBackupPath());
 }
 
 void noteNetworkChange() {
@@ -802,9 +838,17 @@ void watchNetwork() {
 #endif
 }
 
+void ensureProxyGuard() {
+    static bool guard = false;
+    if (guard) return;
+    guard = true;
+    QProcess::startDetached(QCoreApplication::applicationFilePath(), {"--proxy-guard", QString::number(GetCurrentProcessId())});
+}
+
 void installCaptureProxy() {
     QDir().mkpath(dataDir());
     QFile::remove(dataDir() + "/route.pac");
+    QString savedOverride;
     if (!QFile::exists(proxyBackupPath())) {
         HKEY key;
         if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
@@ -814,9 +858,20 @@ void installCaptureProxy() {
             QString over = regString(key, L"ProxyOverride");
             QString autoUrl = regString(key, L"AutoConfigURL");
             RegCloseKey(key);
+            if (proxyIsOurs(server)) {
+                en = 0;
+                server.clear();
+            }
+            savedOverride = over;
             QFile bak(proxyBackupPath());
             if (bak.open(QIODevice::WriteOnly | QIODevice::Truncate))
                 bak.write(QString("enable=%1\nserver=%2\noverride=%3\nautoconfig=%4\n").arg(en).arg(server, over, autoUrl).toUtf8());
+        }
+    } else {
+        QFile bak(proxyBackupPath());
+        if (bak.open(QIODevice::ReadOnly)) {
+            for (const QString& line : QString::fromUtf8(bak.readAll()).split('\n'))
+                if (line.startsWith("override=")) savedOverride = line.mid(9);
         }
     }
     HKEY key;
@@ -825,7 +880,9 @@ void installCaptureProxy() {
     RegSetValueExW(key, L"ProxyEnable", 0, REG_DWORD, (BYTE*)&en, sizeof(en));
     std::wstring proxy = L"127.0.0.1:1080";
     RegSetValueExW(key, L"ProxyServer", 0, REG_SZ, (BYTE*)proxy.c_str(), DWORD((proxy.size() + 1) * 2));
-    QStringList skip = {"<local>", "localhost", "127.0.0.1"};
+    QStringList skip = savedOverride.split(';', Qt::SkipEmptyParts);
+    for (const QString& base : {QString("<local>"), QString("localhost"), QString("127.0.0.1")})
+        if (!skip.contains(base)) skip << base;
     {
         std::lock_guard<std::mutex> g(S->mu);
         for (const auto& s : S->servers)
@@ -842,13 +899,13 @@ void installCaptureProxy() {
     std::wstring empty;
     RegSetValueExW(key, L"AutoConfigURL", 0, REG_SZ, (BYTE*)empty.c_str(), 2);
     RegCloseKey(key);
-    InternetSetOptionW(nullptr, INTERNET_OPTION_SETTINGS_CHANGED, nullptr, 0);
-    InternetSetOptionW(nullptr, INTERNET_OPTION_REFRESH, nullptr, 0);
-    static bool guard = false;
-    if (!guard) {
-        guard = true;
-        QProcess::startDetached(QCoreApplication::applicationFilePath(), {"--proxy-guard", QString::number(GetCurrentProcessId())});
-    }
+    publishProxy();
+    ensureProxyGuard();
+}
+
+void releaseCaptureProxy() {
+    restoreSystemProxy(true);
+    clearIfOurProxy();
 }
 
 void undoFirefoxOverride() {
@@ -876,8 +933,26 @@ int proxyGuard(unsigned long pid) {
     wchar_t appdata[MAX_PATH];
     if (!GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH)) return 0;
     std::wstring path = std::wstring(appdata) + L"\\myproxy\\proxy-backup.txt";
+    auto clearOurs = [] {
+        HKEY key;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key) != ERROR_SUCCESS) return;
+        wchar_t buf[512] = {};
+        DWORD n = sizeof(buf), typ = 0;
+        QString server;
+        if (RegQueryValueExW(key, L"ProxyServer", nullptr, &typ, (BYTE*)buf, &n) == ERROR_SUCCESS && typ == REG_SZ)
+            server = QString::fromWCharArray(buf);
+        if (server.contains("127.0.0.1:1080")) {
+            DWORD off = 0;
+            RegSetValueExW(key, L"ProxyEnable", 0, REG_DWORD, (BYTE*)&off, sizeof(off));
+            std::wstring empty;
+            RegSetValueExW(key, L"ProxyServer", 0, REG_SZ, (BYTE*)empty.c_str(), 2);
+            InternetSetOptionW(nullptr, INTERNET_OPTION_SETTINGS_CHANGED, nullptr, 0);
+            InternetSetOptionW(nullptr, INTERNET_OPTION_REFRESH, nullptr, 0);
+        }
+        RegCloseKey(key);
+    };
     HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return 0;
+    if (f == INVALID_HANDLE_VALUE) { clearOurs(); return 0; }
     char buf[4096] = {};
     DWORD got = 0;
     ReadFile(f, buf, sizeof(buf) - 1, &got, nullptr);
@@ -902,6 +977,17 @@ int proxyGuard(unsigned long pid) {
     RegCloseKey(key);
     InternetSetOptionW(nullptr, INTERNET_OPTION_SETTINGS_CHANGED, nullptr, 0);
     InternetSetOptionW(nullptr, INTERNET_OPTION_REFRESH, nullptr, 0);
+    if (field("server=").contains("127.0.0.1:1080")) {
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+            DWORD off = 0;
+            RegSetValueExW(key, L"ProxyEnable", 0, REG_DWORD, (BYTE*)&off, sizeof(off));
+            std::wstring empty;
+            RegSetValueExW(key, L"ProxyServer", 0, REG_SZ, (BYTE*)empty.c_str(), 2);
+            RegCloseKey(key);
+            InternetSetOptionW(nullptr, INTERNET_OPTION_SETTINGS_CHANGED, nullptr, 0);
+            InternetSetOptionW(nullptr, INTERNET_OPTION_REFRESH, nullptr, 0);
+        }
+    }
     DeleteFileW(path.c_str());
     return 0;
 }
@@ -1110,6 +1196,10 @@ public:
         if (method == "POST" && route == "/v1/connect") {
             bool on = !QString::fromUtf8(body).contains("false");
             { std::lock_guard<std::mutex> g(S->mu); S->enabled = on; S->announce_now = on; if (on) S->fast_retry = true; if (!on) S->status = "выключено"; }
+#ifdef _WIN32
+            if (on) installCaptureProxy();
+            else releaseCaptureProxy();
+#endif
             finishJson(200, "{\"ok\":true}");
             return;
         }
@@ -1215,9 +1305,11 @@ public:
         int wantUid = -1;
         int fallbackUid = -1;
         QString routeName, routeId, routeVia;
+        bool sessionOn = false;
         {
             std::lock_guard<std::mutex> g(S->mu);
-            for (const auto& c : S->chains) {
+            sessionOn = S->enabled;
+            if (sessionOn) for (const auto& c : S->chains) {
                 if (!c.enabled) continue;
                 if (c.fallback) { if (fallbackUid < 0) fallbackUid = c.uid; continue; }
                 if (ruleMatches(c.entry, proc, hostOnly)) { wantUid = c.uid; routeName = c.name; routeId = c.id_hex; routeVia = c.hops.empty() ? QString() : c.hops[0].domain; break; }
@@ -1228,10 +1320,11 @@ public:
                     if (c.uid == wantUid) { routeName = c.name; routeId = c.id_hex; routeVia = c.hops.empty() ? QString() : c.hops[0].domain; }
             }
         }
-        bool matched = wantUid >= 0;
+        bool matched = sessionOn && wantUid >= 0;
         logm(QString("route proc=%1 target=%2 -> %3 chain=%4 via=%5").arg(proc.isEmpty() ? QString("-") : proc, target, matched ? routeName : QString("direct"), matched ? routeId.left(16) : QString("-"), matched ? routeVia : QString("-")));
         if (!matched) {
             QTcpSocket up;
+            up.setProxy(QNetworkProxy::NoProxy);
             up.connectToHost(hostOnly, target.mid(colon + 1).toUShort());
             if (!up.waitForConnected(8000)) { local->disconnectFromHost(); return; }
             if (!pending.isEmpty()) up.write(pending);
@@ -1999,10 +2092,12 @@ public:
         startLocalApi();
         startProxy();
 #ifdef _WIN32
-        installCaptureProxy();
+        ensureProxyGuard();
+        if (S->enabled) installCaptureProxy();
+        else if (proxyIsOurs(currentProxyServer())) releaseCaptureProxy();
         undoFirefoxOverride();
         watchNetwork();
-        connect(qApp, &QApplication::aboutToQuit, this, [] { restoreSystemProxy(); });
+        connect(qApp, &QApplication::aboutToQuit, this, [] { releaseCaptureProxy(); });
 #endif
         if (QNetworkInformation::loadDefaultBackend()) {
             if (auto* net = QNetworkInformation::instance())
@@ -2031,6 +2126,10 @@ public:
         }
         if (actPower) actPower->setText(on ? "Отключить" : "Подключить");
         connectBtn->setText(on ? "Отключить" : "Подключить");
+#ifdef _WIN32
+        if (on) installCaptureProxy();
+        else releaseCaptureProxy();
+#endif
     }
 
     void setupTray() {

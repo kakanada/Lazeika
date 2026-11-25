@@ -150,7 +150,7 @@ struct ChainCfg {
     Face face = Face::Off;
     QString phase = "не подключена";
     std::chrono::steady_clock::time_point face_since{};
-    QString status = "не объявлена";
+    QString status = "Не объявлена";
     mpx::Bytes session;
 };
 
@@ -177,7 +177,7 @@ struct State {
     bool announce_now = false;
     bool fast_retry = false;
     bool enabled = false;
-    QString status = "выключено";
+    QString status = "Выключено";
     QStringList log;
 };
 
@@ -513,7 +513,7 @@ void publish_hop_ips(std::vector<ChainCfg>& chains) {
 }
 
 bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const QString& peer, bool insecure, bool bypass_global, int reannounce_sec) {
-    if (c.hops.empty()) { c.status = "нет звеньев"; logm(c.name + ": нет звеньев, объявление пропущено"); return false; }
+    if (c.hops.empty()) { c.status = "Нет звеньев"; logm("«" + c.name + "»: нет звеньев, подключение пропущено."); return false; }
     std::vector<int> old_picks;
     for (auto& h : c.hops) {
         h.sync();
@@ -532,7 +532,7 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
             QString beforeDom = h.domain;
             h.advance();
             if (h.pick != before)
-                logm(QString("strategy %1 звено %2 -> %3 (вариант %4/%5), держу %6 с").arg(c.name, beforeDom, h.domain).arg(h.pick + 1).arg(h.choices.size()).arg(reannounce_sec));
+                logm(QString("«%1»: сервер %2 сменился на %3. Следующая смена через %4 с.").arg(c.name, beforeDom, h.domain).arg(reannounce_sec));
         }
         c.last_advance = now;
     }
@@ -563,12 +563,12 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
             srv = &s;
             break;
         }
-        if (!srv) { markPhase(c, old_ready ? Face::Stale : Face::Off, old_ready ? "меняет цепочку" : "ошибка подключения"); c.status = "сервер звена не добавлен"; return false; }
+        if (!srv) { markPhase(c, old_ready ? Face::Stale : Face::Off, old_ready ? "меняет цепочку" : "ошибка подключения"); c.status = "Сервер звена не добавлен"; return false; }
         uint8_t sec[32];
-        if (!mpx::decode_key(srv->key.toStdString(), sec)) { markPhase(c, old_ready ? Face::Stale : Face::Off, old_ready ? "меняет цепочку" : "ошибка подключения"); c.status = "плохой ключ"; return false; }
+        if (!mpx::decode_key(srv->key.toStdString(), sec)) { markPhase(c, old_ready ? Face::Stale : Face::Off, old_ready ? "меняет цепочку" : "ошибка подключения"); c.status = "Ключ сервера не подошёл"; return false; }
         QString domain = hop.domain;
         if (domain.isEmpty() && !srv->domains.isEmpty()) domain = srv->domains.first();
-        if (domain.isEmpty()) { markPhase(c, old_ready ? Face::Stale : Face::Off, old_ready ? "меняет цепочку" : "ошибка подключения"); c.status = "не выбран домен"; return false; }
+        if (domain.isEmpty()) { markPhase(c, old_ready ? Face::Stale : Face::Off, old_ready ? "меняет цепочку" : "ошибка подключения"); c.status = "Не выбран адрес сервера"; return false; }
         if (index == 0) {
             first = *srv;
             first_domain = domain;
@@ -620,12 +620,12 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
             c.hops[i].sync();
             if (!old_ready && c.hops[i].choices.size() > 1) {
                 c.hops[i].advance();
-                logm(QString("strategy %1 после ошибки следующий вариант %2").arg(c.name, c.hops[i].domain));
+                logm(QString("«%1»: не удалось подключиться, выбран сервер %2.").arg(c.name, c.hops[i].domain));
             }
         }
         markPhase(c, old_ready ? Face::Stale : Face::Off, old_ready ? "меняет цепочку" : "ошибка подключения");
         c.status = old_ready ? "держу прежнюю: " + why : why;
-        logm(QString("announce FAIL %1 id=%2: %3").arg(c.name, c.id_hex.left(16), why));
+        logm(QString("«%1» не подключилась: %2").arg(c.name, why));
         {
             std::lock_guard<std::mutex> g(S->mu);
             S->fast_retry = true;
@@ -633,10 +633,10 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
         return false;
     };
     mpx::QtPipe pipe;
-    if (!pipe.connect_host(first_domain, first_port.toUShort(), insecure)) return fail(pipe.error().isEmpty() ? "нет связи с первым звеном" : pipe.error());
+    if (!pipe.connect_host(first_domain, first_port.toUShort(), insecure)) return fail("Нет связи с первым сервером");
     mpx::H2Post post(&pipe);
-    if (!post.open(first_domain.toStdString(), face_path, face_type)) return fail("первый узел не принял объявление");
-    if (!post.write(req.data(), req.size())) return fail("обрыв записи");
+    if (!post.open(first_domain.toStdString(), face_path, face_type)) return fail("Сервер не принял цепочку");
+    if (!post.write(req.data(), req.size())) return fail("Связь оборвалась");
     mpx::Bytes resp;
     uint8_t buf[4096];
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
@@ -646,22 +646,22 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
         if (n < 0) break;
     }
     mpx::Frame ackf;
-    if (!mpx::take_frame(resp, ackf)) return fail("нет ответа цепочки");
+    if (!mpx::take_frame(resp, ackf)) return fail("Сервер не ответил");
     bool ok = false;
     mpx::J ack = mpx::J::parse(std::string(ackf.payload.begin(), ackf.payload.end()), &ok);
-    if (!ok) return fail("битый ответ");
+    if (!ok) return fail("Ответ сервера не разобран");
     if (!ack.str("error").empty()) return fail(QString::fromStdString(ack.str("error")));
     uint8_t sec[32];
-    if (!mpx::decode_key(first.key.toStdString(), sec)) return fail("плохой ключ");
+    if (!mpx::decode_key(first.key.toStdString(), sec)) return fail("Ключ сервера не подошёл");
     mpx::Bytes raw = mpx::b64_decode(ack.str("session"));
     mpx::Bytes sk = mpx::hkdf_sha3(sec, 32, "sess:" + mpx::hex_encode(c.live.data(), 16));
     uint8_t k[32];
     std::memcpy(k, sk.data(), 32);
     mpx::Bytes sess = mpx::open_aead(k, c.live.data(), 16, raw.data(), raw.size());
-    if (sess.size() != 32) return fail("сессионный ключ");
+    if (sess.size() != 32) return fail("Не удалось получить ключ соединения");
     c.session = sess;
     c.degraded = ack.flag("degraded");
-    logm(QString("announce OK %1 id=%2 маскировка=%3 домен=%4%5").arg(c.name, c.id_hex, QString::fromStdString(face), first_domain, rotate ? QString(", проба трафика") : QString("")));
+    logm(QString("«%1» объявлена через %2.").arg(c.name, first_domain));
     if (rotate) {
         mpx::QtPipe probePipe;
         mpx::H2Post probe(&probePipe);
@@ -680,9 +680,9 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
             uint8_t pbuf[512];
             int pn = probe.read_some(pbuf, sizeof(pbuf), 1500);
             if (pn < 0) probeOk = false;
-            logm(QString("probe %1 id=%2 result=%3 read=%4").arg(c.name, c.id_hex.left(16), probeOk ? "pass" : "fail").arg(pn));
-        } else logm(QString("probe %1 не открылся").arg(c.name));
-        if (!probeOk) return fail("проба новой цепочки не прошла, трафик остаётся на прежней");
+            logm(QString("Проверка «%1» %2.").arg(c.name, probeOk ? "прошла" : "не прошла"));
+        } else logm(QString("Проверка «%1» не началась.").arg(c.name));
+        if (!probeOk) return fail("Новая цепочка не прошла проверку, трафик остаётся на прежней");
     }
     if (!c.hops.empty()) {
         QString ip = pipe.peer_ip();
@@ -699,8 +699,8 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
     c.applied_gen = c.force_gen;
     markPhase(c, Face::Live, "работает");
     c.prev_hex.clear();
-    c.status = c.degraded ? "деградирована" : "готова";
-    logm(QString("switch %1 traffic id=%2 status=%3").arg(c.name, c.id_hex, c.status));
+    c.status = c.degraded ? "Деградирована" : "Готова";
+    logm(QString("«%1» %2.").arg(c.name, c.status == "Готова" ? "работает" : c.status));
     return true;
 }
 
@@ -724,7 +724,7 @@ void announce_all() {
     if (!on) return;
     if (chains.empty()) {
         std::lock_guard<std::mutex> g(S->mu);
-        S->status = "соберите цепочку";
+        S->status = "Соберите цепочку";
         return;
     }
     bool stuck = false;
@@ -736,10 +736,10 @@ void announce_all() {
                 if (dst.uid == c.uid) {
                     if (!c.ready) {
                         markPhase(dst, Face::Init, "ожидает инициализации");
-                        dst.status = "инициализация";
+                        dst.status = "Запуск";
                     } else {
                         markPhase(dst, Face::Stale, "меняет цепочку");
-                        dst.status = "пересоздание";
+                        dst.status = "Пересоздание";
                     }
                 }
         }
@@ -772,9 +772,9 @@ void announce_all() {
         if (src.degraded) deg = true;
         if (!src.ready) bad = true;
     }
-    if (any && deg) S->status = "деградирована";
+    if (any && deg) S->status = "Деградирована";
     else if (any) S->status = "Цепочка готова";
-    else if (bad) S->status = "ошибка";
+    else if (bad) S->status = "Ошибка";
 }
 
 class AnnThread : public QThread {
@@ -896,7 +896,7 @@ void noteNetworkChange() {
         S->announce_now = true;
         S->fast_retry = true;
     }
-    logm("сеть изменилась, поднимаю соединения заново");
+    logm("Сеть изменилась, восстанавливаю соединения.");
 }
 
 void watchNetwork() {
@@ -1157,12 +1157,12 @@ int importLoose(const QString& text, QString& why) {
         if (info.id.isEmpty() || info.key.isEmpty()) return;
         upsert_server(info);
         n++;
-        logm("сервер добавлен: " + info.title());
+        logm("Добавлен сервер " + info.title() + ".");
     };
     if (t.startsWith("{") || t.startsWith("[")) {
         bool ok = false;
         mpx::J j = mpx::J::parse(t.toStdString(), &ok);
-        if (!ok) { why = "Не разобран JSON"; return 0; }
+        if (!ok) { why = "Текст не распознан"; return 0; }
         if (j.type == mpx::J::ARR) {
             for (auto& s : j.a) take(info_from_json(s));
         } else if (const mpx::J* arr = j.get("servers")) {
@@ -1170,7 +1170,7 @@ int importLoose(const QString& text, QString& why) {
         } else {
             take(info_from_json(j));
         }
-        if (!n) { why = "В тексте нет ключа слота"; return 0; }
+        if (!n) { why = "В тексте нет ключа сервера"; return 0; }
     } else {
         QStringList chunks;
         if (t.contains("mpx-slot-v1")) {
@@ -1194,10 +1194,10 @@ public:
         QString key = clientApiKey();
         QTcpServer srv;
         if (!srv.listen(QHostAddress::LocalHost, 19080)) {
-            logm("локальный api не слушает: " + srv.errorString());
+            logm("Не удалось открыть страницу приложения: " + srv.errorString());
             return;
         }
-        logm("веб-панель http://127.0.0.1:19080/");
+        logm("Страница приложения: http://127.0.0.1:19080/");
         while (!isInterruptionRequested()) {
             if (!srv.waitForNewConnection(200)) continue;
             while (srv.hasPendingConnections()) serve(srv.nextPendingConnection(), key);
@@ -1272,7 +1272,7 @@ public:
         }
         if (method == "POST" && route == "/v1/connect") {
             bool on = !QString::fromUtf8(body).contains("false");
-            { std::lock_guard<std::mutex> g(S->mu); S->enabled = on; S->announce_now = on; if (on) S->fast_retry = true; if (!on) S->status = "выключено"; }
+            { std::lock_guard<std::mutex> g(S->mu); S->enabled = on; S->announce_now = on; if (on) S->fast_retry = true; if (!on) S->status = "Выключено"; }
 #ifdef _WIN32
             if (on) installCaptureProxy();
             else releaseCaptureProxy();
@@ -1379,6 +1379,7 @@ public:
         int colon = target.lastIndexOf(':');
         if (colon > 0) hostOnly = target.left(colon);
         QString proc = clientProcessName(local);
+        Q_UNUSED(proc);
         int wantUid = -1;
         int fallbackUid = -1;
         QString routeName, routeId, routeVia;
@@ -1398,7 +1399,7 @@ public:
             }
         }
         bool matched = sessionOn && wantUid >= 0;
-        logm(QString("route proc=%1 target=%2 -> %3 chain=%4 via=%5").arg(proc.isEmpty() ? QString("-") : proc, target, matched ? routeName : QString("direct"), matched ? routeId.left(16) : QString("-"), matched ? routeVia : QString("-")));
+        logm(matched ? QString("%1 идёт через «%2».").arg(target, routeName) : QString("%1 идёт напрямую.").arg(target));
         if (!matched) {
             QTcpSocket up;
             up.setProxy(QNetworkProxy::NoProxy);
@@ -1451,7 +1452,7 @@ public:
         if (!found) {
             local->write("HTTP/1.1 502 Chain down\r\nContent-Length: 0\r\n\r\n");
             local->disconnectFromHost();
-            logm("прокси: цепочка ещё не готова для " + target);
+            logm(target + " пока не открывается: цепочка не готова.");
             return;
         }
         QString domain = srv.domains.isEmpty() ? QString() : srv.domains.first();
@@ -1460,7 +1461,7 @@ public:
         if (!pipe.connect_host(domain, port.toUShort(), insecure)) {
             local->write("HTTP/1.1 502 Upstream\r\nContent-Length: 0\r\n\r\n");
             local->disconnectFromHost();
-            logm("прокси: нет связи с " + domain);
+            logm("Нет связи с сервером " + domain + ".");
             return;
         }
         QString via = pipe.peer_ip();
@@ -1475,7 +1476,7 @@ public:
         mpx::H2Post post(&pipe);
         if (!post.open(domain.toStdString(), "/api/v1/sync", "application/json")) {
             local->disconnectFromHost();
-            logm("прокси: узел не принял поток");
+            logm("Сервер не принял соединение.");
             return;
         }
         uint8_t key[32];
@@ -1513,7 +1514,7 @@ public:
             if (local->state() == QAbstractSocket::UnconnectedState) break;
         }
         local->disconnectFromHost();
-        logm("прокси закрыл " + target);
+        logm("Соединение с " + target + " закрыто.");
     }
 };
 
@@ -1522,10 +1523,10 @@ public:
     void run() override {
         QTcpServer srv;
         if (!srv.listen(QHostAddress::LocalHost, 1080)) {
-            logm("прокси не слушает 1080: " + srv.errorString());
+            logm("Не удалось включить подключение: " + srv.errorString());
             return;
         }
-        logm("локальный прокси 127.0.0.1:1080, правила берутся из входа цепочек");
+        logm("Подключение готово. Сайты из правил цепочек пойдут через них.");
         while (!isInterruptionRequested()) {
             if (!srv.waitForNewConnection(200)) continue;
             while (srv.hasPendingConnections()) {
@@ -1611,7 +1612,7 @@ public:
                 if (useful) {
                     geo_.insert(ip, {lat, lon});
                     failed_.remove(ip);
-                    logm(QString("geo %1 -> %2, %3").arg(ip).arg(lat, 0, 'f', 4).arg(lon, 0, 'f', 4));
+                    logm(QString("Место сервера %1 определено.").arg(ip));
                     auto city = [&](const char* key) {
                         int p = body.indexOf(key);
                         if (p < 0) return QString();
@@ -1626,7 +1627,7 @@ public:
                     if (!country.isEmpty()) place = place.isEmpty() ? country : place + ", " + country;
                     if (!place.isEmpty()) places_.insert(ip, place);
                 } else if (api != "ipapi" && !geo_.contains(ip)) {
-                    logm(QString("geo who fail %1 err=%2 head=%3").arg(ip, reply->errorString(), QString::fromUtf8(body.left(140))));
+                    logm(QString("Не удалось сразу определить место сервера %1.").arg(ip));
                     pending_.insert(ip);
                     QNetworkRequest req(QUrl("http://ip-api.com/json/" + ip + "?fields=status,lat,lon,city,country,query"));
                     req.setHeader(QNetworkRequest::UserAgentHeader, "myproxy");
@@ -1637,7 +1638,7 @@ public:
                     return;
                 } else {
                     failed_.insert(ip);
-                    logm(QString("geo fail %1 api=%2 err=%3").arg(ip, api, reply->errorString()));
+                    logm(QString("Место сервера %1 не определилось.").arg(ip));
                 }
                 rebuild();
                 return;
@@ -1656,8 +1657,8 @@ public:
                 requestTile(tile, "carto");
                 return;
             } else {
-                tileNote_ = "Подложка недоступна: " + reply->errorString();
-                logm("карта " + tile + " " + reply->errorString());
+                tileNote_ = "Карта сейчас недоступна.";
+                logm("Карта не загрузилась.");
             }
             update();
         });
@@ -1684,7 +1685,7 @@ public:
                 auto* reply = net_.get(req);
                 reply->setProperty("geo", t.first);
                 reply->setProperty("api", "who");
-                logm("geo запрос " + t.first);
+                logm("Определяю место сервера " + t.first + ".");
             }
         rebuild();
     }
@@ -2080,7 +2081,7 @@ public:
         auto* titles = new QVBoxLayout;
         auto* brand = new QLabel("Заебал ТСПУ");
         brand->setObjectName("brand");
-        brand->setToolTip("Серверы добавляются в список слева. В цепочку они попадают только когда вы сами ставите звено. Локальная страница: http://127.0.0.1:19080/");
+        brand->setToolTip("Серверы слева, цепочки справа. Сервер попадает в цепочку только когда вы сами добавляете звено.");
         titles->addWidget(brand);
         top->addLayout(titles, 0);
         auto makeMenu = [&](const QString& kind, const QString& tip) {
@@ -2117,7 +2118,7 @@ public:
         auto* statusLay = new QVBoxLayout(statusCard);
         statusLay->setContentsMargins(10, 8, 10, 8);
         statusLay->setSpacing(2);
-        state = new QLabel("выключено");
+        state = new QLabel("Выключено");
         state->setObjectName("statusIdle");
         serverLine = new QLabel("Серверы слева, цепочки справа.");
         serverLine->setObjectName("muted");
@@ -2134,7 +2135,7 @@ public:
         serverLay->setSpacing(6);
         auto* serverTitle = new QLabel("Серверы");
         serverTitle->setObjectName("cardTitle");
-        serverTitle->setToolTip("Узлы, из которых собираются звенья. Правый щелчок добавляет или удаляет сервер. Сам по себе список цепочку не меняет.");
+        serverTitle->setToolTip("Серверы, из которых собираются звенья. Правый щелчок добавляет или удаляет сервер. Список сам по себе цепочку не меняет.");
         servers = new QTableWidget(0, 4);
         servers->setObjectName("servers");
         servers->setAttribute(Qt::WA_StyledBackground, true);
@@ -2157,9 +2158,9 @@ public:
         servers->setIconSize(QSize(28, 20));
         servers->setContextMenuPolicy(Qt::CustomContextMenu);
         servers->setToolTip("Правый щелчок: добавить сервер из буфера, файла или текста, либо удалить выделенный.");
-        if (auto* flagHead = servers->horizontalHeaderItem(0)) flagHead->setToolTip("Страна, где зарегистрирован IP сервера");
-        if (auto* stateHead = servers->horizontalHeaderItem(2)) stateHead->setToolTip("Зелёный — узел ответил, красный — нет ответа");
-        if (auto* pingHead = servers->horizontalHeaderItem(3)) pingHead->setToolTip("Время установки TCP-соединения. Обновляется раз в 10 секунд");
+        if (auto* flagHead = servers->horizontalHeaderItem(0)) flagHead->setToolTip("Страна, где находится сервер");
+        if (auto* stateHead = servers->horizontalHeaderItem(2)) stateHead->setToolTip("Зелёный — сервер отвечает, красный — нет ответа");
+        if (auto* pingHead = servers->horizontalHeaderItem(3)) pingHead->setToolTip("Проверка связи раз в 10 секунд");
         serverLay->addWidget(serverTitle);
         serverLay->addWidget(servers, 1);
         left->addWidget(serverCard, 1);
@@ -2174,11 +2175,11 @@ public:
         chainTitle->setObjectName("cardTitle");
         auto* addChain = new QPushButton("Новая цепочка");
         addChain->setObjectName("ghost");
-        addChain->setToolTip("Добавить пустую цепочку. Серверы в неё попадают только когда вы сами добавляете звенья.");
+        addChain->setToolTip("Добавить пустую цепочку. Серверы появятся в ней, когда вы сами добавите звенья.");
         chainHead->addWidget(chainTitle);
         chainHead->addStretch(1);
         chainHead->addWidget(addChain);
-        chainTitle->setToolTip("Цепочки одна под другой. Внутри ход слева направо. Верхняя проверяется первой. Двойной щелчок по звену открывает настройки.");
+        chainTitle->setToolTip("Цепочки идут сверху вниз. Внутри ход слева направо. Верхняя проверяется первой. Двойной щелчок по звену открывает настройки.");
         auto* scroll = new QScrollArea;
         scroll->setWidgetResizable(true);
         scroll->setFrameShape(QFrame::NoFrame);
@@ -2205,17 +2206,17 @@ public:
         reann->setSuffix(" с");
         bypassGlobal = new QCheckBox("Разрешить обход");
         bypassGlobal->setChecked(true);
-        bypassGlobal->setToolTip("Если сервер в звене не отвечает, клиент может пропустить его и выйти раньше, в пределах лимитов этого звена.");
-        optLay->addWidget(new QLabel("Порт узлов"));
+        bypassGlobal->setToolTip("Если сервер в звене не отвечает, соединение пойдёт через следующий, в заданных пределах.");
+        optLay->addWidget(new QLabel("Порт сервера"));
         optLay->addWidget(peer);
         optLay->addSpacing(12);
-        optLay->addWidget(new QLabel("Переобъявление"));
+        optLay->addWidget(new QLabel("Смена сервера"));
         optLay->addWidget(reann);
         optLay->addSpacing(12);
         optLay->addWidget(bypassGlobal);
         optLay->addStretch(1);
-        peer->setToolTip("Порт, на котором узлы принимают клиента, если в ключе порт не указан.");
-        reann->setToolTip("Как часто заново объявлять цепочку. Если в звене несколько серверов, каждый раз берётся следующий.");
+        peer->setToolTip("Порт сервера, если он не указан в ключе.");
+        reann->setToolTip("Как часто переключаться на следующий сервер в звене, если их несколько.");
         lay->addWidget(opt);
 
         auto* logCard = card();
@@ -2241,7 +2242,7 @@ public:
         mapDlg->setAttribute(Qt::WA_StyledBackground, true);
         auto* mapLay = new QVBoxLayout(mapDlg);
         mapLay->setContentsMargins(10, 8, 10, 8);
-        auto* mapHint = new QLabel("Конечные серверы текущих цепочек. Точка — место регистрации IP. Карту можно двигать и масштабировать колесом.");
+        auto* mapHint = new QLabel("Конечные серверы текущих цепочек. Точка показывает, где зарегистрирован адрес сервера. Карту можно двигать и масштабировать колесом.");
         mapHint->setObjectName("muted");
         mapHint->setWordWrap(true);
         serverMap = new ServerMap;
@@ -2310,7 +2311,7 @@ public:
             on = S->enabled;
             S->announce_now = on;
             if (!on) {
-                S->status = "выключено";
+                S->status = "Выключено";
                 for (auto& c : S->chains) markPhase(c, Face::Off, "не подключена");
             } else {
                 for (auto& c : S->chains)
@@ -2537,12 +2538,12 @@ public:
         auto* st = new QTableWidgetItem;
         int kind = live.ping >= 0 ? 1 : live.ping == -2 ? 2 : 0;
         st->setIcon(QIcon(dotIcon(kind == 1 ? QColor("#3cba6e") : kind == 2 ? QColor("#e06c6c") : QColor("#8b93a3"))));
-        st->setToolTip(kind == 1 ? "отвечает" : kind == 2 ? "не отвечает" : "проверяю");
+        st->setToolTip(kind == 1 ? "Отвечает" : kind == 2 ? "Не отвечает" : "Проверяю");
         st->setTextAlignment(Qt::AlignCenter);
         mark(st);
         auto* ping = new QTableWidgetItem(live.ping >= 0 ? QString::number(live.ping) + " мс" : live.ping == -2 ? QString("нет") : QString("—"));
         ping->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        ping->setToolTip("Обновляется раз в 10 секунд");
+        ping->setToolTip("Проверка связи раз в 10 секунд");
         mark(ping);
         servers->setItem(row, 0, flag);
         servers->setItem(row, 1, name);
@@ -2562,7 +2563,7 @@ public:
         int kind = live.ping >= 0 ? 1 : live.ping == -2 ? 2 : 0;
         if (auto* st = servers->item(row, 2)) {
             st->setIcon(QIcon(dotIcon(kind == 1 ? QColor("#3cba6e") : kind == 2 ? QColor("#e06c6c") : QColor("#8b93a3"))));
-            st->setToolTip(kind == 1 ? "отвечает" : kind == 2 ? "не отвечает" : "проверяю");
+            st->setToolTip(kind == 1 ? "Отвечает" : kind == 2 ? "Не отвечает" : "Проверяю");
         }
         if (auto* ping = servers->item(row, 3))
             ping->setText(live.ping >= 0 ? QString::number(live.ping) + " мс" : live.ping == -2 ? QString("нет") : QString("—"));
@@ -2607,7 +2608,7 @@ public:
     }
 
     void addFromFile() {
-        QString path = QFileDialog::getOpenFileName(this, "Конфигурация сервера", QString(), "Текст и JSON (*.txt *.json);;Все файлы (*.*)");
+        QString path = QFileDialog::getOpenFileName(this, "Ключ сервера", QString(), "Ключи (*.txt *.json);;Все файлы (*.*)");
         if (path.isEmpty()) return;
         QFile f(path);
         if (!f.open(QIODevice::ReadOnly)) {
@@ -2627,12 +2628,12 @@ public:
         dlg.setAttribute(Qt::WA_StyledBackground, true);
         dlg.setStyleSheet(styleSheet());
         auto* lay = new QVBoxLayout(&dlg);
-        auto* hint = new QLabel("Вставьте ключ mpx-slot-v1 или JSON, который отдаёт портал узла.");
+        auto* hint = new QLabel("Вставьте ключ сервера из кабинета на сайте.");
         hint->setObjectName("muted");
         hint->setWordWrap(true);
         auto* edit = new QPlainTextEdit;
         edit->setObjectName("field");
-        edit->setPlaceholderText("Ключ mpx-slot-v1 с портала узла");
+        edit->setPlaceholderText("Ключ сервера");
         auto* err = new QLabel;
         err->setObjectName("statusBad");
         auto* box = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
@@ -2939,7 +2940,7 @@ public:
             if (!c || index < 0 || index >= (int)c->hops.size()) return;
             snapshot = *c;
         }
-        if (pool.empty()) { logm("сначала добавьте сервер слева"); return; }
+        if (pool.empty()) { logm("Сначала добавьте сервер в список слева."); return; }
         QDialog dlg(this);
         dress(&dlg);
         dlg.setWindowTitle("Звено цепочки");
@@ -2963,9 +2964,9 @@ public:
         fillDomains(current);
         connect(serverBox, qOverload<int>(&QComboBox::currentIndexChanged), &dlg, fillDomains);
         auto* mode = new QComboBox;
-        mode->addItem("Авто", "auto");
-        mode->addItem("Вкл", "on");
-        mode->addItem("Выкл", "off");
+        mode->addItem("Автоматически", "auto");
+        mode->addItem("Включён", "on");
+        mode->addItem("Выключен", "off");
         int modeAt = mode->findData(snapshot.skip_mode);
         if (modeAt >= 0) mode->setCurrentIndex(modeAt);
         auto* n = new QSpinBox;
@@ -2989,7 +2990,7 @@ public:
         snapshot.hops[index].sync();
         showChoices();
         auto* addSrv = new QPushButton("Добавить сервер в это звено");
-        addSrv->setToolTip("Добавить ещё один сервер в это звено. На каждом объявлении берётся следующий по кругу.");
+        addSrv->setToolTip("Добавить ещё один сервер в это звено. Если их несколько, они сменяются по очереди.");
         auto* delSrv = new QPushButton("Удалить сервер из звена");
         delSrv->setToolTip("Убрать выбранный сервер из звена. Последний сервер убрать нельзя.");
         connect(addSrv, &QPushButton::clicked, &dlg, [&] {
@@ -3020,16 +3021,16 @@ public:
         auto* poolBtns = new QHBoxLayout;
         poolBtns->addWidget(addSrv);
         poolBtns->addWidget(delSrv);
-        auto* poolHint = new QLabel("При каждом переобъявлении звено берёт следующий сервер из этого списка.");
+        auto* poolHint = new QLabel("Если в звене несколько серверов, по очереди берётся следующий.");
         poolHint->setWordWrap(true);
         lay->addRow(poolHint);
         lay->addRow(choices);
         lay->addRow(poolBtns);
         lay->addRow("Сервер", serverBox);
         lay->addRow("Домен", domainBox);
-        lay->addRow("Обход упавших", mode);
+        lay->addRow("Если сервер недоступен", mode);
         lay->addRow("Подряд не больше", n);
-        lay->addRow("За жизнь цепочки не больше", m);
+        lay->addRow("Всего не больше", m);
         auto* box = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
         auto* left = box->addButton("Левее", QDialogButtonBox::ActionRole);
         auto* right = box->addButton("Правее", QDialogButtonBox::ActionRole);
@@ -3073,7 +3074,7 @@ public:
         QString id, domain;
         {
             std::lock_guard<std::mutex> g(S->mu);
-            if (S->servers.empty()) { logm("сначала добавьте сервер"); return; }
+            if (S->servers.empty()) { logm("Сначала добавьте сервер."); return; }
             id = S->servers[0].id;
             if (!S->servers[0].domains.isEmpty()) domain = S->servers[0].domains.first();
             ChainCfg* c = chainBy(uid);
@@ -3098,10 +3099,10 @@ public:
                 S->announce_now = true;
                 if (S->enabled && c->ready) markPhase(*c, Face::Stale, "меняет цепочку");
                 else if (S->enabled) markPhase(*c, Face::Init, "ожидает инициализации");
-                c->status = "пересоздание";
+                c->status = "Пересоздание";
             }
         }
-        logm(ok ? name + ": пересоздание, объявляю новую цепочку" : name + ": нечего пересоздавать, нет звеньев");
+        logm(ok ? "«" + name + "»: собираю цепочку заново." : "«" + name + "»: нечего пересоздавать, нет звеньев.");
     }
 
     void removeChain(int uid) {
@@ -3168,7 +3169,7 @@ public:
         dlg.setWindowTitle(title);
         dlg.setLabelText(label);
         dlg.setTextValue(current);
-        dlg.setOkButtonText("Ок");
+        dlg.setOkButtonText("ОК");
         dlg.setCancelButtonText("Отмена");
         if (dlg.exec() != QDialog::Accepted) return {};
         return dlg.textValue().trimmed();
@@ -3309,7 +3310,7 @@ public:
         connectNow->setChecked(cur.connectOnStart);
         auto* ping = new QLineEdit(cur.pingHost);
         ping->setObjectName("field");
-        ping->setPlaceholderText("1.1.1.1 или example.com:80");
+        ping->setPlaceholderText("Например, 1.1.1.1");
         auto* path = new QLineEdit(cur.logPath.isEmpty() ? dataDir() + "/qt.log" : cur.logPath);
         path->setObjectName("field");
         auto* browse = new QPushButton("Обзор");
@@ -3321,7 +3322,7 @@ public:
         size->setRange(1, 512);
         size->setSuffix(" МБ");
         size->setValue((int)qMax<qint64>(1, cur.logMaxBytes / (1024 * 1024)));
-        auto* hint = new QLabel("Пинг в списке цепочек — это ответ этого домена через цепочку, раз в 15 секунд. Локальный прокси остаётся на 127.0.0.1:1080.");
+        auto* hint = new QLabel("Пинг рядом со статусом цепочки — это время ответа этого адреса через цепочку. Проверка проходит раз в 15 секунд.");
         hint->setObjectName("muted");
         hint->setWordWrap(true);
         auto* box = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Close);
@@ -3351,7 +3352,7 @@ public:
             { std::lock_guard<std::mutex> g(settingsMu); GSettings = next; }
             saveAppSettings();
             setAutostart(next.autostart);
-            logm("настройки сохранены");
+            logm("Настройки сохранены.");
         });
         dlg->setAttribute(Qt::WA_DeleteOnClose);
         connect(dlg, &QDialog::destroyed, this, [this] { settingsDlg = nullptr; });
@@ -3372,14 +3373,10 @@ public:
         auto* built = new QLabel(QString("Собрано %1").arg(APP_BUILD_STAMP));
         auto* who = new QLabel(QString("Автор %1").arg(APP_AUTHOR));
         for (auto* lab : {ver, built, who}) lab->setObjectName("muted");
-        auto* note = new QLabel("Версия увеличивается на одну сотую при каждой сборке.");
-        note->setWordWrap(true);
-        note->setObjectName("muted");
         lay->addWidget(title);
         lay->addWidget(ver);
         lay->addWidget(built);
         lay->addWidget(who);
-        lay->addWidget(note);
         lay->addStretch(1);
         dlg->setAttribute(Qt::WA_DeleteOnClose);
         connect(dlg, &QDialog::destroyed, this, [this] { helpDlg = nullptr; });
@@ -3502,7 +3499,7 @@ public:
         list[row].blob = QString::fromUtf8(dumpChains(chains));
         storePresetList(list);
         fillPresets();
-        logm("конфигурация «" + list[row].name + "» обновлена из текущего окна");
+        logm("Конфигурация «" + list[row].name + "» обновлена.");
     }
 
     void applyPreset() {
@@ -3527,7 +3524,7 @@ public:
         save_state();
         uiGen++;
         fillPresets();
-        logm("применена конфигурация «" + list[row].name + "»");
+        logm("Применена конфигурация «" + list[row].name + "».");
         if (!on) chainPingMs.clear();
     }
 
@@ -3603,7 +3600,7 @@ public:
             pool = S->servers;
         }
         if (chains.empty()) {
-            auto* empty = new QLabel("Цепочек пока нет. Нажмите «Новая цепочка», затем «+» и выберите сервер из списка слева.");
+            auto* empty = new QLabel("Цепочек пока нет. Нажмите «Новая цепочка», затем «+» и выберите сервер слева.");
             empty->setObjectName("muted");
             empty->setWordWrap(true);
             chainLay->addWidget(empty);
@@ -3619,7 +3616,7 @@ public:
             auto* mark = new Mark;
             mark->kind = cfg.face;
             mark->setObjectName(QString("mark%1").arg(cfg.uid));
-            QString tip = cfg.face == Face::Live ? "работает по актуальной цепочке" : cfg.face == Face::Stale ? "работает по старой цепочке" : cfg.face == Face::Init ? "инициализируется первая цепочка" : "цепочка не работает или не запущена";
+            QString tip = cfg.face == Face::Live ? "Работает по текущей цепочке" : cfg.face == Face::Stale ? "Работает по прежней цепочке, пока готовится новая" : cfg.face == Face::Init ? "Цепочка запускается" : "Цепочка не работает";
             mark->setToolTip(tip);
             marks.insert(cfg.uid, mark);
             auto* name = new QLineEdit(cfg.name);
@@ -3639,15 +3636,15 @@ public:
             st->setObjectName(QString("st%1").arg(cfg.uid));
             auto* ping = new QLabel(pingText(chainPingMs.value(cfg.uid, -1)));
             ping->setObjectName(QString("pg%1").arg(cfg.uid));
-            ping->setToolTip("Время ответа домена из настроек через эту цепочку. Обновляется раз в 15 секунд.");
+            ping->setToolTip("Время ответа адреса из настроек через эту цепочку. Проверка раз в 15 секунд.");
             auto* renew = new QPushButton("Пересоздать");
             renew->setObjectName("ghost");
             renew->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-            renew->setToolTip("Сразу объявить новую цепочку. Пока она не поднимется, трафик идёт по прежней.");
+            renew->setToolTip("Сразу собрать цепочку заново. Пока новая не заработает, трафик идёт по прежней.");
             auto* del = new QPushButton("Удалить");
             del->setObjectName("ghost");
             del->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-            del->setToolTip("Удалить эту цепочку из клиента.");
+            del->setToolTip("Удалить эту цепочку.");
             head->addWidget(mark);
             head->addWidget(name, 1);
             head->addWidget(ageLab);
@@ -3698,7 +3695,7 @@ public:
                 auto* cs = new QLabel(ipText);
                 cs->setObjectName("sub");
                 cs->setTextInteractionFlags(Qt::TextSelectableByMouse);
-                QString mode = cfg.skip_mode == "on" ? "обход вкл" : cfg.skip_mode == "off" ? "обход выкл" : "обход авто";
+                QString mode = cfg.skip_mode == "on" ? "Обход включён" : cfg.skip_mode == "off" ? "Обход выключен" : "Обход автоматический";
                 chip->setToolTip(mode + "\nДвойной щелчок — настройки звена");
                 cl->addLayout(nameRow);
                 cl->addWidget(cs);
@@ -3764,7 +3761,7 @@ public:
         }
         state->setText(st);
         if (st == "Цепочка готова") state->setObjectName("statusOn");
-        else if (st == "ошибка" || st == "деградирована") state->setObjectName(st == "деградирована" ? "statusIdle" : "statusBad");
+        else if (st == "Ошибка" || st == "Деградирована") state->setObjectName(st == "Деградирована" ? "statusIdle" : "statusBad");
         else state->setObjectName("statusIdle");
         state->style()->unpolish(state);
         state->style()->polish(state);
@@ -3774,7 +3771,7 @@ public:
             if (auto* mark = marks.value(c.uid, nullptr)) {
                 if (mark->kind != show) {
                     mark->kind = show;
-                    mark->setToolTip(show == Face::Live ? "работает по актуальной цепочке" : show == Face::Stale ? "работает по старой цепочке" : show == Face::Init ? "инициализируется первая цепочка" : "цепочка не работает или не запущена");
+                    mark->setToolTip(show == Face::Live ? "Работает по текущей цепочке" : show == Face::Stale ? "Работает по прежней цепочке, пока готовится новая" : show == Face::Init ? "Цепочка запускается" : "Цепочка не работает");
                     mark->update();
                 }
             }
@@ -3805,7 +3802,7 @@ public:
             }
             bits << c.name + ": " + c.status;
         }
-        serverLine->setText(bits.isEmpty() ? "Серверы в список слева. Цепочка собирается справа и на сервер не записывается, пока вы её не объявите." : bits.join("    "));
+        serverLine->setText(bits.isEmpty() ? "Серверы слева, цепочки справа." : bits.join("    "));
         if (actPower) actPower->setText(on ? "Отключить" : "Подключить");
         if (serverMap) {
             QVector<QPair<QString, QString>> targets;

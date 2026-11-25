@@ -2024,7 +2024,7 @@ private:
             ? "https://basemaps.cartocdn.com/rastertiles/voyager/" + key + ".png"
             : QString("https://core-renderer-tiles.maps.yandex.net/tiles?l=map&x=%1&y=%2&z=%3&scale=1&lang=ru_RU&projection=web_mercator").arg(parts[1], parts[2], parts[0]);
         QNetworkRequest req{QUrl(url)};
-        req.setHeader(QNetworkRequest::UserAgentHeader, "ZaeBalTSPU/1.0");
+        req.setHeader(QNetworkRequest::UserAgentHeader, "Lazeyka/1.0");
         req.setRawHeader("Accept", "image/png");
         req.setTransferTimeout(8000);
         QSslConfiguration ssl = QSslConfiguration::defaultConfiguration();
@@ -2290,7 +2290,7 @@ public:
 class Win : public QMainWindow {
 public:
     Win() {
-        setWindowTitle("Заебал ТСПУ");
+        setWindowTitle("Лазейка");
         resize(1180, 820);
         auto* root = new QWidget;
         root->setObjectName("root");
@@ -2300,7 +2300,7 @@ public:
 
         auto* top = new QHBoxLayout;
         auto* titles = new QVBoxLayout;
-        auto* brand = new QLabel("Заебал ТСПУ");
+        auto* brand = new QLabel("Лазейка");
         brand->setObjectName("brand");
         brand->setToolTip("Серверы слева, цепочки справа. Сервер попадает в цепочку только когда вы сами добавляете звено.");
         titles->addWidget(brand);
@@ -2436,7 +2436,7 @@ public:
         logCard->setMinimumHeight(200);
         lay->addWidget(logCard);
         mapDlg = new QDialog(this);
-        mapDlg->setWindowTitle("Заебал ТСПУ — карта");
+        mapDlg->setWindowTitle("Лазейка — карта");
         mapDlg->resize(900, 620);
         mapDlg->setObjectName("root");
         mapDlg->setAttribute(Qt::WA_StyledBackground, true);
@@ -2536,6 +2536,7 @@ public:
                 connect(net, &QNetworkInformation::reachabilityChanged, this, [](auto) { noteNetworkChange(); });
         }
         setupTray();
+        setAutostart(GSettings.autostart);
         startTimer(400);
     }
 
@@ -2568,7 +2569,7 @@ public:
 
     void setupTray() {
         tray = new QSystemTrayIcon(QIcon(":/myproxy.ico"), this);
-        tray->setToolTip("Заебал ТСПУ работает в фоне");
+        tray->setToolTip("Лазейка работает в фоне");
         auto* menu = new QMenu(this);
         actPower = menu->addAction("Подключить");
         connect(actPower, &QAction::triggered, this, [this] { toggleConnect(); });
@@ -2594,7 +2595,7 @@ public:
         }
         event->ignore();
         hide();
-        tray->showMessage("Заебал ТСПУ", "Работает в панели задач. Полное закрытие — пункт «Закрыть» у иконки.", QSystemTrayIcon::Information, 2500);
+        tray->showMessage("Лазейка", "Работает в панели задач. Полное закрытие — пункт «Закрыть» у иконки.", QSystemTrayIcon::Information, 2500);
     }
 
     void dress(QWidget* w) {
@@ -2605,7 +2606,7 @@ public:
 
     void tell(const QString& text) {
         QMessageBox box(this);
-        box.setWindowTitle("Заебал ТСПУ");
+        box.setWindowTitle("Лазейка");
         box.setText(text);
         box.setIcon(QMessageBox::Warning);
         box.setStandardButtons(QMessageBox::Ok);
@@ -3472,8 +3473,9 @@ public:
 
     void setAutostart(bool on) {
         QSettings reg("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", QSettings::NativeFormat);
-        if (on) reg.setValue("ZaeBalTSPU", QDir::toNativeSeparators(QCoreApplication::applicationFilePath()));
-        else reg.remove("ZaeBalTSPU");
+        reg.remove("ZaeBalTSPU");
+        if (on) reg.setValue("Lazeyka", QDir::toNativeSeparators(QCoreApplication::applicationFilePath()));
+        else reg.remove("Lazeyka");
     }
 
     QString askText(const QString& title, const QString& label, const QString& current) {
@@ -3705,7 +3707,7 @@ public:
         dlg->setWindowTitle("Справка");
         dlg->resize(420, 220);
         auto* lay = new QVBoxLayout(dlg);
-        auto* title = new QLabel("Заебал ТСПУ");
+        auto* title = new QLabel("Лазейка");
         title->setObjectName("brand");
         auto* ver = new QLabel(QString("Версия %1").arg(APP_VERSION));
         auto* built = new QLabel(QString("Собрано %1").arg(APP_BUILD_STAMP));

@@ -3,6 +3,7 @@
 #include "json.hpp"
 #include "qtpipe.hpp"
 #include "wire.hpp"
+#include "app_version.h"
 
 #include <QApplication>
 #include <QClipboard>
@@ -17,7 +18,10 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDialog>
+#include <QInputDialog>
+#include <QSettings>
 #include <QDialogButtonBox>
 #include <QCloseEvent>
 #include <QMenu>
@@ -185,17 +189,90 @@ QString dataDir() {
     return roaming + "/myproxy";
 }
 
-void logm(const QString& m) {
-    std::lock_guard<std::mutex> g(S->mu);
-    S->log << m;
-    while (S->log.size() > 400) S->log.removeFirst();
+struct AppSettings {
+    bool autostart = false;
+    bool connectOnStart = false;
+    QString pingHost = "1.1.1.1";
+    QString logPath;
+    qint64 logMaxBytes = 1024 * 1024;
+};
+AppSettings GSettings;
+std::mutex settingsMu;
+
+QString settingsPath() { return dataDir() + "/settings.json"; }
+
+void loadAppSettings() {
+    QFile f(settingsPath());
+    if (!f.open(QIODevice::ReadOnly)) return;
+    bool ok = false;
+    mpx::J j = mpx::J::parse(f.readAll().toStdString(), &ok);
+    if (!ok) return;
+    std::lock_guard<std::mutex> g(settingsMu);
+    GSettings.autostart = j.flag("autostart", false);
+    GSettings.connectOnStart = j.flag("connect_on_start", false);
+    QString host = QString::fromStdString(j.str("ping_host"));
+    if (!host.trimmed().isEmpty()) GSettings.pingHost = host.trimmed();
+    GSettings.logPath = QString::fromStdString(j.str("log_path"));
+    int mb = (int)j.num("log_max_mb", 1);
+    if (mb < 1) mb = 1;
+    if (mb > 512) mb = 512;
+    GSettings.logMaxBytes = (qint64)mb * 1024 * 1024;
+}
+
+void saveAppSettings() {
+    AppSettings s;
+    { std::lock_guard<std::mutex> g(settingsMu); s = GSettings; }
+    mpx::J j = mpx::jobj({{"autostart", mpx::jbool(s.autostart)},
+                          {"connect_on_start", mpx::jbool(s.connectOnStart)},
+                          {"ping_host", mpx::jstr(s.pingHost.toStdString())},
+                          {"log_path", mpx::jstr(s.logPath.toStdString())},
+                          {"log_max_mb", mpx::jnum((int)(s.logMaxBytes / (1024 * 1024)))}});
     QDir().mkpath(dataDir());
-    QFile f(dataDir() + "/qt.log");
-    QIODevice::OpenMode mode = S->log.size() >= 400 ? (QIODevice::WriteOnly | QIODevice::Truncate) : (QIODevice::Append | QIODevice::Text);
-    if (f.open(mode)) {
-        if (S->log.size() >= 400) f.write((S->log.join("\n") + "\n").toUtf8());
-        else f.write((m + "\n").toUtf8());
+    QFile f(settingsPath());
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) f.write(j.dump().c_str());
+}
+
+QString activeLogPath() {
+    std::lock_guard<std::mutex> g(settingsMu);
+    QString path = GSettings.logPath.trimmed();
+    if (path.isEmpty()) return dataDir() + "/qt.log";
+    return path;
+}
+
+qint64 activeLogMax() {
+    std::lock_guard<std::mutex> g(settingsMu);
+    return GSettings.logMaxBytes < 65536 ? 65536 : GSettings.logMaxBytes;
+}
+
+void logm(const QString& m) {
+    QString line = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss") + "  " + m;
+    QString path = activeLogPath();
+    qint64 maxBytes = activeLogMax();
+    {
+        std::lock_guard<std::mutex> g(S->mu);
+        S->log << line;
+        while (S->log.size() > 400) S->log.removeFirst();
     }
+    QFileInfo info(path);
+    QDir().mkpath(info.absolutePath());
+    QFile f(path);
+    if (info.exists() && info.size() > maxBytes) {
+        if (f.open(QIODevice::ReadOnly)) {
+            QByteArray all = f.readAll();
+            f.close();
+            int keep = (int)qMin(maxBytes / 2, (qint64)all.size());
+            QByteArray tail = all.right(keep);
+            int nl = tail.indexOf('\n');
+            if (nl >= 0 && nl + 1 < tail.size()) tail = tail.mid(nl + 1);
+            if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                f.write(tail);
+                f.write(line.toUtf8());
+                f.write("\n");
+            }
+            return;
+        }
+    }
+    if (f.open(QIODevice::Append | QIODevice::Text)) f.write((line + "\n").toUtf8());
 }
 
 QStringList jstrings(const mpx::J* v) {
@@ -1828,7 +1905,7 @@ protected:
         const QColor ink = ink_;
         const QColor muted = grid_;
         p.fillRect(rect(), bg_);
-        const int left = 62, bottom = 18, top = 8, right = 8;
+        const int left = 78, bottom = 18, top = 24, right = 8;
         const int plotW = qMax(10, width() - left - right);
         const int plotH = qMax(10, height() - top - bottom);
         const int n = up_.size();
@@ -1876,19 +1953,116 @@ protected:
         };
         stroke(down_, QColor("#2f9e62"));
         stroke(up_, QColor("#e0a15a"));
+        auto legend = [&](int x, const QColor& color, const QString& text) {
+            p.setPen(Qt::NoPen);
+            p.setBrush(color);
+            p.drawRoundedRect(QRectF(x, 4, 10, 10), 2, 2);
+            p.setPen(ink);
+            p.setBrush(Qt::NoBrush);
+            p.drawText(x + 14, 13, text);
+        };
+        legend(left, QColor("#2f9e62"), "загрузка");
+        legend(left + 110, QColor("#e0a15a"), "выгрузка");
     }
 
 private:
     static QString rateText(double bytesPerSec) {
-        double n = qMax(0.0, bytesPerSec);
-        const char* u[] = {"Б/с", "КБ/с", "МБ/с", "ГБ/с"};
+        double n = qMax(0.0, bytesPerSec) * 8.0;
+        const char* u[] = {"бит/с", "Кбит/с", "Мбит/с", "Гбит/с"};
         int i = 0;
-        while (n >= 1024 && i < 3) { n /= 1024; i++; }
+        while (n >= 1000 && i < 3) { n /= 1000; i++; }
         return (i == 0 ? QString::number((int)n) : QString::number(n, 'f', n >= 100 ? 0 : 1)) + " " + u[i];
     }
     bool dark_ = true;
     QColor bg_, ink_, grid_;
     QVector<double> up_, down_;
+};
+
+QPixmap menuIcon(const QString& kind, const QColor& ink) {
+    QPixmap px(22, 22);
+    px.fill(Qt::transparent);
+    QPainter p(&px);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setPen(QPen(ink, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.setBrush(Qt::NoBrush);
+    if (kind == "gear") {
+        p.drawEllipse(QRectF(7, 7, 8, 8));
+        for (int i = 0; i < 8; i++) {
+            double a = i * 3.14159265 / 4.0;
+            p.drawLine(QPointF(11 + std::cos(a) * 5.2, 11 + std::sin(a) * 5.2), QPointF(11 + std::cos(a) * 9.2, 11 + std::sin(a) * 9.2));
+        }
+    } else if (kind == "list") {
+        for (int i = 0; i < 3; i++) {
+            double y = 5 + i * 6;
+            p.drawLine(QPointF(4, y), QPointF(18, y));
+        }
+    } else {
+        p.drawEllipse(QRectF(3.5, 3.5, 15, 15));
+        QFont f = p.font();
+        f.setBold(true);
+        f.setPixelSize(12);
+        p.setFont(f);
+        p.drawText(px.rect(), Qt::AlignCenter, "?");
+    }
+    return px;
+}
+
+struct PingJob {
+    int uid = 0;
+    QString domain, port;
+    bool insecure = true;
+    std::array<uint8_t, 16> chain{};
+    mpx::Bytes session;
+    QString target;
+};
+
+class ChainPingThread : public QThread {
+public:
+    std::vector<PingJob> jobs;
+    QHash<int, int> result;
+    void run() override {
+        for (const auto& job : jobs) result.insert(job.uid, runOne(job));
+    }
+    static int runOne(const PingJob& job) {
+        auto t0 = std::chrono::steady_clock::now();
+        auto spent = [&] { return (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(); };
+        if (job.session.size() != 32 || job.domain.isEmpty()) return -2;
+        mpx::QtPipe pipe;
+        if (!pipe.connect_host(job.domain, job.port.toUShort(), job.insecure)) return -2;
+        mpx::H2Post post(&pipe);
+        if (!post.open(job.domain.toStdString(), "/api/v1/sync", "application/json")) return -2;
+        uint8_t key[32];
+        std::memcpy(key, job.session.data(), 32);
+        auto send = [&](uint8_t type, const QByteArray& plain) {
+            mpx::Bytes ct = mpx::seal(key, job.chain.data(), 16, (const uint8_t*)plain.data(), plain.size());
+            mpx::Frame f;
+            f.type = type;
+            f.chain = job.chain;
+            f.payload = ct;
+            mpx::Bytes enc;
+            mpx::append_frame(enc, f);
+            return post.write(enc.data(), enc.size());
+        };
+        if (!send(mpx::kControl, QString("{\"proto\":\"tcp\",\"target\":\"%1\"}").arg(job.target).toUtf8())) return -2;
+        QString hostOnly = job.target.section(':', 0, 0);
+        if (!send(mpx::kData, QString("GET / HTTP/1.1\r\nHost: %1\r\nConnection: close\r\n\r\n").arg(hostOnly).toUtf8())) return -2;
+        mpx::Bytes inbox;
+        auto deadline = t0 + std::chrono::milliseconds(2500);
+        while (std::chrono::steady_clock::now() < deadline) {
+            uint8_t buf[2048];
+            int n = post.read_some(buf, sizeof(buf), 200);
+            if (n < 0) return -2;
+            if (n == 0) continue;
+            inbox.insert(inbox.end(), buf, buf + n);
+            mpx::Frame f;
+            while (mpx::take_frame(inbox, f)) {
+                if (f.type == mpx::kPad) continue;
+                mpx::Bytes plain = mpx::open_aead(key, job.chain.data(), 16, f.payload.data(), f.payload.size());
+                if (!plain.empty()) return qMax(1, spent());
+            }
+        }
+        return -2;
+    }
 };
 
 class Win : public QMainWindow {
@@ -1908,7 +2082,23 @@ public:
         brand->setObjectName("brand");
         brand->setToolTip("Серверы добавляются в список слева. В цепочку они попадают только когда вы сами ставите звено. Локальная страница: http://127.0.0.1:19080/");
         titles->addWidget(brand);
-        top->addLayout(titles, 1);
+        top->addLayout(titles, 0);
+        auto makeMenu = [&](const QString& kind, const QString& tip) {
+            auto* b = new QPushButton;
+            b->setObjectName("ghost");
+            b->setFixedSize(34, 34);
+            b->setToolTip(tip);
+            b->setProperty("menuIcon", kind);
+            return b;
+        };
+        menuGear = makeMenu("gear", "Настройки приложения");
+        menuList = makeMenu("list", "Конфигурации цепочек");
+        menuHelp = makeMenu("help", "Справка");
+        top->addSpacing(10);
+        top->addWidget(menuGear, 0, Qt::AlignVCenter);
+        top->addWidget(menuList, 0, Qt::AlignVCenter);
+        top->addWidget(menuHelp, 0, Qt::AlignVCenter);
+        top->addStretch(1);
         themeBtn = new QPushButton("Светлая тема");
         themeBtn->setObjectName("ghost");
         themeBtn->setToolTip("Переключить светлую и тёмную тему окна.");
@@ -2083,6 +2273,9 @@ public:
             if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) f.write(dark ? "dark" : "light");
             applyTheme();
         });
+        connect(menuGear, &QPushButton::clicked, this, [this] { openSettings(); });
+        connect(menuList, &QPushButton::clicked, this, [this] { openPresets(); });
+        connect(menuHelp, &QPushButton::clicked, this, [this] { openHelp(); });
         connect(connectBtn, &QPushButton::clicked, this, [this] { toggleConnect(); });
         connect(peer, &QLineEdit::editingFinished, this, [this] { pullOptions(); save_state(); });
         connect(reann, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { pullOptions(); save_state(); });
@@ -2252,6 +2445,7 @@ public:
             QTabBar::tab:selected { color: #1b160f; background: transparent; border-bottom: 2px solid #9a6230; }
         )";
         setStyleSheet(QString::fromUtf8(qss));
+        paintMenuIcons();
         if (mapDlg) mapDlg->setStyleSheet(styleSheet());
         if (rateChart) rateChart->setDark(dark);
         themeBtn->setText(dark ? "Светлая тема" : "Тёмная тема");
@@ -2563,6 +2757,27 @@ public:
         reply->setProperty("cc", cc);
     }
 
+    void refreshHopFlags() {
+        std::vector<ChainCfg> chains;
+        { std::lock_guard<std::mutex> g(S->mu); chains = S->chains; }
+        for (const auto& c : chains) {
+            for (int i = 0; i < (int)c.hops.size(); i++) {
+                QString ip = c.hops[i].live_ip;
+                auto* lab = hopLines.value(QString("f%1_%2").arg(c.uid).arg(i), nullptr);
+                if (!lab) continue;
+                if (ip.isEmpty()) { lab->clear(); continue; }
+                QString key = "hop:" + ip;
+                if (!ccByIp.contains(ip)) {
+                    auto& live = serverLive[key];
+                    if (!live.geoBusy && std::chrono::steady_clock::now() >= live.geoNext) askCountry(key, ip);
+                }
+                QString cc = ccByIp.value(ip);
+                if (cc.size() == 2) lab->setPixmap(flagIcon(cc).scaled(28, 20, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+                lab->setToolTip(countryByIp.value(ip, cc.isEmpty() ? "Страна ещё не определена" : cc));
+            }
+        }
+    }
+
     void onGeoReply(QNetworkReply* reply) {
         reply->deleteLater();
         QString kind = reply->property("kind").toString();
@@ -2574,6 +2789,7 @@ public:
                 flagPx.insert(cc, px.scaled(28, 20, Qt::KeepAspectRatio, Qt::SmoothTransformation));
                 for (auto it = serverLive.begin(); it != serverLive.end(); ++it)
                     if (it->cc == cc) patchServerRow(it.key());
+                refreshHopFlags();
             }
             return;
         }
@@ -2601,6 +2817,7 @@ public:
             countryByIp.insert(ip, live.country);
             patchServerRow(key);
             fetchFlag(cc);
+            refreshHopFlags();
         } else {
             live.geoNext = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         }
@@ -2922,6 +3139,455 @@ public:
         return "сервер убран";
     }
 
+    static QString pingText(int ms) {
+        if (ms >= 0) return QString::number(ms) + " мс";
+        return ms == -2 ? "нет" : "—";
+    }
+
+    void paintMenuIcons() {
+        QColor ink = dark ? QColor("#f4efe6") : QColor("#241f18");
+        auto apply = [&](QPushButton* b) {
+            if (!b) return;
+            b->setIcon(QIcon(menuIcon(b->property("menuIcon").toString(), ink)));
+            b->setIconSize(QSize(18, 18));
+        };
+        apply(menuGear);
+        apply(menuList);
+        apply(menuHelp);
+    }
+
+    void setAutostart(bool on) {
+        QSettings reg("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", QSettings::NativeFormat);
+        if (on) reg.setValue("ZaeBalTSPU", QDir::toNativeSeparators(QCoreApplication::applicationFilePath()));
+        else reg.remove("ZaeBalTSPU");
+    }
+
+    QString askText(const QString& title, const QString& label, const QString& current) {
+        QInputDialog dlg(this);
+        dress(&dlg);
+        dlg.setWindowTitle(title);
+        dlg.setLabelText(label);
+        dlg.setTextValue(current);
+        dlg.setOkButtonText("Ок");
+        dlg.setCancelButtonText("Отмена");
+        if (dlg.exec() != QDialog::Accepted) return {};
+        return dlg.textValue().trimmed();
+    }
+
+    QByteArray dumpChains(const std::vector<ChainCfg>& chains) const {
+        std::vector<mpx::J> carr;
+        for (const auto& c : chains) {
+            std::vector<mpx::J> hops;
+            for (const auto& h : c.hops) {
+                std::vector<mpx::J> choices;
+                auto src = h.choices;
+                if (src.empty() && !h.server_id.isEmpty()) src.push_back({h.server_id, h.domain, h.slot});
+                for (const auto& ch : src)
+                    choices.push_back(mpx::jobj({{"server_id", mpx::jstr(ch.server_id.toStdString())},
+                                                  {"domain", mpx::jstr(ch.domain.toStdString())},
+                                                  {"slot", mpx::jstr(ch.slot.toStdString())}}));
+                hops.push_back(mpx::jobj({{"server_id", mpx::jstr(h.server_id.toStdString())},
+                                           {"domain", mpx::jstr(h.domain.toStdString())},
+                                           {"pick", mpx::jnum(h.pick)},
+                                           {"servers", mpx::jarr(std::move(choices))}}));
+            }
+            carr.push_back(mpx::jobj({{"name", mpx::jstr(c.name.toStdString())},
+                                       {"id", mpx::jstr(c.id_hex.toStdString())},
+                                       {"skip_mode", mpx::jstr(c.skip_mode.toStdString())},
+                                       {"max_skip_n", mpx::jnum(c.max_n)},
+                                       {"max_skip_m", mpx::jnum(c.max_m)},
+                                       {"fallback", mpx::jbool(c.fallback)},
+                                       {"entry", mpx::jobj({{"apps", jlist(c.entry.apps)},
+                                                            {"domains", jlist(c.entry.domains)},
+                                                            {"ips", jlist(c.entry.ips)}})},
+                                       {"hops", mpx::jarr(std::move(hops))}}));
+        }
+        return QByteArray::fromStdString(mpx::jarr(std::move(carr)).dump());
+    }
+
+    std::vector<ChainCfg> readChains(const QByteArray& blob) const {
+        std::vector<ChainCfg> out;
+        bool ok = false;
+        mpx::J arr = mpx::J::parse(blob.toStdString(), &ok);
+        if (!ok || arr.type != mpx::J::ARR) return out;
+        int uid = 1;
+        for (auto& c : arr.a) {
+            ChainCfg cfg;
+            cfg.uid = uid++;
+            cfg.name = QString::fromStdString(c.str("name"));
+            cfg.id_hex = QString::fromStdString(c.str("id"));
+            mpx::Bytes raw = mpx::hex_decode(cfg.id_hex.toStdString());
+            if (raw.size() == 16) {
+                std::memcpy(cfg.live.data(), raw.data(), 16);
+                cfg.live_ok = true;
+            }
+            cfg.fallback = c.flag("fallback", false);
+            cfg.skip_mode = QString::fromStdString(c.str("skip_mode", "auto"));
+            cfg.max_n = (int)c.num("max_skip_n", 1);
+            cfg.max_m = (int)c.num("max_skip_m", 2);
+            if (const mpx::J* e = c.get("entry")) {
+                cfg.entry.apps = jstrings(e->get("apps"));
+                cfg.entry.domains = jstrings(e->get("domains"));
+                cfg.entry.ips = jstrings(e->get("ips"));
+            }
+            if (const mpx::J* hops = c.get("hops")) {
+                for (auto& h : hops->a) {
+                    ChainCfg::Hop hop;
+                    hop.server_id = QString::fromStdString(h.str("server_id"));
+                    hop.domain = QString::fromStdString(h.str("domain"));
+                    hop.pick = (int)h.num("pick", 0);
+                    if (const mpx::J* ss = h.get("servers")) {
+                        for (auto& ch : ss->a) {
+                            ChainCfg::Hop::Choice choice;
+                            choice.server_id = QString::fromStdString(ch.str("server_id"));
+                            choice.domain = QString::fromStdString(ch.str("domain"));
+                            choice.slot = QString::fromStdString(ch.str("slot"));
+                            if (!choice.server_id.isEmpty()) hop.choices.push_back(choice);
+                        }
+                    }
+                    hop.sync();
+                    if (!hop.server_id.isEmpty()) cfg.hops.push_back(hop);
+                }
+            }
+            cfg.ready = false;
+            cfg.session.clear();
+            cfg.face = Face::Off;
+            cfg.phase = "не подключена";
+            out.push_back(cfg);
+        }
+        return out;
+    }
+
+    struct Preset {
+        QString name, used, blob;
+    };
+
+    QVector<Preset> loadPresetList() const {
+        QVector<Preset> out;
+        QFile f(dataDir() + "/presets.json");
+        if (!f.open(QIODevice::ReadOnly)) return out;
+        bool ok = false;
+        mpx::J j = mpx::J::parse(f.readAll().toStdString(), &ok);
+        if (!ok) return out;
+        const mpx::J* items = j.get("items");
+        if (!items) return out;
+        for (auto& it : items->a) {
+            Preset p;
+            p.name = QString::fromStdString(it.str("name"));
+            p.used = QString::fromStdString(it.str("used"));
+            p.blob = QString::fromStdString(it.str("chains"));
+            if (!p.name.isEmpty()) out.push_back(p);
+        }
+        return out;
+    }
+
+    void storePresetList(const QVector<Preset>& list) const {
+        std::vector<mpx::J> items;
+        for (const auto& p : list)
+            items.push_back(mpx::jobj({{"name", mpx::jstr(p.name.toStdString())},
+                                        {"used", mpx::jstr(p.used.toStdString())},
+                                        {"chains", mpx::jstr(p.blob.toStdString())}}));
+        QDir().mkpath(dataDir());
+        QFile f(dataDir() + "/presets.json");
+        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+            f.write(mpx::jobj({{"items", mpx::jarr(std::move(items))}}).dump().c_str());
+    }
+
+    void openSettings() {
+        if (settingsDlg) { settingsDlg->show(); settingsDlg->raise(); settingsDlg->activateWindow(); return; }
+        AppSettings cur;
+        { std::lock_guard<std::mutex> g(settingsMu); cur = GSettings; }
+        auto* dlg = new QDialog(this);
+        settingsDlg = dlg;
+        dress(dlg);
+        dlg->setWindowTitle("Настройки");
+        dlg->resize(520, 360);
+        auto* form = new QFormLayout(dlg);
+        auto* autoStart = new QCheckBox("Запускать вместе с Windows");
+        autoStart->setChecked(cur.autostart);
+        auto* connectNow = new QCheckBox("Подключаться сразу после запуска приложения");
+        connectNow->setChecked(cur.connectOnStart);
+        auto* ping = new QLineEdit(cur.pingHost);
+        ping->setObjectName("field");
+        ping->setPlaceholderText("1.1.1.1 или example.com:80");
+        auto* path = new QLineEdit(cur.logPath.isEmpty() ? dataDir() + "/qt.log" : cur.logPath);
+        path->setObjectName("field");
+        auto* browse = new QPushButton("Обзор");
+        browse->setObjectName("ghost");
+        auto* pathRow = new QHBoxLayout;
+        pathRow->addWidget(path, 1);
+        pathRow->addWidget(browse);
+        auto* size = new QSpinBox;
+        size->setRange(1, 512);
+        size->setSuffix(" МБ");
+        size->setValue((int)qMax<qint64>(1, cur.logMaxBytes / (1024 * 1024)));
+        auto* hint = new QLabel("Пинг в списке цепочек — это ответ этого домена через цепочку, раз в 15 секунд. Локальный прокси остаётся на 127.0.0.1:1080.");
+        hint->setObjectName("muted");
+        hint->setWordWrap(true);
+        auto* box = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Close);
+        box->button(QDialogButtonBox::Save)->setText("Сохранить");
+        box->button(QDialogButtonBox::Close)->setText("Закрыть");
+        form->addRow(autoStart);
+        form->addRow(connectNow);
+        form->addRow("Домен для пинга", ping);
+        form->addRow("Файл журнала", pathRow);
+        form->addRow("Размер журнала", size);
+        form->addRow(hint);
+        form->addRow(box);
+        connect(browse, &QPushButton::clicked, dlg, [dlg, path] {
+            QString picked = QFileDialog::getSaveFileName(dlg, "Файл журнала", path->text(), "Журнал (*.log);;Все файлы (*.*)", nullptr, QFileDialog::DontConfirmOverwrite);
+            if (!picked.isEmpty()) path->setText(picked);
+        });
+        connect(box, &QDialogButtonBox::rejected, dlg, &QDialog::close);
+        connect(box->button(QDialogButtonBox::Close), &QPushButton::clicked, dlg, &QDialog::close);
+        connect(box, &QDialogButtonBox::accepted, dlg, [=] {
+            AppSettings next;
+            next.autostart = autoStart->isChecked();
+            next.connectOnStart = connectNow->isChecked();
+            next.pingHost = ping->text().trimmed().isEmpty() ? "1.1.1.1" : ping->text().trimmed();
+            QString file = path->text().trimmed();
+            next.logPath = file == dataDir() + "/qt.log" ? QString() : file;
+            next.logMaxBytes = (qint64)size->value() * 1024 * 1024;
+            { std::lock_guard<std::mutex> g(settingsMu); GSettings = next; }
+            saveAppSettings();
+            setAutostart(next.autostart);
+            logm("настройки сохранены");
+        });
+        dlg->setAttribute(Qt::WA_DeleteOnClose);
+        connect(dlg, &QDialog::destroyed, this, [this] { settingsDlg = nullptr; });
+        dlg->show();
+    }
+
+    void openHelp() {
+        if (helpDlg) { helpDlg->show(); helpDlg->raise(); helpDlg->activateWindow(); return; }
+        auto* dlg = new QDialog(this);
+        helpDlg = dlg;
+        dress(dlg);
+        dlg->setWindowTitle("Справка");
+        dlg->resize(420, 220);
+        auto* lay = new QVBoxLayout(dlg);
+        auto* title = new QLabel("Заебал ТСПУ");
+        title->setObjectName("brand");
+        auto* ver = new QLabel(QString("Версия %1").arg(APP_VERSION));
+        auto* built = new QLabel(QString("Собрано %1").arg(APP_BUILD_STAMP));
+        auto* who = new QLabel(QString("Автор %1").arg(APP_AUTHOR));
+        for (auto* lab : {ver, built, who}) lab->setObjectName("muted");
+        auto* note = new QLabel("Версия увеличивается на одну сотую при каждой сборке.");
+        note->setWordWrap(true);
+        note->setObjectName("muted");
+        lay->addWidget(title);
+        lay->addWidget(ver);
+        lay->addWidget(built);
+        lay->addWidget(who);
+        lay->addWidget(note);
+        lay->addStretch(1);
+        dlg->setAttribute(Qt::WA_DeleteOnClose);
+        connect(dlg, &QDialog::destroyed, this, [this] { helpDlg = nullptr; });
+        dlg->show();
+    }
+
+    void openPresets() {
+        if (presetsDlg) { presetsDlg->show(); presetsDlg->raise(); presetsDlg->activateWindow(); fillPresets(); return; }
+        auto* dlg = new QDialog(this);
+        presetsDlg = dlg;
+        dress(dlg);
+        dlg->setWindowTitle("Конфигурации цепочек");
+        dlg->resize(640, 420);
+        auto* lay = new QVBoxLayout(dlg);
+        auto* hint = new QLabel("Конфигурация хранит набор цепочек. «Изменить» записывает в выбранную то, что сейчас собрано в главном окне.");
+        hint->setWordWrap(true);
+        hint->setObjectName("muted");
+        presetTable = new QTableWidget(0, 3);
+        presetTable->setObjectName("servers");
+        presetTable->setHorizontalHeaderLabels({"Название", "Цепочек", "Последний раз"});
+        presetTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+        presetTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+        presetTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+        presetTable->verticalHeader()->hide();
+        presetTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+        presetTable->setSelectionMode(QAbstractItemView::SingleSelection);
+        presetTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        presetTable->setShowGrid(false);
+        auto* buttons = new QHBoxLayout;
+        auto addBtn = [&](const QString& text) {
+            auto* b = new QPushButton(text);
+            b->setObjectName("ghost");
+            buttons->addWidget(b);
+            return b;
+        };
+        auto* apply = addBtn("Применить");
+        auto* edit = addBtn("Изменить");
+        auto* make = addBtn("Создать");
+        auto* rename = addBtn("Переименовать");
+        auto* drop = addBtn("Удалить");
+        lay->addWidget(hint);
+        lay->addWidget(presetTable, 1);
+        lay->addLayout(buttons);
+        connect(apply, &QPushButton::clicked, this, [this] { applyPreset(); });
+        connect(edit, &QPushButton::clicked, this, [this] { editPreset(); });
+        connect(make, &QPushButton::clicked, this, [this] { createPreset(); });
+        connect(rename, &QPushButton::clicked, this, [this] { renamePreset(); });
+        connect(drop, &QPushButton::clicked, this, [this] { deletePreset(); });
+        dlg->setAttribute(Qt::WA_DeleteOnClose);
+        connect(dlg, &QDialog::destroyed, this, [this] { presetsDlg = nullptr; presetTable = nullptr; });
+        fillPresets();
+        dlg->show();
+    }
+
+    int presetRow() const {
+        return presetTable ? presetTable->currentRow() : -1;
+    }
+
+    void fillPresets() {
+        if (!presetTable) return;
+        auto list = loadPresetList();
+        presetTable->setRowCount(list.size());
+        for (int i = 0; i < list.size(); i++) {
+            auto chains = readChains(list[i].blob.toUtf8());
+            auto* name = new QTableWidgetItem(list[i].name);
+            name->setData(Qt::UserRole, list[i].name);
+            presetTable->setItem(i, 0, name);
+            presetTable->setItem(i, 1, new QTableWidgetItem(QString::number(chains.size())));
+            presetTable->setItem(i, 2, new QTableWidgetItem(list[i].used.isEmpty() ? "ещё не применялась" : list[i].used));
+        }
+    }
+
+    void createPreset() {
+        QString name = askText("Новая конфигурация", "Имя", "");
+        if (name.isEmpty()) return;
+        auto list = loadPresetList();
+        for (const auto& p : list)
+            if (p.name == name) { tell("Такое имя уже есть"); return; }
+        std::vector<ChainCfg> chains;
+        { std::lock_guard<std::mutex> g(S->mu); chains = S->chains; }
+        Preset p;
+        p.name = name;
+        p.blob = QString::fromUtf8(dumpChains(chains));
+        list.push_back(p);
+        storePresetList(list);
+        fillPresets();
+    }
+
+    void renamePreset() {
+        int row = presetRow();
+        if (row < 0) { tell("Сначала выберите конфигурацию"); return; }
+        auto list = loadPresetList();
+        if (row >= list.size()) return;
+        QString name = askText("Переименовать", "Новое имя", list[row].name);
+        if (name.isEmpty() || name == list[row].name) return;
+        for (int i = 0; i < list.size(); i++)
+            if (i != row && list[i].name == name) { tell("Такое имя уже есть"); return; }
+        list[row].name = name;
+        storePresetList(list);
+        fillPresets();
+    }
+
+    void deletePreset() {
+        int row = presetRow();
+        if (row < 0) { tell("Сначала выберите конфигурацию"); return; }
+        auto list = loadPresetList();
+        if (row >= list.size()) return;
+        list.removeAt(row);
+        storePresetList(list);
+        fillPresets();
+    }
+
+    void editPreset() {
+        int row = presetRow();
+        if (row < 0) { tell("Сначала выберите конфигурацию"); return; }
+        auto list = loadPresetList();
+        if (row >= list.size()) return;
+        std::vector<ChainCfg> chains;
+        { std::lock_guard<std::mutex> g(S->mu); chains = S->chains; }
+        list[row].blob = QString::fromUtf8(dumpChains(chains));
+        storePresetList(list);
+        fillPresets();
+        logm("конфигурация «" + list[row].name + "» обновлена из текущего окна");
+    }
+
+    void applyPreset() {
+        int row = presetRow();
+        if (row < 0) { tell("Сначала выберите конфигурацию"); return; }
+        auto list = loadPresetList();
+        if (row >= list.size()) return;
+        auto chains = readChains(list[row].blob.toUtf8());
+        bool on = false;
+        {
+            std::lock_guard<std::mutex> g(S->mu);
+            int uid = 1;
+            for (auto& c : chains) c.uid = uid++;
+            S->next_uid = uid;
+            S->chains = chains;
+            S->layout_changed = true;
+            S->announce_now = S->enabled;
+            on = S->enabled;
+        }
+        list[row].used = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm");
+        storePresetList(list);
+        save_state();
+        uiGen++;
+        fillPresets();
+        logm("применена конфигурация «" + list[row].name + "»");
+        if (!on) chainPingMs.clear();
+    }
+
+    void startChainPings() {
+        if (chainPingThread) return;
+        bool on = false;
+        std::vector<ChainCfg> chains;
+        std::vector<ServerInfo> servers;
+        QString peer, host;
+        bool insecure = true;
+        {
+            std::lock_guard<std::mutex> g(S->mu);
+            on = S->enabled;
+            chains = S->chains;
+            servers = S->servers;
+            peer = S->peer;
+            insecure = S->insecure;
+        }
+        { std::lock_guard<std::mutex> g(settingsMu); host = GSettings.pingHost.trimmed(); }
+        if (host.isEmpty()) host = "1.1.1.1";
+        if (!on) { chainPingMs.clear(); return; }
+        QString target = host.contains(':') ? host : host + ":80";
+        std::vector<PingJob> jobs;
+        for (const auto& c : chains) {
+            if (!c.ready || c.session.size() != 32 || c.hops.empty()) {
+                chainPingMs.insert(c.uid, -1);
+                continue;
+            }
+            const auto& hop = c.hops[0];
+            const ServerInfo* srv = nullptr;
+            for (const auto& s : servers) {
+                if (s.id != hop.server_id) continue;
+                if (!hop.slot.isEmpty() && s.slot != hop.slot) continue;
+                srv = &s;
+                break;
+            }
+            if (!srv) { chainPingMs.insert(c.uid, -2); continue; }
+            PingJob job;
+            job.uid = c.uid;
+            job.domain = hop.domain.isEmpty() ? (srv->domains.isEmpty() ? QString() : srv->domains.first()) : hop.domain;
+            job.port = srv->port.isEmpty() ? peer : srv->port;
+            job.insecure = insecure;
+            job.chain = c.live;
+            job.session = c.session;
+            job.target = target;
+            if (!job.domain.isEmpty()) jobs.push_back(job);
+            else chainPingMs.insert(c.uid, -2);
+        }
+        if (jobs.empty()) return;
+        auto* th = new ChainPingThread;
+        th->jobs = std::move(jobs);
+        chainPingThread = th;
+        connect(th, &QThread::finished, this, [this, th] {
+            for (auto it = th->result.cbegin(); it != th->result.cend(); ++it) chainPingMs.insert(it.key(), it.value());
+            if (chainPingThread == th) chainPingThread = nullptr;
+            th->deleteLater();
+        });
+        th->start();
+    }
+
     void rebuild() {
         marks.clear();
         hopLines.clear();
@@ -2971,6 +3637,9 @@ public:
             ageLab->setObjectName(QString("age%1").arg(cfg.uid));
             auto* st = new QLabel(cfg.phase);
             st->setObjectName(QString("st%1").arg(cfg.uid));
+            auto* ping = new QLabel(pingText(chainPingMs.value(cfg.uid, -1)));
+            ping->setObjectName(QString("pg%1").arg(cfg.uid));
+            ping->setToolTip("Время ответа домена из настроек через эту цепочку. Обновляется раз в 15 секунд.");
             auto* renew = new QPushButton("Пересоздать");
             renew->setObjectName("ghost");
             renew->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
@@ -2983,6 +3652,7 @@ public:
             head->addWidget(name, 1);
             head->addWidget(ageLab);
             head->addWidget(st);
+            head->addWidget(ping);
             head->addWidget(renew);
             head->addWidget(del);
             auto* idRow = new QHBoxLayout;
@@ -3011,19 +3681,28 @@ public:
                 hops->addWidget(arrow);
                 auto* chip = new Chip("hop");
                 auto* cl = new QVBoxLayout(chip);
+                cl->setSpacing(2);
                 QString dom = cfg.hops[i].domain;
                 if (dom.isEmpty()) dom = hopTitle(cfg.hops[i], pool);
+                auto* flag = new QLabel;
+                flag->setFixedSize(28, 20);
+                flag->setScaledContents(false);
                 auto* ct = new QLabel(dom);
                 ct->setObjectName("chipTitle");
                 ct->setWordWrap(true);
+                auto* nameRow = new QHBoxLayout;
+                nameRow->setSpacing(6);
+                nameRow->addWidget(flag, 0, Qt::AlignTop);
+                nameRow->addWidget(ct, 1);
                 QString ipText = cfg.hops[i].live_ip.isEmpty() ? QString("—") : cfg.hops[i].live_ip;
                 auto* cs = new QLabel(ipText);
                 cs->setObjectName("sub");
                 cs->setTextInteractionFlags(Qt::TextSelectableByMouse);
                 QString mode = cfg.skip_mode == "on" ? "обход вкл" : cfg.skip_mode == "off" ? "обход выкл" : "обход авто";
                 chip->setToolTip(mode + "\nДвойной щелчок — настройки звена");
-                cl->addWidget(ct);
+                cl->addLayout(nameRow);
                 cl->addWidget(cs);
+                hopLines.insert(QString("f%1_%2").arg(uid).arg(i), flag);
                 hopLines.insert(QString("d%1_%2").arg(uid).arg(i), ct);
                 hopLines.insert(QString("i%1_%2").arg(uid).arg(i), cs);
                 chip->onDouble = [this, uid, i] { editHop(uid, i); };
@@ -3063,6 +3742,11 @@ public:
             lastProbe = std::chrono::steady_clock::now();
             probeServers();
         }
+        if (lastChainPing.time_since_epoch().count() == 0 || std::chrono::steady_clock::now() - lastChainPing >= std::chrono::seconds(15)) {
+            lastChainPing = std::chrono::steady_clock::now();
+            startChainPings();
+        }
+        refreshHopFlags();
         if (shownGen != uiGen) {
             rebuild();
             shownGen = uiGen;
@@ -3115,6 +3799,10 @@ public:
             }
             if (auto* ag = findChild<QLabel*>(QString("age%1").arg(c.uid)))
                 if (ag->text() != age) ag->setText(age);
+            if (auto* pg = findChild<QLabel*>(QString("pg%1").arg(c.uid))) {
+                QString pt = (!on || !c.ready) ? QString("—") : pingText(chainPingMs.value(c.uid, -1));
+                if (pg->text() != pt) pg->setText(pt);
+            }
             bits << c.name + ": " + c.status;
         }
         serverLine->setText(bits.isEmpty() ? "Серверы в список слева. Цепочка собирается справа и на сервер не записывается, пока вы её не объявите." : bits.join("    "));
@@ -3182,6 +3870,16 @@ public:
     ServerMap* serverMap = nullptr;
     QDialog* mapDlg = nullptr;
     QPushButton* mapBtn = nullptr;
+    QPushButton* menuGear = nullptr;
+    QPushButton* menuList = nullptr;
+    QPushButton* menuHelp = nullptr;
+    QDialog* settingsDlg = nullptr;
+    QDialog* presetsDlg = nullptr;
+    QDialog* helpDlg = nullptr;
+    QTableWidget* presetTable = nullptr;
+    QHash<int, int> chainPingMs;
+    ChainPingThread* chainPingThread = nullptr;
+    std::chrono::steady_clock::time_point lastChainPing{};
     QPushButton* themeBtn = nullptr;
     QPushButton* connectBtn = nullptr;
     QSystemTrayIcon* tray = nullptr;
@@ -3207,7 +3905,7 @@ int main(int argc, char** argv) {
     }
 #ifdef _WIN32
     if (guardPid) return proxyGuard(guardPid);
-    restoreSystemProxy();
+    if (proxyIsOurs(currentProxyServer())) releaseCaptureProxy();
 #endif
     if (console) {
         QCoreApplication app(argc, argv);
@@ -3239,8 +3937,11 @@ int main(int argc, char** argv) {
     QCoreApplication::setApplicationName("myproxy");
     static State state;
     S = &state;
+    loadAppSettings();
+    bool connectArg = false;
     for (int i = 1; i < argc; i++)
-        if (QString::fromLocal8Bit(argv[i]) == "--connect") state.enabled = true;
+        if (QString::fromLocal8Bit(argv[i]) == "--connect") connectArg = true;
+    if (connectArg || GSettings.connectOnStart) state.enabled = true;
     Win w;
     w.show();
     return app.exec();

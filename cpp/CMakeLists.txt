@@ -22,7 +22,13 @@ add_executable(myproxy WIN32
     src/desktop.cpp
     src/app.qrc
     src/myproxy.rc)
-target_include_directories(myproxy PRIVATE src)
+set(APP_VERSION_H ${CMAKE_CURRENT_BINARY_DIR}/app_version.h)
+add_custom_target(bump_app_version
+  COMMAND ${CMAKE_COMMAND} -DFILE=${CMAKE_CURRENT_SOURCE_DIR}/src/app_build.txt -DOUT=${APP_VERSION_H} -P ${CMAKE_CURRENT_SOURCE_DIR}/bump_version.cmake
+  BYPRODUCTS ${APP_VERSION_H}
+  VERBATIM)
+add_dependencies(myproxy bump_app_version)
+target_include_directories(myproxy PRIVATE src ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(myproxy PRIVATE nghttp2 Qt6::Widgets Qt6::Network bcrypt wininet iphlpapi)
 if(WIN32)
     target_link_libraries(myproxy PRIVATE ws2_32)

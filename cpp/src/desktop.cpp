@@ -121,6 +121,9 @@ struct ChainCfg {
     struct Hop {
         struct Choice { QString server_id, domain, slot; };
         QString server_id, domain, slot;
+        QString skip_mode = "auto";
+        int max_n = 1;
+        int max_m = 2;
         QString live_ip, live_for;
         std::vector<Choice> choices;
         int pick = 0;
@@ -192,6 +195,10 @@ QString dataDir() {
 struct AppSettings {
     bool autostart = false;
     bool connectOnStart = false;
+    bool allowBypass = true;
+    bool allowBypassSet = false;
+    int reannounce = 60;
+    bool reannounceSet = false;
     QString pingHost = "1.1.1.1";
     QString logPath;
     qint64 logMaxBytes = 1024 * 1024;
@@ -210,6 +217,17 @@ void loadAppSettings() {
     std::lock_guard<std::mutex> g(settingsMu);
     GSettings.autostart = j.flag("autostart", false);
     GSettings.connectOnStart = j.flag("connect_on_start", false);
+    if (j.get("allow_bypass")) {
+        GSettings.allowBypass = j.flag("allow_bypass", true);
+        GSettings.allowBypassSet = true;
+    }
+    if (j.get("reannounce_sec")) {
+        int sec = (int)j.num("reannounce_sec", 60);
+        if (sec < 15) sec = 15;
+        if (sec > 600) sec = 600;
+        GSettings.reannounce = sec;
+        GSettings.reannounceSet = true;
+    }
     QString host = QString::fromStdString(j.str("ping_host"));
     if (!host.trimmed().isEmpty()) GSettings.pingHost = host.trimmed();
     GSettings.logPath = QString::fromStdString(j.str("log_path"));
@@ -224,6 +242,8 @@ void saveAppSettings() {
     { std::lock_guard<std::mutex> g(settingsMu); s = GSettings; }
     mpx::J j = mpx::jobj({{"autostart", mpx::jbool(s.autostart)},
                           {"connect_on_start", mpx::jbool(s.connectOnStart)},
+                          {"allow_bypass", mpx::jbool(s.allowBypass)},
+                          {"reannounce_sec", mpx::jnum(s.reannounce)},
                           {"ping_host", mpx::jstr(s.pingHost.toStdString())},
                           {"log_path", mpx::jstr(s.logPath.toStdString())},
                           {"log_max_mb", mpx::jnum((int)(s.logMaxBytes / (1024 * 1024)))}});
@@ -328,6 +348,9 @@ void save_state() {
             hops.push_back(mpx::jobj({{"server_id", mpx::jstr(h.server_id.toStdString())},
                                        {"domain", mpx::jstr(h.domain.toStdString())},
                                        {"pick", mpx::jnum(h.pick)},
+                                       {"skip_mode", mpx::jstr(h.skip_mode.toStdString())},
+                                       {"max_skip_n", mpx::jnum(h.max_n)},
+                                       {"max_skip_m", mpx::jnum(h.max_m)},
                                        {"servers", mpx::jarr(std::move(choices))}}));
         }
         carr.push_back(mpx::jobj({{"name", mpx::jstr(c.name.toStdString())},
@@ -404,6 +427,10 @@ void load_state() {
                     hop.server_id = QString::fromStdString(h.str("server_id"));
                     hop.domain = QString::fromStdString(h.str("domain"));
                     hop.pick = (int)h.num("pick", 0);
+                    hop.skip_mode = QString::fromStdString(h.str("skip_mode"));
+                    if (hop.skip_mode.isEmpty()) hop.skip_mode = cfg.skip_mode;
+                    hop.max_n = h.get("max_skip_n") ? (int)h.num("max_skip_n", cfg.max_n) : cfg.max_n;
+                    hop.max_m = h.get("max_skip_m") ? (int)h.num("max_skip_m", cfg.max_m) : cfg.max_m;
                     if (const mpx::J* ss = h.get("servers")) {
                         for (auto& ch : ss->a) {
                             ChainCfg::Hop::Choice choice;
@@ -475,6 +502,11 @@ void set_id(ChainCfg& c, bool rotate) {
     std::memcpy(c.live.data(), rnd.data(), 16);
     c.id_hex = QString::fromStdString(mpx::hex_encode(c.live.data(), 16));
     c.live_ok = true;
+}
+
+QString portOf(const ServerInfo& s) {
+    QString port = s.port.trimmed();
+    return port.isEmpty() ? QString("18443") : port;
 }
 
 QString host_ip(const QString& host) {
@@ -572,23 +604,31 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
         if (index == 0) {
             first = *srv;
             first_domain = domain;
-            first_port = srv->port.isEmpty() ? peer : srv->port;
+            first_port = portOf(*srv);
         }
-        QString port = srv->port.isEmpty() ? peer : srv->port;
+        QString port = portOf(*srv);
+        QString hopMode = bypass_global ? hop.skip_mode : QString("off");
+        if (hopMode != "on" && hopMode != "off" && hopMode != "auto") hopMode = "auto";
         hops.push_back(mpx::jobj({{"server_id", mpx::jstr(srv->id.toStdString())},
                                    {"domain", mpx::jstr(domain.toStdString())},
                                    {"port", mpx::jstr(port.toStdString())},
-                                   {"auth", mpx::jstr(make_auth(sec, srv->slot, c.live, index).toStdString())}}));
+                                   {"auth", mpx::jstr(make_auth(sec, srv->slot, c.live, index).toStdString())},
+                                   {"skip", mpx::jobj({{"mode", mpx::jstr(hopMode.toStdString())},
+                                                       {"max_skip_n", mpx::jnum(hop.max_n)},
+                                                       {"max_skip_m", mpx::jnum(hop.max_m)}})}}));
         index++;
     }
-    QString mode = bypass_global ? c.skip_mode : QString("off");
+    QString mode = "off";
+    if (!c.hops.empty()) mode = bypass_global ? c.hops[0].skip_mode : QString("off");
     if (mode != "on" && mode != "off" && mode != "auto") mode = "auto";
+    int skipN = c.hops.empty() ? c.max_n : c.hops[0].max_n;
+    int skipM = c.hops.empty() ? c.max_m : c.hops[0].max_m;
     mpx::J an = mpx::jobj({{"hops", mpx::jarr(std::move(hops))},
                            {"hop_index", mpx::jnum(0)},
                            {"prev_chain", mpx::jstr(c.prev_hex.toStdString())},
                            {"skip", mpx::jobj({{"mode", mpx::jstr(mode.toStdString())},
-                                               {"max_skip_n", mpx::jnum(c.max_n)},
-                                               {"max_skip_m", mpx::jnum(c.max_m)}})},
+                                               {"max_skip_n", mpx::jnum(skipN)},
+                                               {"max_skip_m", mpx::jnum(skipM)}})},
                            {"client_tag", mpx::jstr("")}});
     mpx::Frame f;
     f.type = mpx::kAnnounce;
@@ -1456,7 +1496,7 @@ public:
             return;
         }
         QString domain = srv.domains.isEmpty() ? QString() : srv.domains.first();
-        QString port = srv.port.isEmpty() ? peer : srv.port;
+        QString port = portOf(srv);
         mpx::QtPipe pipe;
         if (!pipe.connect_host(domain, port.toUShort(), insecure)) {
             local->write("HTTP/1.1 502 Upstream\r\nContent-Length: 0\r\n\r\n");
@@ -2193,32 +2233,6 @@ public:
         body->addWidget(chainCard, 5);
         lay->addLayout(body, 2);
 
-        auto* opt = card();
-        auto* optLay = new QHBoxLayout(opt);
-        optLay->setContentsMargins(10, 6, 10, 6);
-        optLay->setSpacing(8);
-        peer = new QLineEdit("18443");
-        peer->setObjectName("field");
-        peer->setMaximumWidth(100);
-        reann = new QSpinBox;
-        reann->setRange(15, 600);
-        reann->setValue(60);
-        reann->setSuffix(" с");
-        bypassGlobal = new QCheckBox("Разрешить обход");
-        bypassGlobal->setChecked(true);
-        bypassGlobal->setToolTip("Если сервер в звене не отвечает, соединение пойдёт через следующий, в заданных пределах.");
-        optLay->addWidget(new QLabel("Порт сервера"));
-        optLay->addWidget(peer);
-        optLay->addSpacing(12);
-        optLay->addWidget(new QLabel("Смена сервера"));
-        optLay->addWidget(reann);
-        optLay->addSpacing(12);
-        optLay->addWidget(bypassGlobal);
-        optLay->addStretch(1);
-        peer->setToolTip("Порт сервера, если он не указан в ключе.");
-        reann->setToolTip("Как часто переключаться на следующий сервер в звене, если их несколько.");
-        lay->addWidget(opt);
-
         auto* logCard = card();
         auto* logLay = new QVBoxLayout(logCard);
         logLay->setContentsMargins(10, 8, 10, 8);
@@ -2254,6 +2268,30 @@ public:
         dark = !(themeFile.open(QIODevice::ReadOnly) && themeFile.readAll().trimmed() == "light");
         applyTheme();
         load_state();
+        {
+            bool haveReannounce = false, haveBypass = false;
+            int reannounce = 60;
+            bool allowBypass = true;
+            {
+                std::lock_guard<std::mutex> gs(settingsMu);
+                reannounce = GSettings.reannounce;
+                allowBypass = GSettings.allowBypass;
+                haveReannounce = GSettings.reannounceSet;
+                haveBypass = GSettings.allowBypassSet;
+            }
+            {
+                std::lock_guard<std::mutex> g(S->mu);
+                if (haveReannounce) S->reannounce = reannounce;
+                else reannounce = S->reannounce;
+                if (haveBypass) S->bypass_global = allowBypass;
+                else allowBypass = S->bypass_global;
+            }
+            if (!haveReannounce || !haveBypass) {
+                std::lock_guard<std::mutex> gs(settingsMu);
+                GSettings.reannounce = reannounce;
+                GSettings.allowBypass = allowBypass;
+            }
+        }
         syncWidgets();
         uiGen++;
 
@@ -2278,9 +2316,6 @@ public:
         connect(menuList, &QPushButton::clicked, this, [this] { openPresets(); });
         connect(menuHelp, &QPushButton::clicked, this, [this] { openHelp(); });
         connect(connectBtn, &QPushButton::clicked, this, [this] { toggleConnect(); });
-        connect(peer, &QLineEdit::editingFinished, this, [this] { pullOptions(); save_state(); });
-        connect(reann, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { pullOptions(); save_state(); });
-        connect(bypassGlobal, &QCheckBox::toggled, this, [this](bool) { pullOptions(); save_state(); });
         ann = new AnnThread;
         ann->start();
         startLocalApi();
@@ -2454,17 +2489,11 @@ public:
 
     void pullOptions() {
         std::lock_guard<std::mutex> g(S->mu);
-        S->peer = peer->text().trimmed();
-        S->reannounce = reann->value();
-        S->bypass_global = bypassGlobal->isChecked();
         S->rotate_sec = 0;
     }
 
     void syncWidgets() {
         std::lock_guard<std::mutex> g(S->mu);
-        peer->setText(S->peer);
-        reann->setValue(S->reannounce);
-        bypassGlobal->setChecked(S->bypass_global);
     }
 
     struct SrvLive {
@@ -2826,18 +2855,15 @@ public:
 
     void probeServers() {
         std::vector<ServerInfo> copy;
-        QString peerPort;
-        {
-            std::lock_guard<std::mutex> g(S->mu);
-            copy = S->servers;
-            peerPort = S->peer;
-        }
+            {
+                std::lock_guard<std::mutex> g(S->mu);
+                copy = S->servers;
+            }
         auto now = std::chrono::steady_clock::now();
         for (const auto& s : copy) {
             QString key = serverKey(s);
             QString host = s.domains.isEmpty() ? QString() : s.domains.first();
-            int port = s.port.toInt();
-            if (port <= 0) port = peerPort.toInt();
+            int port = portOf(s).toInt();
             if (port <= 0) port = 18443;
             auto& live = serverLive[key];
             if (!live.pinging) {
@@ -2967,14 +2993,14 @@ public:
         mode->addItem("Автоматически", "auto");
         mode->addItem("Включён", "on");
         mode->addItem("Выключен", "off");
-        int modeAt = mode->findData(snapshot.skip_mode);
+        int modeAt = mode->findData(snapshot.hops[index].skip_mode);
         if (modeAt >= 0) mode->setCurrentIndex(modeAt);
         auto* n = new QSpinBox;
         auto* m = new QSpinBox;
         n->setRange(0, 8);
         m->setRange(0, 16);
-        n->setValue(snapshot.max_n);
-        m->setValue(snapshot.max_m);
+        n->setValue(snapshot.hops[index].max_n);
+        m->setValue(snapshot.hops[index].max_m);
         auto* choices = new QListWidget;
         choices->setMaximumHeight(90);
         auto showChoices = [&]() {
@@ -3061,9 +3087,9 @@ public:
                     c->hops[index].pick = snapshot.hops[index].pick;
                     c->hops[index].sync();
                 }
-                c->skip_mode = mode->currentData().toString();
-                c->max_n = n->value();
-                c->max_m = m->value();
+                c->hops[index].skip_mode = mode->currentData().toString();
+                c->hops[index].max_n = n->value();
+                c->hops[index].max_m = m->value();
             }
         }
         save_state();
@@ -3190,6 +3216,9 @@ public:
                 hops.push_back(mpx::jobj({{"server_id", mpx::jstr(h.server_id.toStdString())},
                                            {"domain", mpx::jstr(h.domain.toStdString())},
                                            {"pick", mpx::jnum(h.pick)},
+                                           {"skip_mode", mpx::jstr(h.skip_mode.toStdString())},
+                                           {"max_skip_n", mpx::jnum(h.max_n)},
+                                           {"max_skip_m", mpx::jnum(h.max_m)},
                                            {"servers", mpx::jarr(std::move(choices))}}));
             }
             carr.push_back(mpx::jobj({{"name", mpx::jstr(c.name.toStdString())},
@@ -3237,6 +3266,10 @@ public:
                     hop.server_id = QString::fromStdString(h.str("server_id"));
                     hop.domain = QString::fromStdString(h.str("domain"));
                     hop.pick = (int)h.num("pick", 0);
+                    hop.skip_mode = QString::fromStdString(h.str("skip_mode"));
+                    if (hop.skip_mode.isEmpty()) hop.skip_mode = cfg.skip_mode;
+                    hop.max_n = h.get("max_skip_n") ? (int)h.num("max_skip_n", cfg.max_n) : cfg.max_n;
+                    hop.max_m = h.get("max_skip_m") ? (int)h.num("max_skip_m", cfg.max_m) : cfg.max_m;
                     if (const mpx::J* ss = h.get("servers")) {
                         for (auto& ch : ss->a) {
                             ChainCfg::Hop::Choice choice;
@@ -3308,6 +3341,14 @@ public:
         autoStart->setChecked(cur.autostart);
         auto* connectNow = new QCheckBox("Подключаться сразу после запуска приложения");
         connectNow->setChecked(cur.connectOnStart);
+        auto* allowBypass = new QCheckBox("Разрешить обход");
+        allowBypass->setChecked(cur.allowBypass);
+        allowBypass->setToolTip("Если сервер в звене не отвечает, соединение может пойти через следующий. Пределы задаются в настройках этого звена.");
+        auto* rotate = new QSpinBox;
+        rotate->setRange(15, 600);
+        rotate->setSuffix(" с");
+        rotate->setValue(cur.reannounce);
+        rotate->setToolTip("Как часто переключаться на следующий сервер в звене, если их несколько.");
         auto* ping = new QLineEdit(cur.pingHost);
         ping->setObjectName("field");
         ping->setPlaceholderText("Например, 1.1.1.1");
@@ -3330,6 +3371,8 @@ public:
         box->button(QDialogButtonBox::Close)->setText("Закрыть");
         form->addRow(autoStart);
         form->addRow(connectNow);
+        form->addRow(allowBypass);
+        form->addRow("Смена сервера", rotate);
         form->addRow("Домен для пинга", ping);
         form->addRow("Файл журнала", pathRow);
         form->addRow("Размер журнала", size);
@@ -3345,12 +3388,20 @@ public:
             AppSettings next;
             next.autostart = autoStart->isChecked();
             next.connectOnStart = connectNow->isChecked();
+            next.allowBypass = allowBypass->isChecked();
+            next.reannounce = rotate->value();
             next.pingHost = ping->text().trimmed().isEmpty() ? "1.1.1.1" : ping->text().trimmed();
             QString file = path->text().trimmed();
             next.logPath = file == dataDir() + "/qt.log" ? QString() : file;
             next.logMaxBytes = (qint64)size->value() * 1024 * 1024;
             { std::lock_guard<std::mutex> g(settingsMu); GSettings = next; }
+            {
+                std::lock_guard<std::mutex> g(S->mu);
+                S->reannounce = next.reannounce;
+                S->bypass_global = next.allowBypass;
+            }
             saveAppSettings();
+            save_state();
             setAutostart(next.autostart);
             logm("Настройки сохранены.");
         });
@@ -3533,14 +3584,13 @@ public:
         bool on = false;
         std::vector<ChainCfg> chains;
         std::vector<ServerInfo> servers;
-        QString peer, host;
+        QString host;
         bool insecure = true;
         {
             std::lock_guard<std::mutex> g(S->mu);
             on = S->enabled;
             chains = S->chains;
             servers = S->servers;
-            peer = S->peer;
             insecure = S->insecure;
         }
         { std::lock_guard<std::mutex> g(settingsMu); host = GSettings.pingHost.trimmed(); }
@@ -3565,7 +3615,7 @@ public:
             PingJob job;
             job.uid = c.uid;
             job.domain = hop.domain.isEmpty() ? (srv->domains.isEmpty() ? QString() : srv->domains.first()) : hop.domain;
-            job.port = srv->port.isEmpty() ? peer : srv->port;
+            job.port = portOf(*srv);
             job.insecure = insecure;
             job.chain = c.live;
             job.session = c.session;
@@ -3695,7 +3745,8 @@ public:
                 auto* cs = new QLabel(ipText);
                 cs->setObjectName("sub");
                 cs->setTextInteractionFlags(Qt::TextSelectableByMouse);
-                QString mode = cfg.skip_mode == "on" ? "Обход включён" : cfg.skip_mode == "off" ? "Обход выключен" : "Обход автоматический";
+                QString hopMode = cfg.hops[i].skip_mode;
+                QString mode = hopMode == "on" ? "Обход включён" : hopMode == "off" ? "Обход выключен" : "Обход автоматический";
                 chip->setToolTip(mode + "\nДвойной щелчок — настройки звена");
                 cl->addLayout(nameRow);
                 cl->addWidget(cs);
@@ -3861,9 +3912,6 @@ public:
     uint64_t ratePrevUp = 0;
     uint64_t ratePrevDown = 0;
     std::chrono::steady_clock::time_point rateSampleAt{};
-    QLineEdit* peer = nullptr;
-    QSpinBox* reann = nullptr;
-    QCheckBox* bypassGlobal = nullptr;
     ServerMap* serverMap = nullptr;
     QDialog* mapDlg = nullptr;
     QPushButton* mapBtn = nullptr;

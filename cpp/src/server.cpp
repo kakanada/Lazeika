@@ -145,7 +145,12 @@ struct App {
         std::string slot;
         std::string skip_mode = "auto";
         int max_n = 1, max_m = 2, skipped = 0, skip_run = 0;
-        struct HopAddr { std::string domain, port; };
+        struct HopAddr {
+            std::string domain, port;
+            std::string skip_mode = "auto";
+            int max_n = 1, max_m = 2;
+            int skipped = 0, skip_run = 0;
+        };
         std::vector<HopAddr> rest;
         std::chrono::steady_clock::time_point seen = std::chrono::steady_clock::now();
         uint64_t generation = 0;
@@ -1142,25 +1147,30 @@ void sample_rates() {
 bool open_link(H2Stream& s, App::Chain& ch) {
     if (s.link && s.link->ok) return true;
     s.link.reset();
-    bool may_skip = ch.skip_mode == "on" || ch.skip_mode == "auto";
     while (!ch.rest.empty()) {
-        App::Chain::HopAddr hop = ch.rest[0];
+        App::Chain::HopAddr& hop = ch.rest[0];
+        std::string mode = hop.skip_mode.empty() ? ch.skip_mode : hop.skip_mode;
+        bool may_skip = mode == "on" || mode == "auto";
+        int max_n = hop.max_n < 0 ? 0 : hop.max_n;
+        int max_m = hop.max_m < 0 ? 0 : hop.max_m;
         s.link = std::make_unique<HopLink>();
         std::string port = hop.port.empty() ? G->peer_port : hop.port;
         if (!s.link->pipe.connect_to(hop.domain, port)) {
             s.link.reset();
             bool more = ch.rest.size() > 1;
-            bool room = ch.skipped < ch.max_m && ch.skip_run < ch.max_n;
+            bool room = hop.skipped < max_m && hop.skip_run < max_n;
             if (may_skip && more && room) {
-                ch.skipped++;
-                ch.skip_run++;
+                hop.skipped++;
+                hop.skip_run++;
+                ch.skipped = hop.skipped;
+                ch.skip_run = hop.skip_run;
                 ch.degraded = true;
                 G->add_log("skip " + hop.domain);
                 ch.rest.erase(ch.rest.begin());
                 ch.next = ch.rest[0].domain;
                 continue;
             }
-            if (may_skip && G->store.get("allow_exit", "1") != "0" && ch.skipped < ch.max_m) {
+            if (may_skip && G->store.get("allow_exit", "1") != "0" && hop.skipped < max_m) {
                 ch.skipped++;
                 ch.degraded = true;
                 ch.exit = true;
@@ -1234,6 +1244,18 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                                 h.domain = hops->a[i].str("domain");
                                 h.port = hops->a[i].str("port");
                                 if (h.port.empty()) h.port = G->peer_port;
+                                const J* hopSkip = hops->a[i].get("skip");
+                                if (hopSkip) {
+                                    h.skip_mode = hopSkip->str("mode", ch.skip_mode);
+                                    h.max_n = (int)hopSkip->num("max_skip_n", ch.max_n);
+                                    h.max_m = (int)hopSkip->num("max_skip_m", ch.max_m);
+                                } else {
+                                    h.skip_mode = ch.skip_mode;
+                                    h.max_n = ch.max_n;
+                                    h.max_m = ch.max_m;
+                                }
+                                if (h.max_n < 0) h.max_n = 0;
+                                if (h.max_m < 0) h.max_m = 0;
                                 ch.rest.push_back(h);
                             }
                             if (!ch.rest.empty()) ch.next = ch.rest[0].domain;

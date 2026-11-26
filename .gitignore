@@ -17,3 +17,5 @@ cpp/build/
 cpp/build-win/
 cpp/src/app_build.txt
 cpp-src.tar
+/tools/
+/backup/

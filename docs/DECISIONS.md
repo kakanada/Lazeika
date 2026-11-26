@@ -1,5 +1,7 @@
 # Implementation decisions (v1)
 
+Этот файл описывает ранний план, не текущую программу. Часть решений уже другая: сервер на C++, порт 18443, окно называется «Лазейка», TUN не сделан. Для продолжения читать `docs/состояние.txt`, `docs/как-продолжить.txt` и `docs/протокол-общения.txt`.
+
 Spec gaps are closed here. Change only if a later version needs it.
 
 ## Protocol

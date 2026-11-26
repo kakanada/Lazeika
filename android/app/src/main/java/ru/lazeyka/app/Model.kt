@@ -181,6 +181,28 @@ object AppState {
     }
 
     fun parseServers(text: String): List<ServerInfo> {
+        val trimmed = text.trim()
+        if (trimmed.startsWith("{")) {
+            try {
+                val root = JSONObject(trimmed)
+                val arr = root.optJSONArray("servers") ?: JSONArray().put(root)
+                val out = mutableListOf<ServerInfo>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val domains = mutableListOf<String>()
+                    val da = o.optJSONArray("domains")
+                    if (da != null) for (j in 0 until da.length()) domains.add(da.optString(j))
+                    else if (o.optString("domain").isNotBlank()) domains.add(o.optString("domain"))
+                    val key = o.optString("slot_key").ifBlank { o.optString("key") }
+                    val id = o.optString("server_id").ifBlank { o.optString("id") }
+                    if (id.isBlank() || key.isBlank()) continue
+                    val name = o.optString("name").ifBlank { domains.firstOrNull().orEmpty() }
+                    out.add(ServerInfo(id, name, domains, o.optString("slot_public").ifBlank { o.optString("slot") }, key, o.optString("port")))
+                }
+                if (out.isNotEmpty()) return out
+            } catch (_: Exception) {
+            }
+        }
         val chunks = if (text.contains("mpx-slot-v1")) text.split(Regex("(?=mpx-slot-v1)")) else listOf(text)
         val out = mutableListOf<ServerInfo>()
         for (chunk in chunks) {
@@ -203,7 +225,8 @@ object AppState {
             }
             if (id.isNotEmpty() && key.isNotEmpty()) {
                 val domains = domain.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-                out.add(ServerInfo(id, name, domains, slot, key, port))
+                val shown = name.ifBlank { domains.firstOrNull().orEmpty() }
+                out.add(ServerInfo(id, shown, domains, slot, key, port.ifBlank { "18443" }))
             }
         }
         return out

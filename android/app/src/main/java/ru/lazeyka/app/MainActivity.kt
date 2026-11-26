@@ -1,6 +1,9 @@
 package ru.lazeyka.app
 
+import android.Manifest
+import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -20,6 +23,8 @@ import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 
 class MainActivity : AppCompatActivity() {
     private val ui = Handler(Looper.getMainLooper())
@@ -29,6 +34,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var logView: TextView
     private var drawn = -1
 
+    private val scanCode = registerForActivityResult(ScanContract()) { result ->
+        val text = result.contents
+        if (text.isNullOrBlank()) return@registerForActivityResult
+        if (!addServers(text)) askServer(text)
+    }
+    private val askCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (ok) openScanner() else AppState.note("Камера не разрешена, QR не прочитать.")
+        refreshStatus()
+    }
     private val vpnAsk = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         if (it.resultCode == RESULT_OK) startService(Intent(this, TunnelService::class.java))
         else AppState.note("Подключение не включено. Сеть телефона не менялась.")
@@ -87,9 +101,14 @@ class MainActivity : AppCompatActivity() {
             line.addView(del)
             root.addView(card(line))
         }
-        val add = button("Добавить сервер", true)
-        add.setOnClickListener { askServer() }
-        root.addView(add)
+        val addRow = row()
+        val paste = button("Вставить ключ", true)
+        paste.setOnClickListener { pasteKey() }
+        val qr = button("Сканировать QR", false)
+        qr.setOnClickListener { scanKey() }
+        addRow.addView(paste)
+        addRow.addView(qr)
+        root.addView(addRow)
 
         root.addView(title("Цепочки"))
         if (AppState.chains.isEmpty()) root.addView(muted("Цепочек пока нет."))
@@ -170,22 +189,54 @@ class MainActivity : AppCompatActivity() {
         else startService(Intent(this, TunnelService::class.java))
     }
 
-    private fun askServer() {
-        val edit = edit("", "Ключ сервера из кабинета")
-        edit.minLines = 6
-        dialog("Добавить сервер", edit) {
-            val list = AppState.parseServers(edit.text.toString())
-            if (list.isEmpty()) AppState.note("В тексте нет ключа сервера.")
-            else {
-                for (s in list) {
-                    val i = AppState.servers.indexOfFirst { it.id == s.id && it.slot == s.slot }
-                    if (i >= 0) AppState.servers[i] = s else AppState.servers.add(s)
-                }
-                AppState.touch(); AppState.save(this)
-                AppState.note("Сервер добавлен.")
-            }
-            build()
+    private fun pasteKey() {
+        val clip = getSystemService(ClipboardManager::class.java).primaryClip
+        val text = clip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty().trim()
+        if (text.isEmpty()) {
+            AppState.note("Буфер пуст. Скопируйте ключ на сайте.")
+            askServer("")
+            refreshStatus()
+            return
         }
+        if (!addServers(text)) askServer(text)
+    }
+
+    private fun scanKey() {
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) openScanner()
+        else askCamera.launch(Manifest.permission.CAMERA)
+    }
+
+    private fun openScanner() {
+        val opt = ScanOptions()
+        opt.setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+        opt.setPrompt("Наведите на QR с сайта")
+        opt.setBeepEnabled(false)
+        opt.setOrientationLocked(true)
+        scanCode.launch(opt)
+    }
+
+    private fun addServers(text: String): Boolean {
+        val list = AppState.parseServers(text)
+        if (list.isEmpty()) {
+            AppState.note("В тексте нет ключа сервера.")
+            refreshStatus()
+            return false
+        }
+        for (s in list) {
+            val i = AppState.servers.indexOfFirst { it.id == s.id && it.slot == s.slot }
+            if (i >= 0) AppState.servers[i] = s else AppState.servers.add(s)
+        }
+        AppState.touch()
+        AppState.save(this)
+        AppState.note(if (list.size == 1) "Сервер добавлен." else "Серверы добавлены.")
+        build()
+        return true
+    }
+
+    private fun askServer(prefill: String) {
+        val edit = edit(prefill, "Ключ сервера из кабинета")
+        edit.minLines = 6
+        dialog("Добавить сервер", edit) { addServers(edit.text.toString()) }
     }
 
     private fun editEntry(c: Chain) {

@@ -1,0 +1,240 @@
+package ru.lazeyka.app
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
+
+data class ServerInfo(
+    val id: String,
+    val name: String,
+    val domains: List<String>,
+    val slot: String,
+    val key: String,
+    val port: String
+) {
+    fun title(): String = if (name.isNotBlank()) name else domains.firstOrNull() ?: id
+    fun portOr(): String = port.ifBlank { "18443" }
+    fun host(): String = domains.firstOrNull().orEmpty()
+}
+
+data class Choice(val serverId: String, val domain: String, val slot: String)
+
+data class Hop(
+    var serverId: String,
+    var domain: String,
+    var slot: String,
+    var pick: Int = 0,
+    var choices: MutableList<Choice> = mutableListOf(),
+    var skipMode: String = "auto",
+    var maxN: Int = 1,
+    var maxM: Int = 2
+) {
+    fun sync() {
+        if (choices.isEmpty() && serverId.isNotBlank()) choices.add(Choice(serverId, domain, slot))
+        if (choices.isEmpty()) return
+        if (pick !in choices.indices) pick = 0
+        val c = choices[pick]
+        serverId = c.serverId
+        domain = c.domain
+        slot = c.slot
+    }
+
+    fun advance() {
+        sync()
+        if (choices.size > 1) {
+            pick = (pick + 1) % choices.size
+            sync()
+        }
+    }
+}
+
+data class Chain(
+    val uid: Int,
+    var name: String,
+    var fallback: Boolean = false,
+    var apps: MutableList<String> = mutableListOf(),
+    var domains: MutableList<String> = mutableListOf(),
+    var ips: MutableList<String> = mutableListOf(),
+    var hops: MutableList<Hop> = mutableListOf(),
+    @Transient var phase: String = "не подключена",
+    @Transient var ready: Boolean = false
+)
+
+object AppState {
+    val servers = mutableListOf<ServerInfo>()
+    val chains = mutableListOf<Chain>()
+    var reannounce = 60
+    var bypass = true
+    var enabled = false
+    var gen = 0
+    val log = CopyOnWriteArrayList<String>()
+    private var nextUid = 1
+    @Volatile var crashedBefore = false
+
+    fun note(line: String) {
+        val stamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+        log.add("$stamp $line")
+        while (log.size > 200) log.removeAt(0)
+    }
+
+    fun addChain(): Chain {
+        val c = Chain(nextUid++, "Цепочка ${chains.size + 1}")
+        chains.add(c)
+        gen++
+        return c
+    }
+
+    fun touch() { gen++ }
+
+    fun save(ctx: Context) {
+        val root = JSONObject()
+        val ss = JSONArray()
+        for (s in servers) {
+            ss.put(JSONObject()
+                .put("id", s.id).put("name", s.name)
+                .put("domains", JSONArray(s.domains)).put("slot", s.slot)
+                .put("key", s.key).put("port", s.port))
+        }
+        val cc = JSONArray()
+        for (c in chains) {
+            val hops = JSONArray()
+            for (h in c.hops) {
+                h.sync()
+                val choices = JSONArray()
+                for (ch in h.choices) {
+                    choices.put(JSONObject().put("server_id", ch.serverId).put("domain", ch.domain).put("slot", ch.slot))
+                }
+                hops.put(JSONObject()
+                    .put("server_id", h.serverId).put("domain", h.domain).put("slot", h.slot)
+                    .put("pick", h.pick).put("skip_mode", h.skipMode)
+                    .put("max_n", h.maxN).put("max_m", h.maxM).put("servers", choices))
+            }
+            cc.put(JSONObject()
+                .put("uid", c.uid).put("name", c.name).put("fallback", c.fallback)
+                .put("apps", JSONArray(c.apps)).put("domains", JSONArray(c.domains))
+                .put("ips", JSONArray(c.ips)).put("hops", hops))
+        }
+        root.put("servers", ss).put("chains", cc)
+            .put("reannounce", reannounce).put("bypass", bypass).put("next", nextUid)
+        File(ctx.filesDir, "state.json").writeText(root.toString())
+    }
+
+    fun load(ctx: Context) {
+        val f = File(ctx.filesDir, "state.json")
+        val armed = File(ctx.filesDir, "tunnel-armed")
+        val clean = File(ctx.filesDir, "tunnel-clean")
+        crashedBefore = armed.exists() && !clean.exists()
+        if (armed.exists() || clean.exists()) {
+            armed.delete()
+            clean.delete()
+        }
+        if (!f.exists()) return
+        try {
+            val root = JSONObject(f.readText())
+            servers.clear(); chains.clear()
+            val ss = root.optJSONArray("servers") ?: JSONArray()
+            for (i in 0 until ss.length()) {
+                val o = ss.getJSONObject(i)
+                val domains = mutableListOf<String>()
+                val da = o.optJSONArray("domains") ?: JSONArray()
+                for (j in 0 until da.length()) domains.add(da.getString(j))
+                servers.add(ServerInfo(o.optString("id"), o.optString("name"), domains, o.optString("slot"), o.optString("key"), o.optString("port")))
+            }
+            val cc = root.optJSONArray("chains") ?: JSONArray()
+            for (i in 0 until cc.length()) {
+                val o = cc.getJSONObject(i)
+                val c = Chain(o.optInt("uid", nextUid++), o.optString("name", "Цепочка"), o.optBoolean("fallback"))
+                c.apps = arrayOf(o, "apps"); c.domains = arrayOf(o, "domains"); c.ips = arrayOf(o, "ips")
+                val hops = o.optJSONArray("hops") ?: JSONArray()
+                for (h in 0 until hops.length()) {
+                    val ho = hops.getJSONObject(h)
+                    val hop = Hop(ho.optString("server_id"), ho.optString("domain"), ho.optString("slot"), ho.optInt("pick"))
+                    hop.skipMode = ho.optString("skip_mode", "auto")
+                    hop.maxN = ho.optInt("max_n", 1)
+                    hop.maxM = ho.optInt("max_m", 2)
+                    val choices = ho.optJSONArray("servers") ?: JSONArray()
+                    for (k in 0 until choices.length()) {
+                        val ch = choices.getJSONObject(k)
+                        hop.choices.add(Choice(ch.optString("server_id"), ch.optString("domain"), ch.optString("slot")))
+                    }
+                    hop.sync()
+                    c.hops.add(hop)
+                }
+                chains.add(c)
+                if (c.uid >= nextUid) nextUid = c.uid + 1
+            }
+            reannounce = root.optInt("reannounce", 60).coerceIn(15, 600)
+            bypass = root.optBoolean("bypass", true)
+            nextUid = root.optInt("next", nextUid)
+            gen++
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun arrayOf(o: JSONObject, key: String): MutableList<String> {
+        val a = o.optJSONArray(key) ?: return mutableListOf()
+        val out = mutableListOf<String>()
+        for (i in 0 until a.length()) out.add(a.optString(i))
+        return out
+    }
+
+    fun parseServers(text: String): List<ServerInfo> {
+        val chunks = if (text.contains("mpx-slot-v1")) text.split(Regex("(?=mpx-slot-v1)")) else listOf(text)
+        val out = mutableListOf<ServerInfo>()
+        for (chunk in chunks) {
+            if (chunk.isBlank()) continue
+            var id = ""; var name = ""; var slot = ""; var key = ""; var port = ""; var domain = ""
+            for (line in chunk.split('\n')) {
+                val t = line.trim()
+                val eq = t.indexOf('=')
+                if (eq <= 0) continue
+                val k = t.substring(0, eq).trim()
+                val v = t.substring(eq + 1).trim()
+                when (k) {
+                    "server_id" -> id = v
+                    "name" -> name = v
+                    "domain" -> domain = v
+                    "slot_public" -> slot = v
+                    "slot_key" -> key = v
+                    "port" -> port = v
+                }
+            }
+            if (id.isNotEmpty() && key.isNotEmpty()) {
+                val domains = domain.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                out.add(ServerInfo(id, name, domains, slot, key, port))
+            }
+        }
+        return out
+    }
+
+    fun token(raw: String): String {
+        var s = raw.trim()
+        val hash = s.indexOf('#')
+        if (hash >= 0) s = s.substring(0, hash).trim()
+        return s
+    }
+
+    fun ruleCount(c: Chain): Int {
+        return (c.apps + c.domains + c.ips).count { token(it).isNotEmpty() }
+    }
+
+    fun matches(c: Chain, pkg: String, host: String): Boolean {
+        val h = host.lowercase()
+        for (raw in c.apps) {
+            val app = token(raw)
+            if (app.isNotEmpty() && (pkg.equals(app, true) || pkg.endsWith("." + app, true))) return true
+        }
+        for (raw in c.domains) {
+            val d = token(raw).lowercase().removePrefix("*.")
+            if (d.isEmpty()) continue
+            if (h == d || h.endsWith(".$d")) return true
+        }
+        for (raw in c.ips) {
+            val ip = token(raw)
+            if (ip.isNotEmpty() && h == ip) return true
+        }
+        return false
+    }
+}

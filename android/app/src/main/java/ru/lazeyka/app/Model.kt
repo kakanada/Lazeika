@@ -68,6 +68,8 @@ object AppState {
     var reannounce = 60
     var bypass = true
     var enabled = false
+    val pingMs = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    val country = java.util.concurrent.ConcurrentHashMap<String, String>()
     var gen = 0
     val log = CopyOnWriteArrayList<String>()
     private var nextUid = 1

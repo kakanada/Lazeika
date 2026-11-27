@@ -95,7 +95,8 @@ class TunNat(private val vpn: VpnService, private val input: java.io.FileInputSt
             return
         }
         val ip = ipStr(dst)
-        if (route(ip, dport, sport, ip).chain != null || route(ip, dport, sport, ip).hold) return
+        val decision = route(ip, dport, src, sport, ip, 17)
+        if (decision.chain != null || decision.hold) return
         relayUdp(src, sport, dst, dport, payload)
     }
 
@@ -206,7 +207,7 @@ class TunNat(private val vpn: VpnService, private val input: java.io.FileInputSt
         val key = "${ipStr(src)}:$sport-$dstIp:$dport"
         if (flags and 0x02 != 0 && flags and 0x10 == 0) {
             if (conns.containsKey(key)) return
-            val decision = route(dstIp, dport, sport, dstIp)
+            val decision = route(dstIp, dport, src, sport, dstIp, 6)
             if (decision.hold) {
                 sendTcp(dst, dport, src, sport, 0, (seq + 1) and 0xffffffffL, 0x04, ByteArray(0))
                 return
@@ -305,10 +306,12 @@ class TunNat(private val vpn: VpnService, private val input: java.io.FileInputSt
 
     private class Decision(val chain: Chain?, val host: String, val hold: Boolean)
 
-    private fun route(ip: String, port: Int, srcPort: Int, dstIp: String): Decision {
+    private fun route(ip: String, port: Int, src: ByteArray, srcPort: Int, dstIp: String, proto: Int): Decision {
         if (!AppState.enabled) return Decision(null, ip, false)
         val namesFor = names[ip]?.toList().orEmpty()
-        val pkg = packageOf(srcPort, dstIp, port)
+        // Для UDP пакетов бывает много (игры, QUIC): пакет владельца ищем
+        // только для TCP, где route() вызывается один раз на соединение.
+        val pkgs = if (proto == 17) emptyList() else packagesFor(src, srcPort, dstIp, port, proto)
         val hostGuess = namesFor.firstOrNull() ?: ip
         val chains = synchronized(AppState) { AppState.chains.toList() }
         var fallback: Chain? = null
@@ -317,8 +320,8 @@ class TunNat(private val vpn: VpnService, private val input: java.io.FileInputSt
                 if (fallback == null) fallback = c
                 continue
             }
-            val name = namesFor.firstOrNull { AppState.matches(c, pkg, it) }
-            val hit = name != null || AppState.matches(c, pkg, ip) || (pkg.isNotEmpty() && AppState.matches(c, pkg, pkg))
+            val name = namesFor.firstOrNull { AppState.matches(c, pkgs, it) }
+            val hit = name != null || AppState.matches(c, pkgs, ip)
             if (!hit) continue
             if (!c.ready) return Decision(null, name ?: hostGuess, true)
             return Decision(c, name ?: hostGuess, false)
@@ -329,6 +332,43 @@ class TunNat(private val vpn: VpnService, private val input: java.io.FileInputSt
             return Decision(fb, hostGuess, false)
         }
         return Decision(null, hostGuess, false)
+    }
+
+    /**
+     * UID соединения по 5-tuple. Начиная с Android 10 приложению запрещено
+     * читать /proc/net/tcp, а свой туннель оно видит через ConnectivityManager.
+     */
+    private fun uidOf(local: ByteArray, localPort: Int, remoteIp: String, remotePort: Int, proto: Int): Int {
+        return try {
+            val cm = vpn.getSystemService(android.net.ConnectivityManager::class.java) ?: return -1
+            cm.getConnectionOwnerUid(
+                if (proto == 17) android.system.OsConstants.IPPROTO_UDP else android.system.OsConstants.IPPROTO_TCP,
+                InetSocketAddress(InetAddress.getByAddress(local), localPort),
+                InetSocketAddress(InetAddress.getByName(remoteIp), remotePort)
+            )
+        } catch (_: Exception) {
+            -1
+        }
+    }
+
+    private val uidPkgs = ConcurrentHashMap<Int, List<String>>()
+
+    private fun packagesFor(src: ByteArray, srcPort: Int, dstIp: String, dstPort: Int, proto: Int): List<String> {
+        val uid = uidOf(src, srcPort, dstIp, dstPort, proto)
+        if (uid > 0) {
+            uidPkgs[uid]?.let { return it }
+            val list = try {
+                vpn.packageManager.getPackagesForUid(uid)?.toList().orEmpty()
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (list.isNotEmpty()) {
+                uidPkgs[uid] = list
+                return list
+            }
+        }
+        val old = packageOf(srcPort, dstIp, dstPort)
+        return if (old.isEmpty()) emptyList() else listOf(old)
     }
 
     private fun packageOf(srcPort: Int, dstIp: String, dstPort: Int): String {

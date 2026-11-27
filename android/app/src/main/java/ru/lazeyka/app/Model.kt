@@ -127,11 +127,14 @@ object AppState {
         val f = File(ctx.filesDir, "state.json")
         val armed = File(ctx.filesDir, "tunnel-armed")
         val clean = File(ctx.filesDir, "tunnel-clean")
-        crashedBefore = armed.exists() && !clean.exists()
-        if (armed.exists() || clean.exists()) {
+        val running = TunnelService.instance != null
+        crashedBefore = armed.exists() && !clean.exists() && !running
+        if (!running && (armed.exists() || clean.exists())) {
             armed.delete()
             clean.delete()
         }
+        // Активность могли пересоздать при работающем VPN: состояние уже в памяти.
+        if (running && chains.isNotEmpty()) return
         if (!f.exists()) return
         try {
             val root = JSONObject(f.readText())
@@ -245,11 +248,14 @@ object AppState {
         return (c.apps + c.domains + c.ips).count { token(it).isNotEmpty() }
     }
 
-    fun matches(c: Chain, pkg: String, host: String): Boolean {
+    fun matches(c: Chain, pkgs: List<String>, host: String): Boolean {
         val h = host.lowercase()
         for (raw in c.apps) {
             val app = token(raw)
-            if (app.isNotEmpty() && (pkg.equals(app, true) || pkg.endsWith("." + app, true))) return true
+            if (app.isEmpty()) continue
+            for (pkg in pkgs) {
+                if (pkg.equals(app, true) || pkg.endsWith("." + app, true)) return true
+            }
         }
         for (raw in c.domains) {
             val d = token(raw).lowercase().removePrefix("*.")

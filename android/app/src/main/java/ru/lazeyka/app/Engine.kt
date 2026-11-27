@@ -17,21 +17,25 @@ class Flow internal constructor(
 
     init {
         thread(name = "flow-read", isDaemon = true) {
-        var buf = ByteArray(0)
-            post.readLoop { chunk ->
-                buf += chunk
-                while (true) {
-                    val got = Wire.take(buf, 0, buf.size) ?: break
-                    if (got.second < 0) { buf = ByteArray(0); break }
-                    val frame = got.first
-                    buf = buf.copyOfRange(got.second, buf.size)
-                    if (frame.type != Wire.DATA && frame.type != Wire.CONTROL) continue
-                    val plain = Crypto.open(session, chain, frame.payload) ?: continue
-                    if (plain.isNotEmpty()) incoming.offer(plain)
+            try {
+                var buf = ByteArray(0)
+                post.readLoop { chunk ->
+                    buf += chunk
+                    while (true) {
+                        val got = Wire.take(buf, 0, buf.size) ?: break
+                        if (got.second < 0) { buf = ByteArray(0); break }
+                        val frame = got.first
+                        buf = buf.copyOfRange(got.second, buf.size)
+                        if (frame.type != Wire.DATA && frame.type != Wire.CONTROL) continue
+                        val plain = Crypto.open(session, chain, frame.payload) ?: continue
+                        if (plain.isNotEmpty()) incoming.offer(plain)
+                    }
                 }
+            } catch (_: Exception) {
+            } finally {
+                alive = false
+                incoming.offer(ByteArray(0))
             }
-            alive = false
-            incoming.offer(ByteArray(0))
         }
     }
 
@@ -108,12 +112,14 @@ object Engine {
             return
         }
         val now = System.currentTimeMillis()
+        var advanced: IntArray? = null
         synchronized(AppState) {
             val multi = c.hops.any { it.choices.size > 1 }
             val live0 = synchronized(lock) { live[c.uid] }
             val due = c.ready && multi && live0 != null && live0.lastAdvance != 0L &&
                 now - live0.lastAdvance >= AppState.reannounce.coerceAtLeast(5) * 1000L
             if (due) {
+                advanced = IntArray(c.hops.size) { c.hops[it].pick }
                 for (h in c.hops) h.advance()
                 live0?.lastAdvance = now
                 AppState.touch()
@@ -124,6 +130,7 @@ object Engine {
         val rotate = !cur.ready || cur.sig != sig
         val oldId = cur.id.copyOf()
         val oldSess = cur.session.copyOf()
+        val oldSig = cur.sig
         val oldReady = cur.ready
         if (rotate) {
             cur.sig = sig
@@ -140,18 +147,24 @@ object Engine {
             val srv = AppState.servers.firstOrNull { it.id == hop.serverId && (hop.slot.isEmpty() || it.slot == hop.slot) }
             if (srv == null) {
                 c.phase = "ошибка подключения"
+                c.ready = false
+                cur.ready = false
                 AppState.note("«${c.name}»: сервер звена не добавлен.")
                 return
             }
             val sec = Crypto.decodeKey(srv.key)
             if (sec == null) {
                 c.phase = "ошибка подключения"
+                c.ready = false
+                cur.ready = false
                 AppState.note("«${c.name}»: ключ сервера не подошёл.")
                 return
             }
             val domain = hop.domain.ifBlank { srv.host() }
             if (domain.isEmpty()) {
                 c.phase = "ошибка подключения"
+                c.ready = false
+                cur.ready = false
                 return
             }
             if (index == 0) first = srv
@@ -180,21 +193,27 @@ object Engine {
         val post = H2Post(srv.host(), srv.portOr().toIntOrNull() ?: 18443, face.second.first, face.second.second, Engine::protect)
         if (!post.open()) {
             c.phase = "ошибка подключения"
+            c.ready = false
+            cur.ready = false
             AppState.note("«${c.name}»: нет связи с первым сервером.")
             post.close()
             return
         }
-        post.write(body)
         val inbox = ArrayList<Byte>()
-        val deadline = System.currentTimeMillis() + 5000
+        val deadline = System.currentTimeMillis() + 8000
         var ack: JSONObject? = null
         val readerDone = java.util.concurrent.atomic.AtomicBoolean(false)
         thread(name = "announce-read", isDaemon = true) {
-            post.readLoop { chunk ->
-                synchronized(inbox) { for (b in chunk) inbox.add(b) }
+            try {
+                post.readLoop { chunk ->
+                    synchronized(inbox) { for (b in chunk) inbox.add(b) }
+                }
+            } catch (_: Exception) {
+            } finally {
+                readerDone.set(true)
             }
-            readerDone.set(true)
         }
+        post.write(body)
         while (System.currentTimeMillis() < deadline && ack == null) {
             val frame = synchronized(inbox) {
                 val arr = ByteArray(inbox.size) { inbox[it] }
@@ -220,11 +239,15 @@ object Engine {
         val got = ack
         if (got == null) {
             c.phase = "ошибка подключения"
+            c.ready = false
+            cur.ready = false
             AppState.note("«${c.name}»: сервер не ответил.")
             return
         }
         if (got.optString("error").isNotEmpty()) {
             c.phase = "ошибка подключения"
+            c.ready = false
+            cur.ready = false
             AppState.note("«${c.name}»: ${got.optString("error")}")
             return
         }
@@ -234,6 +257,8 @@ object Engine {
         val sess = Crypto.open(wrap, cur.id, wrapped)
         if (sess == null || sess.size != 32) {
             c.phase = "ошибка подключения"
+            c.ready = false
+            cur.ready = false
             AppState.note("«${c.name}»: не удалось получить ключ соединения.")
             return
         }
@@ -250,8 +275,19 @@ object Engine {
             if (!ok) {
                 cur.id = oldId
                 cur.session = oldSess
+                cur.sig = oldSig
                 cur.ready = oldReady
                 c.ready = oldReady
+                // Возвращаем и выбор серверов в звеньях, иначе openFlow()
+                // пойдёт на новый сервер со старым chain_id.
+                advanced?.let { picks ->
+                    for (i in picks.indices) {
+                        if (i < c.hops.size) {
+                            c.hops[i].pick = picks[i]
+                            c.hops[i].sync()
+                        }
+                    }
+                }
                 c.phase = if (oldReady) "меняет цепочку" else "ошибка подключения"
                 AppState.note("«${c.name}»: проверка не прошла, прежняя цепочка остаётся.")
                 return
@@ -270,7 +306,7 @@ object Engine {
         if (!cur.ready || cur.session.size != 32) return null
         val hop = c.hops.firstOrNull() ?: return null
         hop.sync()
-        val srv = AppState.servers.firstOrNull { it.id == hop.serverId } ?: return null
+        val srv = AppState.servers.firstOrNull { it.id == hop.serverId && (hop.slot.isEmpty() || it.slot == hop.slot) } ?: return null
         val post = H2Post(srv.host(), srv.portOr().toIntOrNull() ?: 18443, "/api/v1/sync", "application/json", Engine::protect)
         if (!post.open()) {
             post.close()
@@ -292,6 +328,77 @@ object Engine {
         val key = Crypto.hkdfSha3(sec, "auth")
         val ct = Crypto.seal(key, chain, blob.toString().toByteArray(Charsets.UTF_8))
         return slot + "." + Wire.b64(ct, false)
+    }
+
+    fun reconnect(c: Chain) {
+        synchronized(lock) { live.remove(c.uid) }
+        c.ready = false
+        c.phase = "ожидает инициализации"
+        AppState.note("«${c.name}» переподключается.")
+        if (!AppState.enabled) return
+        thread(name = "reannounce", isDaemon = true) {
+            try {
+                announce(c)
+            } catch (_: Exception) {
+                c.phase = "ошибка подключения"
+                AppState.note("«${c.name}» не подключилась.")
+            }
+        }
+    }
+
+    fun linkState(): String {
+        if (!AppState.enabled) return "не подключена"
+        val list = synchronized(AppState) { AppState.chains.toList() }.filter { it.hops.isNotEmpty() }
+        if (list.isEmpty()) return "нет цепочек"
+        val ready = list.count { it.ready }
+        val errors = list.count { it.phase.contains("ошибка") }
+        val waiting = list.count { it.phase == "ожидает инициализации" || it.phase == "меняет цепочку" }
+        return when {
+            ready == list.size -> "работает"
+            ready > 0 && errors > 0 -> "работает частично"
+            ready > 0 -> "работает"
+            errors > 0 && waiting == 0 -> "ошибка подключения"
+            errors > 0 || waiting > 0 -> "подключается…"
+            else -> "ожидает инициализации"
+        }
+    }
+
+    fun linkDetail(): String {
+        if (!AppState.enabled) return "Туннель выключен. Телефон в обычной сети."
+        val list = synchronized(AppState) { AppState.chains.toList() }.filter { it.hops.isNotEmpty() }
+        if (list.isEmpty()) return "Нет цепочек с звеньями. Добавьте цепочку и звено."
+        val ready = list.count { it.ready }
+        val errors = list.count { it.phase.contains("ошибка") }
+        val waiting = list.size - ready - errors
+        val parts = mutableListOf("цепочек ${list.size}", "работают $ready")
+        if (errors > 0) parts.add("ошибки $errors")
+        if (waiting > 0) parts.add("ждут $waiting")
+        val bad = list.filter { it.phase.contains("ошибка") }.map { it.name }
+        return buildString {
+            append(parts.joinToString(" · "))
+            if (bad.isNotEmpty()) append("\nНе отвечают: ").append(bad.joinToString(", "))
+            when {
+                ready == 0 && errors > 0 ->
+                    append("\nПока цепочка не работает, её трафик не проходит. «Отключить» вернёт обычную сеть.")
+                ready == 0 && waiting > 0 ->
+                    append("\nИдёт объявление цепочки на узле.")
+            }
+        }
+    }
+
+    /** Путь работающей цепочки для главной страницы: «🇳🇱 VPS 1 → 🇸🇪 VPS 3». */
+    fun routeLine(): String {
+        if (!AppState.enabled) return ""
+        val list = synchronized(AppState) { AppState.chains.toList() }.filter { it.ready && it.hops.isNotEmpty() }
+        val c = list.firstOrNull() ?: return ""
+        val parts = c.hops.map { h ->
+            h.sync()
+            val srv = AppState.servers.firstOrNull { it.id == h.serverId && (h.slot.isEmpty() || it.slot == h.slot) }
+            val flag = if (srv == null) "" else Probe.flag(AppState.country[Probe.key(srv)])
+            listOf(flag, srv?.title() ?: h.domain).filter { it.isNotBlank() }.joinToString(" ")
+        }
+        val extra = if (list.size > 1) "  и ещё ${list.size - 1}" else ""
+        return parts.joinToString(" → ") + extra
     }
 
     fun reset() {

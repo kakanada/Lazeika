@@ -23,6 +23,7 @@ class TunnelService : VpnService() {
             return START_NOT_STICKY
         }
         startForeground(1, note())
+        guardBackgroundThreads()
         if (worker?.isAlive == true) return START_NOT_STICKY
         instance = this
         worker = thread(name = "tunnel", isDaemon = false) {
@@ -59,10 +60,12 @@ class TunnelService : VpnService() {
         val nat = TunNat(this, java.io.FileInputStream(fd.fileDescriptor), java.io.FileOutputStream(fd.fileDescriptor))
         this.nat = nat
         nat.start()
-        AppState.note("Подключено. Если приложение закроется, интернет телефона останется обычным.")
+        AppState.note("Туннель включён. Жду, пока цепочка ответит.")
         while (AppState.enabled && nat.running) {
             Engine.tick()
-            val wait = AppState.reannounce.coerceIn(15, 600)
+            // Узел забывает цепочку через 150 секунд без объявлений, поэтому
+            // даже при большой «смене сервера» объявляемся не реже раза в минуту.
+            val wait = minOf(AppState.reannounce.coerceIn(15, 600), 60)
             var left = wait * 1000
             while (left > 0 && AppState.enabled && nat.running) {
                 Thread.sleep(500)
@@ -116,5 +119,25 @@ class TunnelService : VpnService() {
         const val ACTION_STOP = "stop"
         @Volatile var instance: TunnelService? = null
         fun protect(socket: java.net.Socket): Boolean = instance?.protect(socket) ?: false
+
+        @Volatile private var guarded = false
+
+        /**
+         * Неожиданный сбой в фоновом потоке не должен ронять процесс и снимать
+         * VPN: поток завершается, подключение продолжает работать.
+         */
+        fun guardBackgroundThreads() {
+            if (guarded) return
+            guarded = true
+            val previous = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { t, e ->
+                if (t.name == "main") {
+                    previous?.uncaughtException(t, e)
+                } else {
+                    android.util.Log.e("Lazeyka", "сбой в потоке ${t.name}: ${e.javaClass.simpleName}", e)
+                    AppState.note("Сбой в фоне (${e.javaClass.simpleName}). Подключение продолжает работать.")
+                }
+            }
+        }
     }
 }

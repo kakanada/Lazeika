@@ -83,7 +83,11 @@ class H2Post(
     }
 
     fun readLoop(onData: (ByteArray) -> Unit) {
-        val input = ssl?.inputStream ?: return
+        val input = try {
+            ssl?.inputStream
+        } catch (_: Exception) {
+            null
+        } ?: return
         try {
             while (!failed) {
                 val head = readFully(input, 9) ?: break
@@ -96,7 +100,20 @@ class H2Post(
                         synchronized(writeLock) { output?.write(frame(4, 0x1, 0, ByteArray(0))); output?.flush() }
                     }
                     6 -> synchronized(writeLock) { output?.write(frame(6, 0x1, 0, payload)); output?.flush() }
-                    0 -> if (payload.isNotEmpty()) onData(payload)
+                    0 -> if (payload.isNotEmpty()) {
+                        onData(payload)
+                        // Окно потока пополняется по мере чтения, иначе большая
+                        // загрузка встанет на исчерпании 32 МиБ.
+                        synchronized(writeLock) {
+                            val o = output
+                            if (o != null) {
+                                o.write(frame(8, 0, 0, window(payload.size)))
+                                o.write(frame(8, 0, 1, window(payload.size)))
+                                o.flush()
+                            }
+                        }
+                    }
+                    3 -> { failed = true; break }
                     7 -> { failed = true; break }
                 }
             }
@@ -115,8 +132,8 @@ class H2Post(
     private fun headerBlock(): ByteArray {
         val out = ArrayList<Byte>()
         fun add(name: String, value: String) {
-            out.addAll(hpackInt(0, 4, name.length).toList())
-            out.addAll(name.toByteArray(Charsets.US_ASCII).toList())
+            out.add(0)
+            out.addAll(hpackString(name).toList())
             out.addAll(hpackString(value).toList())
         }
         add(":method", "POST")

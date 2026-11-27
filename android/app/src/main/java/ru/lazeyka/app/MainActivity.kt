@@ -53,6 +53,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        TunnelService.guardBackgroundThreads()
         AppState.load(this)
         Probe.start()
         if (!Crypto.ready) AppState.note("Проверка шифрования не прошла. Подключение отключено.")
@@ -132,12 +133,36 @@ class MainActivity : AppCompatActivity() {
         Page.LOGS -> "Логи"
     }
 
+    private fun stateColor(state: String) = when (state) {
+        "работает" -> OK
+        "ошибка подключения" -> BAD
+        else -> AMBER
+    }
+
+    private fun phaseColor(phase: String) = when {
+        phase == "работает" -> OK
+        phase.contains("ошибка") -> BAD
+        else -> AMBER
+    }
+
     private fun pageConnect() {
-        val st = label(if (AppState.enabled) "Подключено" else "Выключено", 28, if (AppState.enabled) OK else AMBER, true)
+        val state = Engine.linkState()
+        val st = label(state, 28, stateColor(state), true)
         st.tag = "conn-status"
         st.gravity = Gravity.CENTER
-        st.setPadding(0, dp(48), 0, dp(24))
+        st.setPadding(0, dp(48), 0, dp(12))
         pageRoot.addView(st)
+        val detail = label(Engine.linkDetail(), 14, MUTED, false)
+        detail.tag = "conn-detail"
+        detail.gravity = Gravity.CENTER
+        detail.setPadding(dp(24), 0, dp(24), dp(8))
+        pageRoot.addView(detail)
+        val route = label(Engine.routeLine(), 15, INK, false)
+        route.tag = "conn-route"
+        route.gravity = Gravity.CENTER
+        route.setPadding(dp(24), 0, dp(24), dp(24))
+        route.visibility = if (route.text.isBlank()) View.GONE else View.VISIBLE
+        pageRoot.addView(route)
         val power = button(if (AppState.enabled) "Отключить" else "Подключить", true)
         power.tag = "conn-power"
         power.setOnClickListener { toggle() }
@@ -150,25 +175,42 @@ class MainActivity : AppCompatActivity() {
     private fun pageServers() {
         if (AppState.servers.isEmpty()) pageRoot.addView(muted("Серверов пока нет."))
         for (s in AppState.servers.toList()) {
-            val box = col()
+            val box = plainCol()
             val key = Probe.key(s)
             val top = row()
             val flag = label(Probe.flag(AppState.country[key]), 22, INK, false)
             flag.tag = "flag-$key"
             flag.setPadding(0, 0, dp(10), 0)
             top.addView(flag)
-            top.addView(label(s.title(), 16, INK, true), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            box.addView(top)
+            val names = plainCol()
+            names.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            names.addView(label(s.title(), 16, INK, true))
             val ping = AppState.pingMs[key]
-            val line = label(serverLine(ping), 14, MUTED, false)
+            val line = label(serverLine(ping), 13, MUTED, false)
             line.tag = "ping-$key"
-            box.addView(line)
+            names.addView(line)
+            top.addView(names)
             val del = button("Удалить", false)
+            del.textSize = 12f
+            del.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
             del.setOnClickListener {
-                AppState.servers.remove(s)
-                AppState.touch(); AppState.save(this); show()
+                AlertDialog.Builder(this)
+                    .setTitle("Удалить сервер?")
+                    .setMessage("«${s.title()}» будет удалён из списка. Цепочки, где он используется, перестанут подключаться.")
+                    .setPositiveButton("Удалить") { _, _ ->
+                        AppState.servers.remove(s)
+                        AppState.touch()
+                        AppState.save(this)
+                        show()
+                    }
+                    .setNegativeButton("Отмена", null)
+                    .show()
             }
-            box.addView(del)
+            top.addView(del)
+            box.addView(top)
             pageRoot.addView(card(box))
         }
         val row = row()
@@ -195,14 +237,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun chainBlock(c: Chain): View {
-        val box = col()
+        val box = plainCol()
         val head = row()
         val open = openChains.contains(c.uid)
         head.addView(label(if (open) "▾" else "▸", 18, ACCENT, true).apply { setPadding(0, 0, dp(8), 0) })
         val name = label(c.name, 16, INK, true)
         name.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         head.addView(name)
-        val phase = label(c.phase, 13, AMBER, false)
+        val phase = label(c.phase, 13, phaseColor(c.phase), false)
         phase.tag = "phase-${c.uid}"
         head.addView(phase)
         head.setOnClickListener {
@@ -210,12 +252,21 @@ class MainActivity : AppCompatActivity() {
             show()
         }
         box.addView(head)
+        val again = button("Переподключить", false)
+        again.textSize = 12f
+        again.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(6) }
+        again.setOnClickListener { Engine.reconnect(c) }
+        box.addView(again)
         if (open) box.addView(chainEditor(c))
         return card(box)
     }
 
     private fun chainEditor(c: Chain): View {
-        val box = col()
+        val box = plainCol()
+        box.addView(section("Название"))
         val name = edit(c.name, "Название")
         name.setOnFocusChangeListener { _, has ->
             if (!has) {
@@ -224,133 +275,355 @@ class MainActivity : AppCompatActivity() {
                 AppState.save(this)
             }
         }
-        box.addView(label("Название", 14, INK, true))
         box.addView(name)
 
+        box.addView(section("Что заворачивать"))
+        val filters = row()
+        fun filterButton(text: String, run: () -> Unit) {
+            val b = button(text, false)
+            b.textSize = 12f
+            b.setPadding(dp(4), dp(6), dp(4), dp(6))
+            val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            lp.rightMargin = dp(6)
+            b.layoutParams = lp
+            b.setOnClickListener { run() }
+            filters.addView(b)
+        }
+        filterButton("Приложения") { editApps(c) }
+        filterButton("Домены") { editLines(c, true) }
+        filterButton("IP-адреса") { editLines(c, false) }
+        box.addView(filters)
+        box.addView(muted(filterSummary(c)).apply { setPadding(0, dp(6), 0, 0) })
+        if (slotBusy(c)) {
+            box.addView(muted("Этот слот уже стоит в другой цепочке. Одновременно работает только одна — для второй нужен отдельный ключ с сайта.").apply {
+                setTextColor(BAD)
+                setPadding(0, dp(6), 0, 0)
+            })
+        }
+
+        box.addView(section("Звенья"))
+        for ((index, h) in c.hops.withIndex()) {
+            val line = row()
+            line.setPadding(dp(10), dp(10), dp(10), dp(10))
+            line.background = round(FIELD)
+            line.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
+            val active = h.choices.getOrNull(h.pick)
+            val sid = active?.serverId ?: h.serverId
+            val slot = active?.slot ?: h.slot
+            val srv = AppState.servers.firstOrNull { it.id == sid && (slot.isEmpty() || it.slot == slot) }
+            val flag = if (srv == null) "" else Probe.flag(AppState.country[Probe.key(srv)])
+            line.addView(label(flag.ifBlank { "•" }, 18, INK, false).apply {
+                tag = "hop-flag-${c.uid}-$index"
+                setPadding(0, 0, dp(10), 0)
+            })
+            val titleText = when {
+                active != null && active.domain.isNotBlank() -> active.domain
+                srv != null -> srv.title()
+                h.domain.isNotBlank() -> h.domain
+                else -> "сервер"
+            }
+            val title = label(titleText, 14, INK, false)
+            title.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            line.addView(title)
+            line.addView(muted("настроить ›"))
+            line.setOnClickListener { editHop(c, index) }
+            box.addView(line)
+        }
+        val addHop = button("Добавить звено", false)
+        addHop.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+        addHop.setOnClickListener { addHop(c) }
+        box.addView(addHop)
+        val rest = check(
+            "Весь остальной трафик, который не забрали цепочки выше",
+            c.fallback
+        ) { on -> c.fallback = on; AppState.save(this) }
+        rest.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(8) }
+        box.addView(rest)
+        val del = button("Удалить цепочку", false)
+        del.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(12) }
+        del.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("Удалить цепочку?")
+                .setMessage("«${c.name}» будет удалена вместе с фильтрами и звеньями.")
+                .setPositiveButton("Удалить") { _, _ ->
+                    AppState.chains.remove(c)
+                    openChains.remove(c.uid)
+                    AppState.touch()
+                    AppState.save(this)
+                    show()
+                }
+                .setNegativeButton("Отмена", null)
+                .show()
+        }
+        box.addView(del)
+        return box
+    }
+
+    private fun slotBusy(c: Chain): Boolean {
+        val mine = c.hops.mapNotNull { it.slot.ifBlank { null } }.toSet()
+        if (mine.isEmpty()) return false
+        for (other in AppState.chains) {
+            if (other.uid == c.uid) continue
+            for (h in other.hops) if (h.slot.isNotEmpty() && h.slot in mine) return true
+        }
+        return false
+    }
+
+    private fun filterSummary(c: Chain): String {
+        val apps = c.apps.count { AppState.token(it).isNotEmpty() }
+        val domains = c.domains.count { AppState.token(it).isNotEmpty() }
+        val ips = c.ips.count { AppState.token(it).isNotEmpty() }
+        return "Приложений $apps · доменов $domains · адресов $ips"
+    }
+
+    private fun editApps(c: Chain) {
+        val box = col()
+        val search = edit("", "Найти приложение")
         val hide = CheckBox(this)
         hide.text = "Скрыть системные"
         hide.setTextColor(INK)
         hide.isChecked = true
-        val appsBox = col()
-        fun fill(apps: List<ApplicationInfo>) {
-            appsBox.removeAllViews()
-            val shown = apps.filter { info ->
+        hide.buttonTintList = android.content.res.ColorStateList.valueOf(ACCENT)
+        val list = col()
+        list.setPadding(0, 0, 0, 0)
+        val scroll = ScrollView(this)
+        scroll.addView(list)
+        scroll.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(300))
+        box.addView(search)
+        box.addView(hide)
+        box.addView(scroll)
+        var loaded = emptyList<ApplicationInfo>()
+        fun fill() {
+            list.removeAllViews()
+            val q = search.text.toString().trim().lowercase()
+            val shown = loaded.filter { info ->
                 val pkg = info.packageName
                 val system = info.flags and ApplicationInfo.FLAG_SYSTEM != 0 &&
                     info.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP == 0
-                c.apps.contains(pkg) || !hide.isChecked || !system
+                val label = info.loadLabel(packageManager).toString()
+                val hit = q.isEmpty() || label.lowercase().contains(q) || pkg.lowercase().contains(q)
+                hit && (c.apps.contains(pkg) || !hide.isChecked || !system)
             }.sortedBy { it.loadLabel(packageManager).toString().lowercase() }
             for (info in shown) {
-                val check = CheckBox(this)
-                check.text = info.loadLabel(packageManager).toString() + "\n" + info.packageName
-                check.setTextColor(INK)
-                check.isChecked = c.apps.contains(info.packageName)
-                check.setOnCheckedChangeListener { _, on ->
+                val row = CheckBox(this)
+                row.text = info.loadLabel(packageManager).toString()
+                row.setTextColor(INK)
+                row.isChecked = c.apps.contains(info.packageName)
+                row.buttonTintList = android.content.res.ColorStateList.valueOf(ACCENT)
+                row.setOnCheckedChangeListener { _, on ->
                     if (on) { if (!c.apps.contains(info.packageName)) c.apps.add(info.packageName) }
                     else c.apps.remove(info.packageName)
                     AppState.save(this)
                 }
-                appsBox.addView(check)
+                list.addView(row)
             }
+            if (shown.isEmpty()) list.addView(muted(if (loaded.isEmpty()) "Собираю список…" else "Ничего не найдено."))
         }
-        var loaded: List<ApplicationInfo> = emptyList()
-        hide.setOnCheckedChangeListener { _, _ -> fill(loaded) }
-        threadApps { list ->
-            loaded = list
-            ui.post { if (openChains.contains(c.uid)) fill(list) }
-        }
-        box.addView(label("Приложения", 14, INK, true))
-        box.addView(hide)
-        val appScroll = ScrollView(this)
-        appScroll.isNestedScrollingEnabled = true
-        appScroll.addView(appsBox)
-        appScroll.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(240))
-        box.addView(appScroll)
+        search.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, d: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, d: Int) { fill() }
+            override fun afterTextChanged(s: android.text.Editable?) {}
+        })
+        hide.setOnCheckedChangeListener { _, _ -> fill() }
+        fill()
+        dialog("Приложения", box) { show() }
+        Thread {
+            val apps = try { packageManager.getInstalledApplications(0) } catch (_: Exception) { emptyList() }
+            ui.post { loaded = apps; fill() }
+        }.start()
+    }
 
-        box.addView(label("Домены", 14, INK, true))
-        val domainRow = row()
-        val domainEdit = edit("", "example.com")
-        domainEdit.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        val addDomain = button("Добавить", true)
-        domainRow.addView(domainEdit); domainRow.addView(addDomain)
-        box.addView(domainRow)
-        val domainList = col()
-        box.addView(domainList)
-        fun paintDomains() {
-            domainList.removeAllViews()
-            for (d in c.domains.toList()) {
-                if (d.isBlank()) continue
-                val line = row()
-                line.addView(label(d, 14, INK, false), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                val rm = button("Убрать", false)
-                rm.setOnClickListener { c.domains.remove(d); AppState.save(this); paintDomains() }
-                line.addView(rm)
-                domainList.addView(line)
-            }
-        }
-        addDomain.setOnClickListener {
-            val v = domainEdit.text.toString().trim()
-            if (v.isNotEmpty() && !c.domains.contains(v)) c.domains.add(v)
-            domainEdit.setText("")
+    private fun editLines(c: Chain, domains: Boolean) {
+        val source = if (domains) c.domains else c.ips
+        val edit = edit(source.joinToString("\n"), if (domains) "example.com" else "1.2.3.4")
+        edit.minLines = 8
+        val box = col()
+        box.addView(muted("По одному значению на строку. Строка с # — заметка, она сохранится и в отбор не войдёт."))
+        box.addView(edit)
+        dialog(if (domains) "Домены" else "IP-адреса", box) {
+            val lines = edit.text.toString().split('\n').map { it.trim() }.toMutableList()
+            if (domains) c.domains = lines else c.ips = lines
             AppState.save(this)
-            paintDomains()
+            show()
         }
-        paintDomains()
+    }
 
-        box.addView(label("Адреса", 14, INK, true))
-        val ipRow = row()
-        val ipEdit = edit("", "1.2.3.4")
-        ipEdit.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        val addIp = button("Добавить", true)
-        ipRow.addView(ipEdit); ipRow.addView(addIp)
-        box.addView(ipRow)
-        val ipList = col()
-        box.addView(ipList)
-        fun paintIps() {
-            ipList.removeAllViews()
-            for (d in c.ips.toList()) {
-                if (d.isBlank()) continue
-                val line = row()
-                line.addView(label(d, 14, INK, false), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                val rm = button("Убрать", false)
-                rm.setOnClickListener { c.ips.remove(d); AppState.save(this); paintIps() }
-                line.addView(rm)
-                ipList.addView(line)
+    private fun editHop(c: Chain, index: Int) {
+        if (index !in c.hops.indices) return
+        val hop = c.hops[index]
+        val pool = AppState.servers.toList()
+        if (pool.isEmpty()) { AppState.note("Сначала добавьте сервер."); return }
+
+        // Работаем с копией: «Отмена» не должна менять звено.
+        val choices = hop.choices.map { it.copy() }.toMutableList()
+        if (choices.isEmpty()) {
+            val s0 = pool.firstOrNull()
+            if (s0 != null) choices.add(Choice(s0.id, s0.host(), s0.slot))
+        }
+        var pick = if (hop.pick in choices.indices) hop.pick else 0
+        var position = index
+
+        val box = col()
+        box.addView(muted("Выберите сервер и домен, затем нажмите «ОК». Если в звене несколько серверов, клиент будет переключаться между ними."))
+        val choiceList = col()
+        fun paintChoices() {
+            choiceList.removeAllViews()
+            if (choices.isEmpty()) return
+            if (pick !in choices.indices) pick = 0
+            choices.forEachIndexed { i, ch ->
+                val mark = if (i == pick) " · сейчас" else ""
+                choiceList.addView(label((ch.domain.ifBlank { ch.serverId }) + mark, 14, INK, false))
             }
         }
-        addIp.setOnClickListener {
-            val v = ipEdit.text.toString().trim()
-            if (v.isNotEmpty() && !c.ips.contains(v)) c.ips.add(v)
-            ipEdit.setText("")
-            AppState.save(this)
-            paintIps()
-        }
-        paintIps()
+        box.addView(choiceList)
+        paintChoices()
 
-        box.addView(label("Звенья", 14, INK, true))
-        for (h in c.hops.toList()) {
-            val line = row()
-            line.addView(label(h.domain.ifBlank { "сервер" }, 14, INK, false), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            val rm = button("Убрать", false)
-            rm.setOnClickListener { c.hops.remove(h); AppState.touch(); AppState.save(this); show() }
-            line.addView(rm)
-            box.addView(line)
+        val names = pool.map { it.title() }.toTypedArray()
+        var serverAt = pool.indexOfFirst { it.id == choices.getOrNull(pick)?.serverId }.coerceAtLeast(0)
+        val serverBtn = button(names[serverAt], false)
+        var domain = choices.getOrNull(pick)?.domain.orEmpty()
+        if (domain.isBlank()) domain = pool[serverAt].host()
+        val domainBtn = button(domain.ifBlank { "Домен" }, false)
+        fun domainsOf(i: Int) = pool.getOrNull(i)?.domains?.ifEmpty { listOf(pool[i].host()) } ?: emptyList()
+
+        fun applySelection() {
+            val s = pool.getOrNull(serverAt) ?: return
+            val d = domain.ifBlank { s.host() }
+            if (d.isBlank()) return
+            val at = choices.indexOfFirst { it.serverId == s.id && it.domain == d }
+            if (at >= 0) {
+                pick = at
+            } else if (choices.size == 1) {
+                choices[0] = Choice(s.id, d, s.slot)
+                pick = 0
+            } else {
+                choices.add(Choice(s.id, d, s.slot))
+                pick = choices.lastIndex
+            }
+            serverAt = pool.indexOfFirst { it.id == s.id }.coerceAtLeast(0)
+            domain = d
+            serverBtn.text = pool[serverAt].title()
+            domainBtn.text = d
+            paintChoices()
         }
-        val addHop = button("Добавить звено", false)
-        addHop.setOnClickListener { addHop(c) }
-        box.addView(addHop)
-        val rest = CheckBox(this)
-        rest.text = "Весь остальной трафик, который не забрали цепочки выше"
-        rest.setTextColor(INK)
-        rest.isChecked = c.fallback
-        rest.setOnCheckedChangeListener { _, on -> c.fallback = on; AppState.save(this) }
-        box.addView(rest)
-        val del = button("Удалить цепочку", false)
-        del.setOnClickListener {
-            AppState.chains.remove(c); openChains.remove(c.uid); AppState.touch(); AppState.save(this); show()
+
+        serverBtn.setOnClickListener {
+            AlertDialog.Builder(this).setTitle("Сервер").setItems(names) { _, which ->
+                serverAt = which
+                serverBtn.text = names[which]
+                val ds = domainsOf(which)
+                if (domain !in ds) domain = ds.firstOrNull().orEmpty()
+                domainBtn.text = domain.ifBlank { "Домен" }
+            }.show()
         }
-        box.addView(del)
-        return box
+        domainBtn.setOnClickListener {
+            val ds = domainsOf(serverAt).toTypedArray()
+            if (ds.isEmpty()) return@setOnClickListener
+            AlertDialog.Builder(this).setTitle("Домен").setItems(ds) { _, which ->
+                domain = ds[which]
+                domainBtn.text = domain
+            }.show()
+        }
+
+        val addSrv = button("Добавить сервер в это звено", false)
+        addSrv.setOnClickListener {
+            val s = pool[serverAt]
+            val d = domain.ifBlank { s.host() }
+            if (d.isNotBlank()) {
+                val at = choices.indexOfFirst { it.serverId == s.id && it.domain == d }
+                if (at < 0) choices.add(Choice(s.id, d, s.slot))
+                pick = if (at >= 0) at else choices.lastIndex
+                paintChoices()
+            }
+        }
+        val delSrv = button("Удалить сервер из звена", false)
+        delSrv.setOnClickListener {
+            if (choices.size <= 1) {
+                AppState.note("В звене должен остаться хотя бы один сервер.")
+                return@setOnClickListener
+            }
+            choices.removeAt(pick.coerceIn(choices.indices))
+            if (pick >= choices.size) pick = choices.lastIndex
+            paintChoices()
+        }
+
+        val modes = arrayOf("Автоматически", "Включён", "Выключен")
+        val modeValues = arrayOf("auto", "on", "off")
+        var modeAt = modeValues.indexOf(hop.skipMode).coerceAtLeast(0)
+        val modeBtn = button(modes[modeAt], false)
+        modeBtn.setOnClickListener {
+            AlertDialog.Builder(this).setTitle("Если сервер недоступен").setItems(modes) { _, which ->
+                modeAt = which
+                modeBtn.text = modes[which]
+            }.show()
+        }
+        val nEdit = edit(hop.maxN.toString(), "0")
+        val mEdit = edit(hop.maxM.toString(), "0")
+        nEdit.inputType = InputType.TYPE_CLASS_NUMBER
+        mEdit.inputType = InputType.TYPE_CLASS_NUMBER
+        val srvRow = row()
+        addSrv.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) }
+        delSrv.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        srvRow.addView(addSrv)
+        srvRow.addView(delSrv)
+        box.addView(label("Сервер", 14, INK, true)); box.addView(serverBtn)
+        box.addView(label("Домен", 14, INK, true)); box.addView(domainBtn)
+        box.addView(srvRow)
+        box.addView(label("Если сервер недоступен", 14, INK, true)); box.addView(modeBtn)
+        box.addView(label("Подряд не больше", 14, INK, true)); box.addView(nEdit)
+        box.addView(label("Всего не больше", 14, INK, true)); box.addView(mEdit)
+
+        val move = row()
+        val left = button("Левее", false)
+        val right = button("Правее", false)
+        val posLabel = muted("")
+        fun paintPosition() {
+            posLabel.text = "Позиция ${position + 1} из ${c.hops.size}"
+        }
+        left.setOnClickListener {
+            if (position > 0) { position--; paintPosition() }
+        }
+        right.setOnClickListener {
+            if (position + 1 < c.hops.size) { position++; paintPosition() }
+        }
+        paintPosition()
+        move.addView(left); move.addView(right)
+        box.addView(move)
+        box.addView(posLabel)
+
+        val scroll = ScrollView(this); scroll.addView(box)
+        AlertDialog.Builder(this).setTitle("Звено цепочки").setView(scroll)
+            .setPositiveButton("ОК") { _, _ ->
+                applySelection()
+                hop.choices = choices
+                hop.pick = pick
+                hop.sync()
+                hop.skipMode = modeValues[modeAt]
+                hop.maxN = nEdit.text.toString().toIntOrNull()?.coerceIn(0, 8) ?: hop.maxN
+                hop.maxM = mEdit.text.toString().toIntOrNull()?.coerceIn(0, 16) ?: hop.maxM
+                if (position != index) {
+                    c.hops.removeAt(index)
+                    c.hops.add(position.coerceIn(0, c.hops.size), hop)
+                }
+                AppState.touch(); AppState.save(this); show()
+            }
+            .setNegativeButton("Отмена", null)
+            .setNeutralButton("Убрать звено") { _, _ ->
+                c.hops.removeAt(index); AppState.touch(); AppState.save(this); show()
+            }
+            .show()
     }
 
     private fun threadApps(done: (List<ApplicationInfo>) -> Unit) {
@@ -365,18 +638,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun pageSettings() {
-        val bypass = CheckBox(this)
-        bypass.text = "Разрешить обход"
-        bypass.setTextColor(INK)
-        bypass.isChecked = AppState.bypass
+        val bypass = check("Разрешить обход", AppState.bypass) { }
         pageRoot.addView(bypass)
         pageRoot.addView(muted("Если сервер в звене не отвечает, соединение может пойти через следующий."))
-        pageRoot.addView(label("Смена сервера", 14, INK, true))
+        pageRoot.addView(section("Смена сервера"))
         val sec = edit(AppState.reannounce.toString(), "60")
         sec.inputType = InputType.TYPE_CLASS_NUMBER
         pageRoot.addView(sec)
-        pageRoot.addView(muted("Как часто переключаться на следующий сервер в звене, если их несколько. От 15 до 600 секунд."))
+        pageRoot.addView(muted("Как часто переключаться на следующий сервер в звене, если их несколько. От 15 до 600 секунд. Объявление на узле повторяется не реже раза в минуту."))
         val save = button("Сохранить", true)
+        save.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(12) }
         save.setOnClickListener {
             AppState.bypass = bypass.isChecked
             AppState.reannounce = sec.text.toString().toIntOrNull()?.coerceIn(15, 600) ?: 60
@@ -385,7 +659,7 @@ class MainActivity : AppCompatActivity() {
             AppState.note("Настройки сохранены.")
         }
         pageRoot.addView(save)
-        pageRoot.addView(label("Справка", 18, INK, true).apply { setPadding(0, dp(20), 0, dp(8)) })
+        pageRoot.addView(section("Справка"))
         pageRoot.addView(label("Лазейка", 20, INK, true))
         pageRoot.addView(label("Версия ${BuildConfig.VERSION_NAME}", 15, INK, false))
         pageRoot.addView(label("Автор Mechanic", 15, INK, false))
@@ -402,12 +676,31 @@ class MainActivity : AppCompatActivity() {
     private fun refreshLive() {
         val st = pageRoot.findViewWithTag<TextView>("conn-status")
         if (st != null) {
-            st.text = if (AppState.enabled) "Подключено" else "Выключено"
-            st.setTextColor(if (AppState.enabled) OK else AMBER)
+            val state = Engine.linkState()
+            st.text = state
+            st.setTextColor(stateColor(state))
+        }
+        pageRoot.findViewWithTag<TextView>("conn-detail")?.text = Engine.linkDetail()
+        pageRoot.findViewWithTag<TextView>("conn-route")?.let {
+            it.text = Engine.routeLine()
+            it.visibility = if (it.text.isBlank()) View.GONE else View.VISIBLE
         }
         val power = pageRoot.findViewWithTag<Button>("conn-power")
         if (power != null) power.text = if (AppState.enabled) "Отключить" else "Подключить"
-        for (c in AppState.chains) pageRoot.findViewWithTag<TextView>("phase-${c.uid}")?.let { it.text = c.phase }
+        for (c in AppState.chains) {
+            pageRoot.findViewWithTag<TextView>("phase-${c.uid}")?.let {
+                it.text = c.phase
+                it.setTextColor(phaseColor(c.phase))
+            }
+            for ((index, h) in c.hops.withIndex()) {
+                val active = h.choices.getOrNull(h.pick)
+                val sid = active?.serverId ?: h.serverId
+                val slot = active?.slot ?: h.slot
+                val srv = AppState.servers.firstOrNull { it.id == sid && (slot.isEmpty() || it.slot == slot) } ?: continue
+                val flag = Probe.flag(AppState.country[Probe.key(srv)])
+                if (flag.isNotEmpty()) pageRoot.findViewWithTag<TextView>("hop-flag-${c.uid}-$index")?.text = flag
+            }
+        }
         for (s in AppState.servers) {
             val key = Probe.key(s)
             pageRoot.findViewWithTag<TextView>("ping-$key")?.text = serverLine(AppState.pingMs[key])
@@ -428,6 +721,10 @@ class MainActivity : AppCompatActivity() {
         if (AppState.chains.none { it.hops.isNotEmpty() }) {
             AppState.note("Сначала соберите цепочку.")
             return
+        }
+        for (c in AppState.chains) if (c.hops.isNotEmpty()) {
+            c.ready = false
+            c.phase = "ожидает инициализации"
         }
         val prep = VpnService.prepare(this)
         if (prep != null) vpnAsk.launch(prep) else startService(Intent(this, TunnelService::class.java))
@@ -524,6 +821,25 @@ class MainActivity : AppCompatActivity() {
         return v
     }
 
+    private fun plainCol(): LinearLayout {
+        val v = LinearLayout(this)
+        v.orientation = LinearLayout.VERTICAL
+        return v
+    }
+
+    private fun section(text: String): TextView =
+        label(text, 14, INK, true).apply { setPadding(0, dp(14), 0, dp(4)) }
+
+    private fun check(text: String, on: Boolean, changed: (Boolean) -> Unit): CheckBox {
+        val c = CheckBox(this)
+        c.text = text
+        c.setTextColor(INK)
+        c.isChecked = on
+        c.buttonTintList = android.content.res.ColorStateList.valueOf(ACCENT)
+        c.setOnCheckedChangeListener { _, v -> changed(v) }
+        return c
+    }
+
     private fun row(): LinearLayout {
         val v = LinearLayout(this)
         v.orientation = LinearLayout.HORIZONTAL
@@ -558,7 +874,12 @@ class MainActivity : AppCompatActivity() {
         b.text = text
         b.isAllCaps = false
         b.setTextColor(if (primary) Color.parseColor("#24180d") else INK)
-        b.background = if (primary) round(ACCENT) else null
+        b.background = round(if (primary) ACCENT else CARD2)
+        b.stateListAnimator = null
+        b.elevation = 0f
+        b.minWidth = 0
+        b.minimumWidth = 0
+        b.setPadding(dp(12), dp(6), dp(12), dp(6))
         return b
     }
 
@@ -574,11 +895,13 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private val BG = Color.parseColor("#12151c")
         private val CARD = Color.parseColor("#1c2230")
+        private val CARD2 = Color.parseColor("#2a3345")
         private val FIELD = Color.parseColor("#10141c")
         private val INK = Color.parseColor("#e8edf5")
         private val MUTED = Color.parseColor("#a9b4c4")
         private val AMBER = Color.parseColor("#e0a15a")
         private val ACCENT = Color.parseColor("#e0a15a")
         private val OK = Color.parseColor("#9ddeb6")
+        private val BAD = Color.parseColor("#f0b4b0")
     }
 }

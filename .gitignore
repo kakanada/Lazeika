@@ -19,3 +19,4 @@ cpp/src/app_build.txt
 cpp-src.tar
 /tools/
 /backup/
+state.tmp.json

@@ -15,10 +15,14 @@ import android.os.Looper
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
@@ -388,6 +392,8 @@ class MainActivity : AppCompatActivity() {
         return "Приложений $apps · доменов $domains · адресов $ips"
     }
 
+    private data class AppRow(val pkg: String, val label: String, val system: Boolean, val dup: Boolean = false)
+
     private fun editApps(c: Chain) {
         val box = col()
         val search = edit("", "Найти приложение")
@@ -396,40 +402,58 @@ class MainActivity : AppCompatActivity() {
         hide.setTextColor(INK)
         hide.isChecked = true
         hide.buttonTintList = android.content.res.ColorStateList.valueOf(ACCENT)
-        val list = col()
-        list.setPadding(0, 0, 0, 0)
-        val scroll = ScrollView(this)
-        scroll.addView(list)
-        scroll.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(300))
+
+        // ListView, а не сотни чекбоксов в ScrollView: тот вариант вешал
+        // главный поток на несколько секунд и давал ANR.
+        val list = ListView(this)
+        list.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(320))
+        list.divider = null
+        val empty = muted("Собираю список…")
+        empty.setPadding(dp(8), dp(12), dp(8), dp(12))
+        val items = ArrayList<AppRow>()
+        var loaded: List<AppRow> = emptyList()
+
+        val adapter = object : BaseAdapter() {
+            override fun getCount() = items.size
+            override fun getItem(position: Int): Any = items[position]
+            override fun getItemId(position: Int) = position.toLong()
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val row = (convertView as? CheckBox) ?: CheckBox(this@MainActivity).apply {
+                    setTextColor(INK)
+                    buttonTintList = android.content.res.ColorStateList.valueOf(ACCENT)
+                    setPadding(dp(4), dp(8), dp(4), dp(8))
+                }
+                val item = items[position]
+                row.setOnCheckedChangeListener(null)
+                row.text = if (item.dup) "${item.label} · ${item.pkg}" else item.label
+                row.isChecked = c.apps.contains(item.pkg)
+                row.setOnCheckedChangeListener { _, on ->
+                    if (on) { if (!c.apps.contains(item.pkg)) c.apps.add(item.pkg) }
+                    else c.apps.remove(item.pkg)
+                    AppState.save(this@MainActivity)
+                }
+                return row
+            }
+        }
+        list.adapter = adapter
+        list.emptyView = empty
+
         box.addView(search)
         box.addView(hide)
-        box.addView(scroll)
-        var loaded = emptyList<ApplicationInfo>()
+        box.addView(list)
+        box.addView(empty)
+
         fun fill() {
-            list.removeAllViews()
             val q = search.text.toString().trim().lowercase()
-            val shown = loaded.filter { info ->
-                val pkg = info.packageName
-                val system = info.flags and ApplicationInfo.FLAG_SYSTEM != 0 &&
-                    info.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP == 0
-                val label = info.loadLabel(packageManager).toString()
-                val hit = q.isEmpty() || label.lowercase().contains(q) || pkg.lowercase().contains(q)
-                hit && (c.apps.contains(pkg) || !hide.isChecked || !system)
-            }.sortedBy { it.loadLabel(packageManager).toString().lowercase() }
-            for (info in shown) {
-                val row = CheckBox(this)
-                row.text = info.loadLabel(packageManager).toString()
-                row.setTextColor(INK)
-                row.isChecked = c.apps.contains(info.packageName)
-                row.buttonTintList = android.content.res.ColorStateList.valueOf(ACCENT)
-                row.setOnCheckedChangeListener { _, on ->
-                    if (on) { if (!c.apps.contains(info.packageName)) c.apps.add(info.packageName) }
-                    else c.apps.remove(info.packageName)
-                    AppState.save(this)
-                }
-                list.addView(row)
+            items.clear()
+            for (row in loaded) {
+                val hit = q.isEmpty() || row.label.lowercase().contains(q) || row.pkg.lowercase().contains(q)
+                if (!hit) continue
+                if (!c.apps.contains(row.pkg) && hide.isChecked && row.system) continue
+                items.add(row)
             }
-            if (shown.isEmpty()) list.addView(muted(if (loaded.isEmpty()) "Собираю список…" else "Ничего не найдено."))
+            adapter.notifyDataSetChanged()
+            if (loaded.isNotEmpty() && items.isEmpty()) empty.text = "Ничего не найдено."
         }
         search.addTextChangedListener(object : android.text.TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, d: Int) {}
@@ -440,8 +464,23 @@ class MainActivity : AppCompatActivity() {
         fill()
         dialog("Приложения", box) { show() }
         Thread {
-            val apps = try { packageManager.getInstalledApplications(0) } catch (_: Exception) { emptyList() }
-            ui.post { loaded = apps; fill() }
+            val infos = try { packageManager.getInstalledApplications(0) } catch (_: Exception) { emptyList() }
+            val rows = infos.map { info ->
+                val label = try {
+                    info.loadLabel(packageManager).toString()
+                } catch (_: Exception) {
+                    info.packageName
+                }
+                AppRow(
+                    info.packageName,
+                    label,
+                    info.flags and ApplicationInfo.FLAG_SYSTEM != 0 &&
+                        info.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP == 0
+                )
+            }.sortedBy { it.label.lowercase() }
+            val counts = rows.groupingBy { it.label }.eachCount()
+            val ready = rows.map { if ((counts[it.label] ?: 0) > 1) it.copy(dup = true) else it }
+            ui.post { loaded = ready; fill() }
         }.start()
     }
 
@@ -796,10 +835,20 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun dialog(title: String, view: View, ok: () -> Unit) {
-        AlertDialog.Builder(this).setTitle(title).setView(view)
+    private fun dialog(title: String, view: View, ok: () -> Unit): AlertDialog {
+        val d = AlertDialog.Builder(this).setTitle(title).setView(view)
             .setPositiveButton("ОК") { _, _ -> ok() }
-            .setNegativeButton("Отмена", null).show()
+            .setNegativeButton("Отмена", null)
+            .create()
+        // Не отдаём фокус первому полю: иначе клавиатура открывается сразу и
+        // закрывает и список, и кнопку «ОК».
+        view.isFocusableInTouchMode = true
+        d.setOnShowListener {
+            d.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN)
+            view.requestFocus()
+        }
+        d.show()
+        return d
     }
 
     private fun card(inner: View): View {

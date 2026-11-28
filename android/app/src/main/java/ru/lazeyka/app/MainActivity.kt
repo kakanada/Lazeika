@@ -810,6 +810,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshLive() {
+        if (!AppState.enabled && checkReport.startsWith("«")) checkReport = ""
         if (isFinishing || isDestroyed) return
         val st = pageRoot.findViewWithTag<TextView>("conn-status")
         if (st != null) {
@@ -850,6 +851,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun toggle() {
         if (!Crypto.ready) return
+        checkReport = ""
         if (AppState.enabled) {
             startService(Intent(this, TunnelService::class.java).setAction(TunnelService.ACTION_STOP))
             AppState.enabled = false

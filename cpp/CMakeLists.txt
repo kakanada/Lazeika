@@ -56,6 +56,20 @@ if(WIN32)
         third_party/lwip)
     target_link_libraries(myproxy PRIVATE lwip)
 
+    # Клиентское API службы (lazeyka_tun::Client, QueryStatus) живёт в
+    # tun_helper.cpp — там же точка входа myproxy-tun.exe. Чтобы myproxy.exe
+    # мог говорить со службой, собираем этот же файл ещё раз объектной
+    # библиотекой, переименовав main: второй точки входа в GUI-приложении быть
+    # не должно. Сам myproxy-tun.exe собирается ниже как раньше.
+    add_library(lazeyka_tun_client OBJECT src/tun_helper.cpp)
+    target_include_directories(lazeyka_tun_client PRIVATE
+        src third_party/wintun/include)
+    target_compile_definitions(lazeyka_tun_client PRIVATE
+        UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00
+        main=lazeyka_tun_helper_main_unused)
+    target_sources(myproxy PRIVATE $<TARGET_OBJECTS:lazeyka_tun_client>)
+    target_link_libraries(myproxy PRIVATE advapi32 shell32 ole32 setupapi)
+
     add_executable(myproxy-tun src/tun_helper.cpp)
     set_target_properties(myproxy-tun PROPERTIES OUTPUT_NAME "myproxy-tun")
     target_include_directories(myproxy-tun PRIVATE src third_party/wintun/include)

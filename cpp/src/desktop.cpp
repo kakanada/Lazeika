@@ -2302,6 +2302,34 @@ const wchar_t* windowsZoneName(const QString& iana, const QString& cc) {
     if (cc == "CN" || cc == "HK") return L"China Standard Time";
     if (cc == "SG") return L"Singapore Standard Time";
     if (cc == "AU") return L"AUS Eastern Standard Time";
+    if (cc == "IL") return L"Israel Standard Time";
+    if (cc == "TR") return L"Turkey Standard Time";
+    if (cc == "IN") return L"India Standard Time";
+    if (cc == "AE") return L"Arabian Standard Time";
+    if (cc == "SA") return L"Arab Standard Time";
+    if (cc == "BR") return L"E. South America Standard Time";
+    if (cc == "MX") return L"Central Standard Time (Mexico)";
+    if (cc == "AR") return L"Argentina Standard Time";
+    if (cc == "CL") return L"Pacific SA Standard Time";
+    if (cc == "ZA") return L"South Africa Standard Time";
+    if (cc == "EG") return L"Egypt Standard Time";
+    if (cc == "KR") return L"Korea Standard Time";
+    if (cc == "TW") return L"Taipei Standard Time";
+    if (cc == "NZ") return L"New Zealand Standard Time";
+    if (cc == "KZ") return L"Central Asia Standard Time";
+    if (cc == "BY") return L"Belarus Standard Time";
+    if (cc == "GE") return L"Georgian Standard Time";
+    if (cc == "AM") return L"Caucasus Standard Time";
+    if (cc == "MD") return L"E. Europe Standard Time";
+    if (cc == "RS") return L"Central Europe Standard Time";
+    if (cc == "HR") return L"Central European Standard Time";
+    if (cc == "SI") return L"Central Europe Standard Time";
+    if (cc == "IS") return L"Greenwich Standard Time";
+    if (cc == "LU") return L"W. Europe Standard Time";
+    if (cc == "MT") return L"W. Europe Standard Time";
+    if (cc == "ID") return L"SE Asia Standard Time";
+    if (cc == "MY" || cc == "PH") return L"Singapore Standard Time";
+    if (cc == "TH" || cc == "VN") return L"SE Asia Standard Time";
     return L"UTC";
 }
 
@@ -2401,6 +2429,106 @@ struct PlaceZone {
 QHash<QString, PlaceZone> placeByIp;
 std::mutex placeMu;
 
+// Язык браузера живёт в его файлах и читается только при запуске. Браузер,
+// который уже работает, держит прежний язык в памяти и при случае
+// перезаписывает файлы обратно. Поэтому подключённый клиент следит: как
+// только все браузеры закрылись, файлы снова получают маскировку, и
+// следующее открытие браузера уже подставляет язык сервера.
+std::atomic<bool> gMaskBrowserDirty{true};
+std::atomic<bool> gMaskBrowserWasRunning{false};
+std::mutex gAutoMu;
+QString gAutoProfile;  // "<страна>|<IANA>" текущего выходного узла для профиля «авто»
+
+QString autoMaskProfile() {
+    std::lock_guard<std::mutex> g(gAutoMu);
+    return gAutoProfile;
+}
+
+void setAutoMaskProfile(const QString& v) {
+    std::lock_guard<std::mutex> g(gAutoMu);
+    gAutoProfile = v;
+}
+
+bool maskBrowserFilesApplied(const QString& tag) {
+    const QString selected = browserSelectedLanguages(tag);
+    const QString accept = browserAcceptLanguages(tag);
+    int checked = 0;
+    for (const BrowserProfileFile& file : chromiumLocalStateFiles()) {
+        QFile f(file.path);
+        if (!f.open(QIODevice::ReadOnly)) continue;
+        QJsonParseError err{};
+        QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &err);
+        f.close();
+        if (err.error != QJsonParseError::NoError || !doc.isObject()) return false;
+        QJsonObject intl = doc.object().value("intl").toObject();
+        if (intl.value("app_locale").toString() != tag) return false;
+        checked++;
+    }
+    for (const BrowserProfileFile& file : chromiumProfileFiles()) {
+        QFile f(file.path);
+        if (!f.open(QIODevice::ReadOnly)) continue;
+        QJsonParseError err{};
+        QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &err);
+        f.close();
+        if (err.error != QJsonParseError::NoError || !doc.isObject()) return false;
+        QJsonObject intl = doc.object().value("intl").toObject();
+        if (intl.value("selected_languages").toString() != selected) return false;
+        if (intl.contains("accept_languages") && intl.value("accept_languages").toString() != accept) return false;
+        checked++;
+    }
+    for (const QString& jsPath : firefoxUserJsFiles()) {
+        QFile f(jsPath);
+        if (!f.open(QIODevice::ReadOnly)) continue;
+        const QString text = QString::fromUtf8(f.readAll());
+        f.close();
+        if (!text.contains("// Lazeyka mask begin") || !text.contains(tag)) return false;
+        checked++;
+    }
+    (void)checked;
+    return true;
+}
+
+QString maskProfileTag() {
+    QString profile;
+    bool want = true;
+    {
+        std::lock_guard<std::mutex> g(settingsMu);
+        profile = GSettings.timeProfile.trimmed();
+        want = GSettings.maskBrowsers;
+    }
+    if (!want || profile.isEmpty() || profile == "native") return {};
+    if (profile == "auto") profile = autoMaskProfile();
+    if (profile.isEmpty()) return {};
+    return bcp47ForCountry(profile.section('|', 0, 0));
+}
+
+// Вызывается таймером окна while подключено. Пока браузеры открыты, файлы
+// не трогаем (они всё равно будут перезаписаны), а как только закрылись —
+// возвращаем маскировку, чтобы следующее открытие было с языком сервера.
+void maskBrowserTick() {
+    if (!S) return;
+    bool enabled = false;
+    { std::lock_guard<std::mutex> g(S->mu); enabled = S->enabled; }
+    if (!enabled) {
+        gMaskBrowserDirty = true;
+        gMaskBrowserWasRunning = false;
+        return;
+    }
+    const QString tag = maskProfileTag();
+    if (tag.isEmpty()) return;
+    if (!runningBrowserExes().isEmpty()) {
+        gMaskBrowserWasRunning = true;
+        return;
+    }
+    if (!gMaskBrowserDirty.load() && !gMaskBrowserWasRunning.load()) return;
+    const bool sawRunning = gMaskBrowserWasRunning.exchange(false);
+    gMaskBrowserDirty = false;
+    if (maskBrowserFilesApplied(tag)) return;
+    if (applyMaskedBrowsers(tag))
+        maskLog(sawRunning ? "Маскировка: браузер закрыт, язык применён заново. Откройте его снова."
+                           : "Маскировка: язык браузеров применён.");
+}
+
 void syncRegionTime(bool connected) {
     QString profile = "native";
     bool maskLocale = true, maskBrowsers = true, maskEnv = true;
@@ -2414,6 +2542,10 @@ void syncRegionTime(bool connected) {
     if (!connected || profile.isEmpty() || profile == "native") {
         restoreSavedTime();
         return;
+    }
+    if (profile == "auto") {
+        profile = autoMaskProfile();
+        if (profile.isEmpty()) return;  // страна текущего узла ещё не определилась
     }
     QString cc = profile.section('|', 0, 0);
     QString iana = profile.section('|', 1, 1);
@@ -2434,6 +2566,8 @@ void syncRegionTime(bool connected) {
     }
     if (maskBrowsers) browserOk = applyMaskedBrowsers(tag);
     else restoreMaskedBrowserFiles();
+    gMaskBrowserDirty = true;
+    gMaskBrowserWasRunning = false;
     if (maskEnv) applyMaskedEnv();
     else restoreMaskedEnv();
     if (!maskLocale && !maskBrowsers) return;
@@ -3758,6 +3892,56 @@ public:
             } else syncRegionTime(true);
         } else repairCaptureProxy();
         undoFirefoxOverride();
+        // Браузер читает язык только при запуске и перезаписывает файлы при
+        // выходе. Пока он открыт, удерживать маскировку в файлах бессмысленно;
+        // после закрытия возвращаем её, чтобы следующее открытие было с
+        // языком сервера. Заодно один раз напоминаем перезапустить браузер.
+        auto* maskTimer = new QTimer(this);
+        connect(maskTimer, &QTimer::timeout, this, [this] {
+            maskBrowserTick();
+            bool on = false;
+            { std::lock_guard<std::mutex> g(S->mu); on = S->enabled; }
+            // Профиль «авто»: время, язык и браузеры следуют за текущим
+            // выходным узлом. При ротации серверов профиль переключается сам.
+            QString prof;
+            { std::lock_guard<std::mutex> g(settingsMu); prof = GSettings.timeProfile.trimmed(); }
+            if (on && prof == "auto") {
+                QString key;
+                {
+                    std::lock_guard<std::mutex> g(S->mu);
+                    QString sid, slot;
+                    for (auto& c : S->chains) {
+                        if (c.hops.empty()) continue;
+                        sid = c.hops.back().server_id;
+                        slot = c.hops.back().slot;
+                        if (!sid.isEmpty()) break;
+                    }
+                    if (!sid.isEmpty())
+                        for (auto& s : S->servers)
+                            if (s.id == sid && (slot.isEmpty() || s.slot == slot)) { key = serverKey(s); break; }
+                }
+                const QString cc = key.isEmpty() ? QString() : serverLive.value(key).cc;
+                if (cc.size() == 2) {
+                    const QString want = cc + "|";
+                    if (want != autoMaskProfile()) {
+                        setAutoMaskProfile(want);
+                        syncRegionTime(true);
+                        maskNotified = false;
+                        logm(QString("Маскировка: профиль переключён на текущий сервер (%1).").arg(cc));
+                    }
+                }
+            }
+            if (!on || maskProfileTag().isEmpty()) { maskNotified = false; return; }
+            if (runningBrowserExes().isEmpty()) { maskNotified = false; return; }
+            if (!maskNotified) {
+                maskNotified = true;
+                if (tray)
+                    tray->showMessage("Лазейка",
+                                      "Язык сервера применится после перезапуска браузера: закройте его и откройте снова.",
+                                      QSystemTrayIcon::Information, 8000);
+            }
+        });
+        maskTimer->start(700);
         watchNetwork();
         connect(qApp, &QApplication::aboutToQuit, this, [] { releaseCaptureProxy(); });
 #endif
@@ -4350,6 +4534,7 @@ public:
         struct Row { QString id, text, cc; };
         QVector<Row> rows;
         rows.push_back({"native", "Родное  " + QDateTime::currentDateTime().toString("HH:mm"), homeCc});
+        rows.push_back({"auto", "По текущему серверу (авто)", ""});
         QSet<QString> seen;
         {
             std::lock_guard<std::mutex> g(placeMu);
@@ -5514,6 +5699,7 @@ public:
     QVBoxLayout* chainLay = nullptr;
     AnnThread* ann = nullptr;
     bool dark = true;
+    bool maskNotified = false;
     int uiGen = 0;
     int shownGen = -1;
     int serversGen = 1;

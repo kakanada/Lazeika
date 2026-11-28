@@ -26,6 +26,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -39,11 +40,13 @@
 #include <set>
 #include <sstream>
 #include <thread>
+#include <vector>
 
 namespace mpx {
 
 // Версия ПО узла. Узел 3 (45.83.26.150) раздаёт её как актуальную.
-const char* kServerVersion = "0.4.5";
+// 0.5.0 — протокол v2: мультиплексирование, профили, cover_kind.
+const char* kServerVersion = "0.5.0";
 
 std::vector<int> version_parts(const std::string& v) {
     std::vector<int> out;
@@ -88,7 +91,7 @@ std::string trim(std::string s) {
 
 bool is_proxy_path(const std::string& path) {
     return path.rfind("/static/js/chunk-", 0) == 0 || path.rfind("/api/v1/", 0) == 0 || path.rfind("/video/", 0) == 0 ||
-           path.rfind("/cdn/v2/", 0) == 0;
+           path.rfind("/cdn/v2/", 0) == 0 || path.rfind("/audio/", 0) == 0;
 }
 
 thread_local std::string req_ip = "0.0.0.0";
@@ -544,14 +547,41 @@ bool dial_hop(const std::string& addr, const std::string& sni, const std::string
     return !resp.empty();
 }
 
-std::string pick_profile() {
+// Таблица профилей маскировки. Держим её одной структурой: по ней считаются
+// диапазон добивки, путь и тип для исходящего POST и проверяется список
+// профилей из настроек. kPad получатель выбрасывает, поэтому старые клиенты
+// и узлы совместимы с любым размером добивки.
+struct ProfileSpec {
+    const char* name;
+    int pad_min;  // байт, вместе с 26-байтовыми заголовками кадров
+    int pad_max;
+    const char* path_kind;
+    const char* ctype;
+};
+
+const ProfileSpec kProfileTable[] = {
+    {"http2_site", 900, 1400, "chunk", "application/javascript"},
+    {"background_sync", 300, 900, "sync", "application/json"},
+    {"video", 1150, 1400, "segment", "video/mp4"},
+    {"api_chat", 200, 700, "chat", "application/json"},
+    {"game_launcher", 300, 650, "launcher", "application/json"},
+    {"audio_stream", 250, 750, "audio", "audio/mp4"},
+};
+
+const ProfileSpec* profile_spec(const std::string& name) {
+    for (const auto& p : kProfileTable)
+        if (name == p.name) return &p;
+    return nullptr;
+}
+
+std::vector<std::string> profile_list() {
     std::string raw = G->store.get("profiles", "http2_site,background_sync,video,api_chat");
     std::vector<std::string> ok;
     std::string cur;
     auto push = [&](std::string t) {
         while (!t.empty() && (t.front() == ' ' || t.front() == '\n')) t.erase(t.begin());
         while (!t.empty() && (t.back() == ' ' || t.back() == '\n')) t.pop_back();
-        if (t == "http2_site" || t == "background_sync" || t == "video" || t == "api_chat") ok.push_back(t);
+        if (profile_spec(t) && std::find(ok.begin(), ok.end(), t) == ok.end()) ok.push_back(t);
     };
     for (char c : raw) {
         if (c == ',') { push(cur); cur.clear(); }
@@ -559,23 +589,58 @@ std::string pick_profile() {
     }
     push(cur);
     if (ok.empty()) ok.push_back("http2_site");
+    return ok;
+}
+
+bool profile_allowed(const std::string& name) {
+    if (!profile_spec(name)) return false;
+    auto ok = profile_list();
+    return std::find(ok.begin(), ok.end(), name) != ok.end();
+}
+
+std::string pick_profile() {
+    auto ok = profile_list();
     static std::atomic<uint32_t> turn{0};
     return ok[turn.fetch_add(1) % ok.size()];
 }
 
 std::string camouflage_path(const std::string& profile) {
     int n = 1 + (random_bytes(1)[0] % 40);
-    if (profile == "background_sync") return "/api/v1/sync";
-    if (profile == "api_chat") return "/api/v1/messages?cursor=" + std::to_string(n);
-    if (profile == "video") return "/video/segment-" + std::to_string(2400 + n) + ".m4s";
+    const ProfileSpec* spec = profile_spec(profile);
+    std::string kind = spec ? spec->path_kind : "chunk";
+    if (kind == "sync") return "/api/v1/sync";
+    if (kind == "chat") return "/api/v1/messages?cursor=" + std::to_string(n);
+    if (kind == "segment") return "/video/segment-" + std::to_string(2400 + n) + ".m4s";
+    if (kind == "launcher") return "/api/v1/launcher/config";
+    // Путь аудио держим под /api/v1/: так его примут и старые узлы в цепочке
+    // (у них в is_proxy_path нет /audio/), и новые.
+    if (kind == "audio") return "/api/v1/audio/stream-" + std::to_string(2400 + n) + ".m4s";
     return "/static/js/chunk-" + std::to_string(2400 + n) + ".js";
 }
 
 std::string camouflage_type(const std::string& profile) {
-    if (profile == "video") return "video/mp4";
-    if (profile == "http2_site") return "application/javascript";
-    if (profile == "api_chat" || profile == "background_sync") return "application/json";
-    return "application/octet-stream";
+    const ProfileSpec* spec = profile_spec(profile);
+    return spec ? spec->ctype : "application/octet-stream";
+}
+
+// Добивка до случайного размера из диапазона профиля: на проводе перестаёт
+// быть узнаваемым точный размер тела. Верхний предел 1400 — чтобы не выйти
+// за MTU и не дробить POST на лишние пакеты.
+void pad_for_profile(Bytes& out, const std::array<uint8_t, 16>& chain, const std::string& profile) {
+    const ProfileSpec* spec = profile_spec(profile);
+    int lo = spec ? spec->pad_min : 900;
+    int hi = spec ? spec->pad_max : 1400;
+    if (hi < lo) std::swap(lo, hi);
+    if (hi > 1400) hi = 1400;
+    Bytes r = random_bytes(2);
+    uint32_t span = (uint32_t)(hi - lo + 1);
+    int target = lo + (int)((((uint32_t)r[0] << 8) | r[1]) % span);
+    if (out.size() + 26 >= (size_t)target) return;
+    Frame pad;
+    pad.type = kPad;
+    pad.chain = chain;
+    pad.payload.assign((size_t)target - out.size() - 26, 0);
+    append_frame(out, pad);
 }
 
 std::string make_auth(const uint8_t sec[32], const std::string& slot, const std::array<uint8_t, 16>& chain, int hop) {
@@ -659,80 +724,231 @@ int connect_timeout(const std::string& host, int port, int timeout_ms) {
 }
 
 // Внешний вид узла: всё, что не цепочка и не наши страницы, уходит на
-// настроенный в админке адрес.
+// настроенный в админке адрес (redirect_host/redirect_port), если он задан.
+// Один ответ читаем потоково, чтобы большие страницы и стриминг не копились
+// в памяти целиком.
+// WebSocket/Upgrade намеренно не поддерживаем: для маскировки хватает
+// обычного HTTP, а туннель потребовал бы отдельной раскрутки кадров.
+struct UpstreamStream {
+    int fd = -1;
+    std::string raw;
+    bool head_done = false;
+    bool chunked = false;
+    bool no_body = false;
+    bool eof = false;
+    bool finished = false;
+    bool failed = false;
+    int status = 0;
+    std::string type = "text/html; charset=utf-8";
+    std::string extra;
+    long long clen = -1;
+    long long left = -1;
+    std::chrono::steady_clock::time_point deadline{};
+    std::string error;
+
+    ~UpstreamStream() { close_fd(); }
+    void close_fd() {
+        if (fd >= 0) { ::close(fd); fd = -1; }
+    }
+    void fail(const std::string& why) {
+        failed = true;
+        error = why;
+        close_fd();
+    }
+
+    // Подключиться к маскировочному сервису и отправить запрос. Метод, путь,
+    // тело и заголовки берём у клиента; Host оставляем оригинальный.
+    bool begin(const std::string& method, const std::string& path, const std::string& headers_in,
+               const std::string& body, const std::string& authority) {
+        std::string host = trim(G->store.get("redirect_host"));
+        int port = std::atoi(G->store.get("redirect_port", "80").c_str());
+        if (host.empty()) { fail("no upstream"); return false; }
+        if (port <= 0) port = 80;
+        // Строку запроса собираем сами: CR/LF/пробел в пути или методе
+        // недопустимы (защита от подмены запроса).
+        if (method.find_first_of("\r\n ") != std::string::npos ||
+            path.find_first_of("\r\n ") != std::string::npos)
+            { fail("bad request"); return false; }
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        fd = connect_timeout(host, port, 3000);
+        if (fd < 0) { fail("connect"); return false; }
+        std::string host_hdr = authority.empty() ? (host + (port == 80 ? "" : ":" + std::to_string(port))) : authority;
+        std::string req = method + " " + path + " HTTP/1.1\r\nHost: " + host_hdr + "\r\n";
+        std::istringstream hs(headers_in);
+        std::string line;
+        while (std::getline(hs, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty() || line[0] == ':') continue;
+            auto colon = line.find(':');
+            if (colon == std::string::npos) continue;
+            std::string low = lower_copy(line.substr(0, colon));
+            // Hop-by-hop и Host не переносим: Host уже выставлен, остальное
+            // относится к конкретному соединению.
+            if (low == "connection" || low == "transfer-encoding" || low == "content-length" ||
+                low == "keep-alive" || low == "upgrade" || low == "te" || low == "proxy-connection" ||
+                low == "expect" || low == "host")
+                continue;
+            req += line + "\r\n";
+        }
+        if (!body.empty()) req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+        req += "Connection: close\r\n\r\n";
+        req += body;
+        size_t off = 0;
+        while (off < req.size()) {
+            ssize_t w = ::send(fd, req.data() + off, req.size() - off, MSG_NOSIGNAL);
+            if (w <= 0) { fail("send"); return false; }
+            off += (size_t)w;
+        }
+        no_body = method == "HEAD";
+        return true;
+    }
+
+    // Разобрать заголовки ответа, как только пришёл \r\n\r\n.
+    bool parse_head() {
+        auto hend = raw.find("\r\n\r\n");
+        if (hend == std::string::npos) return false;
+        std::string head = raw.substr(0, hend);
+        raw.erase(0, hend + 4);
+        std::istringstream hl(head);
+        std::string status_line;
+        std::getline(hl, status_line);
+        if (!status_line.empty() && status_line.back() == '\r') status_line.pop_back();
+        auto sp = status_line.find(' ');
+        if (sp == std::string::npos) { fail("bad status"); return false; }
+        status = std::atoi(status_line.c_str() + sp + 1);
+        if (status <= 0) { fail("bad status"); return false; }
+        bool have_cl = false;
+        long long cl = -1;
+        std::string line;
+        while (std::getline(hl, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            auto colon = line.find(':');
+            if (colon == std::string::npos) continue;
+            std::string low = lower_copy(line.substr(0, colon));
+            std::string val = trim(line.substr(colon + 1));
+            if (low == "content-type") type = val;
+            else if (low == "transfer-encoding") chunked = lower_copy(val).find("chunked") != std::string::npos;
+            else if (low == "content-length") { cl = std::atoll(val.c_str()); have_cl = true; }
+            else if (low == "cache-control" || low == "location" || low == "etag" || low == "last-modified" ||
+                     low == "content-language" || low == "content-encoding" || low == "vary")
+                extra += line.substr(0, colon) + ": " + val + "\r\n";
+        }
+        if (status >= 100 && status < 200) {
+            // промежуточный ответ (100 Continue) — заголовки следующего уже в raw
+            return parse_head();
+        }
+        head_done = true;
+        if (chunked) { left = -1; clen = -1; }
+        else if (have_cl) { left = cl < 0 ? 0 : cl; clen = left; }
+        else { left = -1; clen = -1; }
+        if (no_body || status == 204 || status == 304) { finished = true; left = 0; }
+        return true;
+    }
+
+    void read_more() {
+        if (fd < 0) return;
+        char buf[16384];
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n > 0) raw.append(buf, (size_t)n);
+        else if (n == 0) { eof = true; close_fd(); }
+        else if (errno != EAGAIN && errno != EINTR) fail("recv");
+    }
+
+    void check_deadline() {
+        if (finished || failed) return;
+        if (std::chrono::steady_clock::now() > deadline) fail("timeout");
+    }
+
+    // Подождать данные (wait_ms), разобрать и выдать готовые куски тела.
+    void pump(int wait_ms, std::vector<std::string>& chunks) {
+        if (finished || failed) return;
+        if (fd >= 0) {
+            pollfd pf{fd, POLLIN, 0};
+            int rc = poll(&pf, 1, wait_ms < 0 ? 0 : wait_ms);
+            if (rc < 0) { fail("poll"); return; }
+            if (rc > 0) read_more();
+        }
+        if (failed) return;
+        if (!head_done) {
+            if (!parse_head()) {
+                if (eof) { fail("eof before headers"); return; }
+                check_deadline();
+                return;
+            }
+        }
+        if (!finished) extract(chunks);
+        if (failed) return;
+        if (eof && !finished) finished = true;  // обрыв до конца тела
+        check_deadline();
+    }
+
+    void extract(std::vector<std::string>& chunks) {
+        if (chunked) {
+            while (true) {
+                auto eol = raw.find("\r\n");
+                if (eol == std::string::npos) return;
+                std::string sz = raw.substr(0, eol);
+                auto semi = sz.find(';');
+                if (semi != std::string::npos) sz = sz.substr(0, semi);
+                sz = trim(sz);
+                char* endp = nullptr;
+                long n = std::strtol(sz.c_str(), &endp, 16);
+                if (sz.empty() || endp == sz.c_str() || n < 0) { fail("bad chunk"); return; }
+                if (n == 0) {
+                    // терминальный чанк, дальше трейлеры до пустой строки
+                    size_t tail = eol + 2;
+                    if (raw.size() < tail + 2) return;
+                    if (raw.compare(tail, 2, "\r\n") == 0) { raw.erase(0, tail + 2); finished = true; return; }
+                    auto endt = raw.find("\r\n\r\n", tail);
+                    if (endt == std::string::npos) return;
+                    raw.erase(0, endt + 4);
+                    finished = true;
+                    return;
+                }
+                size_t need = (size_t)n + 2;
+                if (raw.size() < eol + 2 + need) return;
+                chunks.emplace_back(raw.substr(eol + 2, (size_t)n));
+                raw.erase(0, eol + 2 + need);
+            }
+        }
+        if (left >= 0) {
+            size_t take = std::min<size_t>(raw.size(), (size_t)left);
+            if (take) { chunks.push_back(raw.substr(0, take)); raw.erase(0, take); left -= (long long)take; }
+            if (left == 0) finished = true;
+        } else {
+            if (!raw.empty()) { chunks.push_back(std::move(raw)); raw.clear(); }
+            if (eof) finished = true;
+        }
+    }
+};
+
+// Буферизованный вариант обратного прокси — для управляющего порта, где
+// отдавать ответ потоково некому. На TLS/HTTP2-клиентов идёт потоковая ветка.
 HttpOut upstream_request(const std::string& method, const std::string& path,
-                         const std::string& headers_in, const std::string& body) {
+                         const std::string& headers_in, const std::string& body,
+                         const std::string& authority = "") {
     HttpOut out;
-    std::string host = trim(G->store.get("redirect_host"));
-    int port = std::atoi(G->store.get("redirect_port", "80").c_str());
-    if (host.empty() || port <= 0) port = 80;
-    auto bad = [&](const std::string& why) {
+    auto bad = [&] {
         out.status = 502;
         out.type = "text/plain; charset=utf-8";
         out.body = "upstream unavailable";
         return out;
     };
-    if (host.empty()) return bad("no host");
-    int fd = connect_timeout(host, port, 1500);
-    if (fd < 0) return bad("connect");
-    std::string req = method + " " + path + " HTTP/1.1\r\n";
-    std::istringstream hs(headers_in);
-    std::string line;
-    while (std::getline(hs, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty() || line[0] == ':') continue;
-        auto colon = line.find(':');
-        if (colon == std::string::npos) continue;
-        std::string name = line.substr(0, colon);
-        std::string low = name;
-        for (char& c : low) c = (char)std::tolower((unsigned char)c);
-        if (low == "connection" || low == "transfer-encoding" || low == "content-length" ||
-            low == "keep-alive" || low == "upgrade" || low == "te" || low == "proxy-connection" ||
-            low == "expect") continue;
-        req += line + "\r\n";
+    UpstreamStream up;
+    if (!up.begin(method, path, headers_in, body, authority)) return bad();
+    std::vector<std::string> chunks;
+    while (!up.finished && !up.failed) {
+        up.pump(2000, chunks);
+        for (auto& ch : chunks) {
+            if (out.body.size() + ch.size() > (8u << 20)) { up.finished = true; break; }
+            out.body += ch;
+        }
+        chunks.clear();
     }
-    if (!body.empty()) req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
-    req += "Connection: close\r\n\r\n";
-    req += body;
-    size_t off = 0;
-    while (off < req.size()) {
-        ssize_t w = ::send(fd, req.data() + off, req.size() - off, MSG_NOSIGNAL);
-        if (w <= 0) { ::close(fd); return bad("send"); }
-        off += (size_t)w;
-    }
-    std::string raw;
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);
-    while (raw.size() < (4u << 20)) {
-        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
-        if (left <= 0) break;
-        pollfd pf{fd, POLLIN, 0};
-        if (poll(&pf, 1, (int)left) <= 0) break;
-        char buf[8192];
-        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n <= 0) break;
-        raw.append(buf, (size_t)n);
-    }
-    ::close(fd);
-    if (raw.empty()) return bad("empty");
-    auto hend = raw.find("\r\n\r\n");
-    if (hend == std::string::npos) return bad("malformed");
-    std::string head = raw.substr(0, hend);
-    std::istringstream hl(head);
-    std::string status_line;
-    std::getline(hl, status_line);
-    auto sp = status_line.find(' ');
-    if (sp != std::string::npos) out.status = std::atoi(status_line.c_str() + sp + 1);
-    if (out.status <= 0) out.status = 502;
-    while (std::getline(hl, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        auto colon = line.find(':');
-        if (colon == std::string::npos) continue;
-        std::string name = line.substr(0, colon);
-        for (char& c : name) c = (char)std::tolower((unsigned char)c);
-        if (name == "content-type") out.type = trim(line.substr(colon + 1));
-        else if (name == "cache-control" || name == "location") out.extra += line + "\r\n";
-    }
-    out.body = raw.substr(hend + 4);
+    if (!up.head_done || (up.failed && !up.head_done)) return bad();
+    out.status = up.status;
+    out.type = up.type;
+    out.extra = up.extra;
     return out;
 }
 
@@ -841,10 +1057,157 @@ std::string client_view_json(const ClientRow& c) {
     return o.str();
 }
 
+std::string cover_kind() {
+    std::string k = trim(G->store.get("cover_kind", "site"));
+    if (k != "site" && k != "api" && k != "game" && k != "video" && k != "off") k = "site";
+    return k;
+}
+
+bool cover_kind_ok(const std::string& k) {
+    return k == "site" || k == "api" || k == "game" || k == "video" || k == "off";
+}
+
+std::string cover_name() {
+    std::string n = one_line(trim(G->store.get("cover_name")));
+    if (n.size() > 64) n.resize(64);
+    return n;
+}
+
+bool redirect_on() { return !trim(G->store.get("redirect_host")).empty(); }
+
+// Пути, которые узел обслуживает сам и никогда не отдаёт в redirect:
+// админка, портал, панель, версия и релиз. Цепочки на POST /api/v1/*
+// разбираются в HTTP/2-потоке до этой развилки.
+bool served_locally(const std::string& path) {
+    return path == "/api/v1/version" || path == "/api/v1/release" || path == "/api/v1/release.sha256" ||
+           path == "/v1/health" || path == "/admin" || path == "/admin/" || path.rfind("/admin/", 0) == 0 ||
+           path == "/portal" || path == "/portal/" || path.rfind("/portal/", 0) == 0 ||
+           path.rfind("/panel/", 0) == 0;
+}
+
+// Один раз при старте и при смене настроек, а не на каждый запрос.
+void log_cover_config() {
+    std::string host = trim(G->store.get("redirect_host"));
+    std::string line = "Маскировка: cover=" + cover_kind();
+    if (!host.empty()) line += ", редирект " + host + ":" + G->store.get("redirect_port", "80");
+    else line += ", локальные ответы";
+    G->add_log(line);
+}
+
+std::string html_escape(const std::string& s) {
+    std::string o;
+    for (char c : s) {
+        if (c == '<') o += "&lt;";
+        else if (c == '>') o += "&gt;";
+        else if (c == '&') o += "&amp;";
+        else if (c == '"') o += "&quot;";
+        else o += c;
+    }
+    return o;
+}
+
+// Заглушка для трафика без ключа, когда redirect_host не задан.
+// Набор ответов детерминированный и правдоподобный; слов myproxy/not found
+// в теле нет, кроме режима off (это прежнее поведение).
+HttpOut cover_response(const std::string& path) {
+    HttpOut r;
+    std::string kind = cover_kind();
+    std::string name = cover_name();
+    auto json = [&](int st, const std::string& body) {
+        r.status = st;
+        r.type = "application/json";
+        r.body = body;
+        r.extra = "Cache-Control: no-store\r\n";
+        return r;
+    };
+    auto name_field = [&] { return name.empty() ? std::string() : ",\"name\":" + jstr(name).dump(); };
+    if (kind == "off") {
+        r.status = 404;
+        r.type = "text/plain; charset=utf-8";
+        r.body = "not found";
+        return r;
+    }
+    if (kind == "site") {
+        if (path == "/" || path == "/index.html") {
+            r.type = "text/html; charset=utf-8";
+            r.extra = "Cache-Control: no-cache\r\n";
+            r.body = read_file(G->web_root + "/decoy/index.html");
+            return r;
+        }
+        if (path.rfind("/assets/", 0) == 0) {
+            // без выхода за каталог заглушки
+            if (path.find("..") != std::string::npos || path.find('\\') != std::string::npos) {
+                r.status = 404;
+                r.type = "text/plain";
+                return r;
+            }
+            r.type = ctype_for(path);
+            r.extra = "Cache-Control: public, max-age=86400\r\n";
+            r.body = read_file(G->web_root + "/decoy" + path);
+            if (r.body.empty()) r.status = 404;
+            return r;
+        }
+        if (path == "/favicon.ico") {
+            r.status = 204;
+            r.type = "image/x-icon";
+            return r;
+        }
+        r.status = 404;
+        r.type = "text/html; charset=utf-8";
+        r.body = "<!doctype html><html><head><title>404</title></head><body><h1>404</h1></body></html>";
+        r.extra = "Cache-Control: no-store\r\n";
+        return r;
+    }
+    if (kind == "api") {
+        if (path == "/health") return json(200, "{\"status\":\"ok\"}");
+        if (path == "/api/v1/status") return json(200, "{\"status\":\"ok\",\"version\":\"1.0\"" + name_field() + "}");
+        if (path == "/robots.txt") {
+            r.type = "text/plain";
+            r.body = "User-agent: *\nDisallow:\n";
+            r.extra = "Cache-Control: public, max-age=3600\r\n";
+            return r;
+        }
+        if (path == "/favicon.ico") {
+            r.status = 204;
+            r.type = "image/x-icon";
+            return r;
+        }
+        return json(404, "{\"error\":\"not_found\"}");
+    }
+    if (kind == "game") {
+        if (path == "/api/v1/launcher/config")
+            return json(200, "{\"launcher\":{\"version\":\"1.0.0\",\"news\":\"/api/v1/news\"" + name_field() + "}}");
+        if (path == "/api/v1/news") return json(200, "{\"items\":[]}");
+        if (path == "/favicon.ico") {
+            r.status = 204;
+            r.type = "image/x-icon";
+            return r;
+        }
+        return json(404, "{\"error\":\"not_found\"}");
+    }
+    if (kind == "video") {
+        if (path == "/" || path == "/index.html") {
+            r.type = "text/html; charset=utf-8";
+            r.extra = "Cache-Control: no-cache\r\n";
+            std::string title = name.empty() ? "Media" : html_escape(name);
+            r.body = "<!doctype html><html><head><title>" + title + "</title></head><body><h1>" + title +
+                     "</h1></body></html>";
+            return r;
+        }
+        if (path == "/manifest") return json(200, "{\"manifest\":\"main\",\"segments\":[]" + name_field() + "}");
+        if (path == "/favicon.ico") {
+            r.status = 204;
+            r.type = "image/x-icon";
+            return r;
+        }
+        return json(404, "{\"error\":\"not_found\"}");
+    }
+    return json(404, "{\"error\":\"not_found\"}");
+}
+
 HttpOut handle_http(const std::string& method, const std::string& path, const std::string& headers, const std::string& body) {
     HttpOut r;
     auto json_body = [&] { bool ok=false; return J::parse(body, &ok); };
-    auto redirect_on = [&] { return !trim(G->store.get("redirect_host")).empty(); };
     if (path == "/api/v1/version") {
         r.type = "application/json";
         r.body = std::string("{\"version\":\"") + kServerVersion + "\",\"name\":\"myproxy-server\"}";
@@ -866,19 +1229,6 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
             r.body = sha256_hex(bin) + "  myproxy-server\n";
         }
         r.extra = "Cache-Control: no-store\r\n";
-        return r;
-    }
-    if (path == "/" || path == "/index.html") {
-        if (redirect_on()) return upstream_request(method, path, headers, body);
-        r.type = "text/html; charset=utf-8";
-        r.body = read_file(G->web_root + "/decoy/index.html");
-        return r;
-    }
-    if (path.rfind("/assets/", 0) == 0) {
-        if (redirect_on()) return upstream_request(method, path, headers, body);
-        r.type = ctype_for(path);
-        r.body = read_file(G->web_root + "/decoy" + path);
-        if (r.body.empty()) r.status = 404;
         return r;
     }
     if (path.rfind("/panel/", 0) == 0) {
@@ -937,13 +1287,34 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
     }
     if (path == "/admin/api/settings") {
         if (!admin_ok(headers, api_key)) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        std::string old_cover = cover_kind(), old_name = cover_name();
+        std::string old_host = trim(G->store.get("redirect_host")), old_port = G->store.get("redirect_port", "80");
         if (method == "POST") {
             J in = json_body();
+            // Сначала проверяем новые поля, чтобы не применить половину настроек.
             for (auto& kv : in.o) {
-                if (kv.second.type == J::BOOL) G->store.set(kv.first, kv.second.b ? "1" : "0");
+                if (kv.first != "cover_kind" && kv.first != "cover_name") continue;
+                if (kv.second.type != J::STR ||
+                    (kv.first == "cover_kind" && !cover_kind_ok(kv.second.s))) {
+                    r.status = 400;
+                    r.type = "application/json";
+                    r.body = std::string("{\"error\":\"bad ") + kv.first + "\"}";
+                    return r;
+                }
+            }
+            for (auto& kv : in.o) {
+                if (kv.first == "cover_name") {
+                    std::string v = one_line(kv.second.s);
+                    if (v.size() > 64) v.resize(64);
+                    G->store.set(kv.first, v);
+                } else if (kv.first == "cover_kind") G->store.set(kv.first, kv.second.s);
+                else if (kv.second.type == J::BOOL) G->store.set(kv.first, kv.second.b ? "1" : "0");
                 else if (kv.second.type == J::NUM) G->store.set(kv.first, std::to_string(kv.second.n));
                 else if (kv.second.type == J::STR) G->store.set(kv.first, kv.second.s);
             }
+            if (old_cover != cover_kind() || old_name != cover_name() ||
+                old_host != trim(G->store.get("redirect_host")) || old_port != G->store.get("redirect_port", "80"))
+                log_cover_config();
         }
         bool relay = G->store.get("allow_relay", "1") != "0";
         bool ex = G->store.get("allow_exit", "1") != "0";
@@ -952,7 +1323,8 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
                  G->store.get("profiles", "http2_site,background_sync") + "\",\"allow_relay\":" + (relay ? "true" : "false") +
                  ",\"allow_exit\":" + (ex ? "true" : "false") + ",\"public_port\":\"" + G->store.get("public_port", G->peer_port) +
                  "\",\"connect_ip\":\"" + G->store.get("connect_ip") + "\",\"redirect_host\":\"" + G->store.get("redirect_host") +
-                 "\",\"redirect_port\":\"" + G->store.get("redirect_port", "80") + "\",\"update_url\":\"" +
+                 "\",\"redirect_port\":\"" + G->store.get("redirect_port", "80") + "\",\"cover_kind\":\"" + cover_kind() +
+                 "\",\"cover_name\":" + jstr(cover_name()).dump() + ",\"update_url\":\"" +
                  G->store.get("update_url", "https://llight3d.ru:18443") + "\",\"version\":\"" + kServerVersion + "\"}";
         return r;
     }
@@ -1323,11 +1695,7 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
         r.body = std::string("{\"ok\":\"1\",\"server_id\":\"") + G->store.get("server_id") + "\"}";
         return r;
     }
-    r.status = 404;
-    r.type = "text/plain";
-    r.body = "not found";
-    if (redirect_on()) return upstream_request(method, path, headers, body);
-    return r;
+    return cover_response(path);
 }
 
 std::string http_response(HttpOut r) {
@@ -1358,11 +1726,20 @@ struct H2Stream {
     bool blocked = false;
     Bytes down_acc;
     std::unique_ptr<HopLink> link;
+    // Ответ маскировочного сервиса (redirect) читается потоково.
+    std::unique_ptr<UpstreamStream> upstream;
+    bool up_head_sent = false;
 };
 
 struct H2Conn;
 
 nghttp2_ssize h2_pull(nghttp2_session*, int32_t stream_id, uint8_t* buf, size_t len, uint32_t* flags, nghttp2_data_source* src, void*);
+
+// Клиенту объявляем 256 потоков (SETTINGS_MAX_CONCURRENT_STREAMS), 512 —
+// страховка от невоспитанного клиента. Соединение при превышении не рвём:
+// лишний поток получает RST_STREAM(REFUSED_STREAM) и клиент повторит позже.
+constexpr size_t kMaxStreamsPerConn = 512;
+constexpr uint32_t kMaxConcurrentStreams = 256;
 
 struct H2Conn {
     SSL* ssl = nullptr;
@@ -1371,7 +1748,26 @@ struct H2Conn {
     std::set<std::string> slots_seen;
     nghttp2_session* session = nullptr;
     std::map<int32_t, H2Stream> streams;
+    std::set<int32_t> refused;
 };
+
+H2Stream* stream_find(H2Conn* c, int32_t sid) {
+    auto it = c->streams.find(sid);
+    return it == c->streams.end() ? nullptr : &it->second;
+}
+
+H2Stream* stream_create(H2Conn* c, int32_t sid) {
+    auto it = c->streams.find(sid);
+    if (it != c->streams.end()) return &it->second;
+    if (c->streams.size() >= kMaxStreamsPerConn) return nullptr;
+    return &c->streams[sid];
+}
+
+// Мягкий отказ: поток не заводим, клиент получает REFUSED_STREAM.
+void stream_refuse(H2Conn* c, int32_t sid) {
+    if (!c->refused.insert(sid).second) return;
+    nghttp2_submit_rst_stream(c->session, NGHTTP2_FLAG_NONE, sid, NGHTTP2_REFUSED_STREAM);
+}
 
 bool public_v4(const std::string& ip) {
     int a = 0, b = 0, c = 0, d = 0;
@@ -1626,6 +2022,7 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
             J an = J::parse(std::string(f.payload.begin(), f.payload.end()), &ok);
             std::string err = "bad announce";
             J ack = jobj({});
+            int64_t client_v = 1;
             if (ok) {
                 const J* hops = an.get("hops");
                 int idx = (int)an.num("hop_index");
@@ -1648,7 +2045,12 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                             App::Chain ch;
                             ch.id = f.chain;
                             ch.slot = pub;
-                            ch.profile = pick_profile();
+                            // v2: клиент может попросить конкретный профиль, но
+                            // только если он разрешён в настройках узла.
+                            std::string want_profile = an.str("profile");
+                            if (!want_profile.empty() && profile_allowed(want_profile)) ch.profile = want_profile;
+                            else ch.profile = pick_profile();
+                            client_v = an.num("v", 1);
                             const J* skip = an.get("skip");
                             if (skip) {
                                 ch.skip_mode = skip->str("mode", "auto");
@@ -1705,7 +2107,7 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                                 nf.payload.assign(js.begin(), js.end());
                                 Bytes req;
                                 append_frame(req, nf);
-                                pad_to_profile(req, f.chain, ch.profile);
+                                pad_for_profile(req, f.chain, ch.profile);
                                 Bytes resp;
                                 std::string next_port = hops->a[idx + 1].str("port");
                                 std::string next_ip = hops->a[idx + 1].str("ip");
@@ -1754,6 +2156,19 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                                 remember_chain(ch);
                             }
                             if (err.empty()) G->add_log("chain announced profile=" + ch.profile);
+                            if (err.empty()) {
+                                // Новые поля ack: старые клиенты их просто не читают.
+                                auto put = [&](const char* key, J v) {
+                                    for (auto& kv : ack.o)
+                                        if (kv.first == key) { kv.second = std::move(v); return; }
+                                    ack.o.push_back({key, std::move(v)});
+                                };
+                                put("profile", jstr(ch.profile));
+                                if (client_v >= 2) {
+                                    put("v", jnum(2));
+                                    put("mux", jnum(1));
+                                }
+                            }
                         } else err = "auth failed";
                     } else err = "unknown slot";
                 }
@@ -1772,12 +2187,32 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
         } else if (f.type == kControl || f.type == kData) {
             std::string id = hex_encode(f.chain.data(), 16);
             App::Chain ch;
+            bool known = false;
             {
                 std::lock_guard<std::mutex> g(G->mu);
                 auto it = G->chains.find(id);
-                if (it == G->chains.end()) continue;
-                ch = it->second;
-                it->second.seen = std::chrono::steady_clock::now();
+                if (it != G->chains.end()) {
+                    ch = it->second;
+                    it->second.seen = std::chrono::steady_clock::now();
+                    known = true;
+                }
+            }
+            if (!known) {
+                // Цепочки нет (истекла или её не объявляли на этом узле).
+                // Раньше поток молча висел; теперь отдаём kError, чтобы
+                // клиент v2 переобъявил цепочку и пересоздал пул потоков.
+                Frame ef;
+                ef.type = kError;
+                ef.chain = f.chain;
+                std::string js = "{\"error\":\"unknown chain\"}";
+                ef.payload.assign(js.begin(), js.end());
+                Bytes enc;
+                append_frame(enc, ef);
+                s.out.insert(s.out.end(), enc.begin(), enc.end());
+                s.end_out = true;
+                s.in.clear();
+                nghttp2_session_resume_data(c->session, sid);
+                break;
             }
             if (ch.session.size() != 32) continue;
             touch_slot(c, ch.slot);
@@ -1878,24 +2313,31 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
     }
 }
 
+// Предел тела обычного (нецепочечного) HTTP-запроса, который копим в памяти.
+// Ответ маскировочного сервиса при этом отдаётся потоково.
+constexpr size_t kMaxHttpBody = 8u << 20;
+
 int h2_on_header(nghttp2_session*, const nghttp2_frame* frame, const uint8_t* name, size_t nlen, const uint8_t* value, size_t vlen, uint8_t, void* ud) {
     if (frame->hd.type != NGHTTP2_HEADERS || frame->headers.cat != NGHTTP2_HCAT_REQUEST) return 0;
     auto* c = static_cast<H2Conn*>(ud);
-    auto& s = c->streams[frame->hd.stream_id];
-    s.hdrs[std::string((char*)name, nlen)] = std::string((char*)value, vlen);
+    if (c->refused.count(frame->hd.stream_id)) return 0;
+    H2Stream* s = stream_create(c, frame->hd.stream_id);
+    if (!s) {
+        stream_refuse(c, frame->hd.stream_id);
+        return 0;
+    }
+    s->hdrs[std::string((char*)name, nlen)] = std::string((char*)value, vlen);
     return 0;
 }
 
-void submit_buffered(H2Conn* c, int32_t sid, HttpOut r) {
+// Отправить заголовки ответа и повесить источник данных на h2_pull.
+void submit_headers(H2Conn* c, int32_t sid, HttpOut r, bool with_length) {
     if (!refresh_cookie.empty()) r.extra += cookie_header(refresh_cookie);
-    auto& s = c->streams[sid];
-    s.out.assign(r.body.begin(), r.body.end());
-    s.end_out = true;
     std::vector<std::string> names, values;
     auto add = [&](const std::string& n, const std::string& v) { names.push_back(n); values.push_back(v); };
     add(":status", std::to_string(r.status));
     add("content-type", r.type);
-    add("content-length", std::to_string(r.body.size()));
+    if (with_length) add("content-length", std::to_string(r.body.size()));
     std::istringstream extra(r.extra);
     std::string line;
     while (std::getline(extra, line)) {
@@ -1916,10 +2358,90 @@ void submit_buffered(H2Conn* c, int32_t sid, HttpOut r) {
     nghttp2_submit_response2(c->session, sid, hdrs.data(), hdrs.size(), &prd);
 }
 
+void submit_buffered(H2Conn* c, int32_t sid, HttpOut r) {
+    auto it = c->streams.find(sid);
+    if (it == c->streams.end()) return;
+    it->second.out.assign(r.body.begin(), r.body.end());
+    it->second.end_out = true;
+    submit_headers(c, sid, std::move(r), true);
+}
+
+// Начать потоковый ответ маскировочного сервиса на обычный запрос.
+// Заголовки отправим, когда сервис их пришлёт.
+void start_redirect_stream(H2Conn* c, int32_t sid) {
+    H2Stream* sp = stream_find(c, sid);
+    if (!sp) return;
+    auto& s = *sp;
+    std::string method = s.hdrs[":method"];
+    std::string path = s.hdrs[":path"];
+    std::string authority = s.hdrs[":authority"];
+    std::string headers;
+    for (auto& kv : s.hdrs)
+        if (!kv.first.empty() && kv.first[0] != ':') headers += kv.first + ": " + kv.second + "\n";
+    std::string body(s.in.begin(), s.in.end());
+    s.in.clear();
+    auto up = std::make_unique<UpstreamStream>();
+    if (!up->begin(method, path, headers, body, authority)) {
+        HttpOut out;
+        out.status = 502;
+        out.type = "text/plain; charset=utf-8";
+        out.body = "upstream unavailable";
+        submit_buffered(c, sid, out);
+        return;
+    }
+    s.upstream = std::move(up);
+}
+
+// Прочитать доступное от маскировочного сервиса и отдать в H2-поток.
+void pump_redirect(H2Conn* c, int32_t sid) {
+    H2Stream* sp = stream_find(c, sid);
+    if (!sp || !sp->upstream) return;
+    auto& s = *sp;
+    auto& up = *s.upstream;
+    std::vector<std::string> chunks;
+    up.pump(0, chunks);
+    if (up.failed && !up.head_done) {
+        s.upstream.reset();
+        HttpOut out;
+        out.status = 502;
+        out.type = "text/plain; charset=utf-8";
+        out.body = "upstream unavailable";
+        submit_buffered(c, sid, out);
+        return;
+    }
+    if (up.head_done && !s.up_head_sent) {
+        s.up_head_sent = true;
+        HttpOut meta;
+        meta.status = up.status;
+        meta.type = up.type;
+        meta.extra = up.extra;
+        submit_headers(c, sid, std::move(meta), false);
+    }
+    bool wake = !chunks.empty();
+    for (auto& ch : chunks) s.out.insert(s.out.end(), ch.begin(), ch.end());
+    if (up.failed) {
+        // обрыв после заголовков — просто закрываем поток
+        s.upstream.reset();
+        s.end_out = true;
+        wake = true;
+    } else if (up.finished) {
+        s.upstream.reset();
+        s.end_out = true;
+        wake = true;
+    }
+    if (wake) nghttp2_session_resume_data(c->session, sid);
+}
+
 int h2_on_frame(nghttp2_session*, const nghttp2_frame* frame, void* ud) {
     auto* c = static_cast<H2Conn*>(ud);
+    if (c->refused.count(frame->hd.stream_id)) return 0;
     if (frame->hd.type == NGHTTP2_HEADERS && (frame->hd.flags & NGHTTP2_FLAG_END_HEADERS)) {
-        auto& s = c->streams[frame->hd.stream_id];
+        H2Stream* sp = stream_create(c, frame->hd.stream_id);
+        if (!sp) {
+            stream_refuse(c, frame->hd.stream_id);
+            return 0;
+        }
+        auto& s = *sp;
         std::string method = s.hdrs[":method"];
         std::string path = s.hdrs[":path"];
         auto qq = path.find('?');
@@ -1938,13 +2460,22 @@ int h2_on_frame(nghttp2_session*, const nghttp2_frame* frame, void* ud) {
         }
     }
     if ((frame->hd.type == NGHTTP2_DATA || frame->hd.type == NGHTTP2_HEADERS) && (frame->hd.flags & NGHTTP2_FLAG_END_STREAM)) {
-        auto& s = c->streams[frame->hd.stream_id];
+        auto it = c->streams.find(frame->hd.stream_id);
+        if (it == c->streams.end()) return 0;  // поток уже закрыт/отказан
+        auto& s = it->second;
+        if (s.end_out) return 0;  // ответ уже отдан (например, 413)
         if (!s.proxy) {
             std::string headers;
             for (auto& kv : s.hdrs) headers += kv.first + ": " + kv.second + "\n";
             std::string path = s.hdrs[":path"];
-            HttpOut out = handle_http(s.hdrs[":method"], path, headers, std::string(s.in.begin(), s.in.end()));
-            submit_buffered(c, frame->hd.stream_id, out);
+            auto qq = path.find('?');
+            std::string path_only = qq == std::string::npos ? path : path.substr(0, qq);
+            if (redirect_on() && !served_locally(path_only)) {
+                start_redirect_stream(c, frame->hd.stream_id);
+            } else {
+                HttpOut out = handle_http(s.hdrs[":method"], path, headers, std::string(s.in.begin(), s.in.end()));
+                submit_buffered(c, frame->hd.stream_id, out);
+            }
         }
     }
     return 0;
@@ -1952,9 +2483,38 @@ int h2_on_frame(nghttp2_session*, const nghttp2_frame* frame, void* ud) {
 
 int h2_on_data(nghttp2_session*, uint8_t, int32_t stream_id, const uint8_t* data, size_t len, void* ud) {
     auto* c = static_cast<H2Conn*>(ud);
-    auto& s = c->streams[stream_id];
-    s.in.insert(s.in.end(), data, data + len);
-    if (s.proxy) handle_proxy_bytes(c, stream_id);
+    if (c->refused.count(stream_id)) return 0;
+    H2Stream* s = stream_create(c, stream_id);
+    if (!s) {
+        stream_refuse(c, stream_id);
+        return 0;
+    }
+    if (!s->proxy && s->in.size() + len > kMaxHttpBody) {
+        s->in.clear();
+        HttpOut out;
+        out.status = 413;
+        out.type = "text/plain; charset=utf-8";
+        out.body = "payload too large";
+        submit_buffered(c, stream_id, out);
+        return 0;
+    }
+    s->in.insert(s->in.end(), data, data + len);
+    if (s->proxy) handle_proxy_bytes(c, stream_id);
+    return 0;
+}
+
+// Закрытие H2-потока: освобождаем сокет в интернет, релейный канал и
+// потоковый ответ. Иначе долгое мультиплексное соединение течёт fd.
+int h2_on_stream_close(nghttp2_session*, int32_t stream_id, uint32_t, void* ud) {
+    auto* c = static_cast<H2Conn*>(ud);
+    auto it = c->streams.find(stream_id);
+    if (it != c->streams.end()) {
+        if (it->second.up >= 0) { ::close(it->second.up); it->second.up = -1; }
+        it->second.link.reset();
+        it->second.upstream.reset();
+        c->streams.erase(it);
+    }
+    c->refused.erase(stream_id);
     return 0;
 }
 
@@ -1968,10 +2528,13 @@ void serve_h2(SSL* ssl, int fd) {
     nghttp2_session_callbacks_set_on_header_callback(cb, h2_on_header);
     nghttp2_session_callbacks_set_on_frame_recv_callback(cb, h2_on_frame);
     nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cb, h2_on_data);
+    nghttp2_session_callbacks_set_on_stream_close_callback(cb, h2_on_stream_close);
     nghttp2_session_server_new(&conn.session, cb, &conn);
     nghttp2_session_callbacks_del(cb);
-    nghttp2_settings_entry iv[] = {{NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 16u << 20}, {NGHTTP2_SETTINGS_MAX_FRAME_SIZE, 1u << 20}};
-    nghttp2_submit_settings(conn.session, NGHTTP2_FLAG_NONE, iv, 2);
+    nghttp2_settings_entry iv[] = {{NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 16u << 20},
+                                   {NGHTTP2_SETTINGS_MAX_FRAME_SIZE, 1u << 20},
+                                   {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, kMaxConcurrentStreams}};
+    nghttp2_submit_settings(conn.session, NGHTTP2_FLAG_NONE, iv, 3);
     while (true) {
         const uint8_t* data = nullptr;
         nghttp2_ssize n;
@@ -1983,24 +2546,28 @@ void serve_h2(SSL* ssl, int fd) {
                 off += w;
             }
         }
-        pollfd fds[32];
-        int nf = 1;
-        fds[0] = {fd, POLLIN, 0};
-        std::vector<std::pair<int, int32_t>> ups;
-        std::vector<std::pair<int, int32_t>> downs;
+        std::vector<pollfd> fds;
+        fds.reserve(1 + 2 * conn.streams.size());
+        fds.push_back({fd, POLLIN, 0});
+        std::vector<std::pair<size_t, int32_t>> ups;
+        std::vector<std::pair<size_t, int32_t>> downs;
+        std::vector<std::pair<size_t, int32_t>> redirects;
         for (auto& kv : conn.streams) {
-            if (kv.second.up >= 0 && nf < 32) {
-                fds[nf] = {kv.second.up, POLLIN, 0};
-                ups.push_back({nf, kv.first});
-                nf++;
+            auto& s = kv.second;
+            if (s.up >= 0) {
+                ups.push_back({fds.size(), kv.first});
+                fds.push_back({s.up, POLLIN, 0});
             }
-            if (kv.second.link && kv.second.link->ok && kv.second.link->pipe.fd >= 0 && nf < 32) {
-                fds[nf] = {kv.second.link->pipe.fd, POLLIN, 0};
-                downs.push_back({nf, kv.first});
-                nf++;
+            if (s.link && s.link->ok && s.link->pipe.fd >= 0) {
+                downs.push_back({fds.size(), kv.first});
+                fds.push_back({s.link->pipe.fd, POLLIN, 0});
+            }
+            if (s.upstream && s.upstream->fd >= 0) {
+                redirects.push_back({fds.size(), kv.first});
+                fds.push_back({s.upstream->fd, POLLIN, 0});
             }
         }
-        if (poll(fds, nf, 200) < 0) break;
+        if (poll(fds.data(), fds.size(), 200) < 0) break;
         if (fds[0].revents & POLLIN) {
             uint8_t buf[16384];
             int r = SSL_read(ssl, buf, sizeof(buf));
@@ -2008,11 +2575,20 @@ void serve_h2(SSL* ssl, int fd) {
             if (nghttp2_session_mem_recv2(conn.session, buf, (size_t)r) < 0) break;
         }
         for (auto& up : ups) {
-            if (!(fds[up.first].revents & POLLIN)) continue;
-            auto& s = conn.streams[up.second];
+            if (!(fds[up.first].revents & (POLLIN | POLLERR | POLLHUP))) continue;
+            // Поток мог закрыться внутри mem_recv2 — тогда сокет уже закрыт.
+            H2Stream* sp = stream_find(&conn, up.second);
+            if (!sp || sp->up < 0) continue;
+            auto& s = *sp;
             uint8_t buf[8192];
             int r = (int)::recv(s.up, buf, sizeof(buf), 0);
-            if (r <= 0) { ::close(s.up); s.up = -1; s.end_out = true; nghttp2_session_resume_data(conn.session, up.second); continue; }
+            if (r <= 0) {
+                ::close(s.up);
+                s.up = -1;
+                s.end_out = true;
+                nghttp2_session_resume_data(conn.session, up.second);
+                continue;
+            }
             if (s.session.size() != 32) continue;
             uint8_t key[32];
             std::memcpy(key, s.session.data(), 32);
@@ -2029,7 +2605,9 @@ void serve_h2(SSL* ssl, int fd) {
         }
         for (auto& dn : downs) {
             if (!(fds[dn.first].revents & (POLLIN | POLLERR | POLLHUP))) continue;
-            auto& s = conn.streams[dn.second];
+            H2Stream* sp = stream_find(&conn, dn.second);
+            if (!sp) continue;
+            auto& s = *sp;
             if (!s.link || !s.link->post) continue;
             uint8_t buf[8192];
             int r = s.link->post->read_some(buf, sizeof(buf), 0);
@@ -2055,6 +2633,10 @@ void serve_h2(SSL* ssl, int fd) {
                 nghttp2_session_resume_data(conn.session, dn.second);
             } else if (r < 0) s.link->ok = false;
         }
+        for (auto& rd : redirects) {
+            if (!(fds[rd.first].revents & (POLLIN | POLLERR | POLLHUP))) continue;
+            pump_redirect(&conn, rd.second);
+        }
         if (nghttp2_session_want_read(conn.session) == 0 && nghttp2_session_want_write(conn.session) == 0) break;
     }
 done:
@@ -2062,8 +2644,81 @@ done:
     for (auto& kv : conn.streams) {
         if (kv.second.up >= 0) ::close(kv.second.up);
         kv.second.link.reset();
+        kv.second.upstream.reset();
     }
     nghttp2_session_del(conn.session);
+}
+
+const char* status_text(int st) {
+    switch (st) {
+    case 200: return "OK";
+    case 201: return "Created";
+    case 204: return "No Content";
+    case 301: return "Moved Permanently";
+    case 302: return "Found";
+    case 304: return "Not Modified";
+    case 307: return "Temporary Redirect";
+    case 308: return "Permanent Redirect";
+    case 400: return "Bad Request";
+    case 401: return "Unauthorized";
+    case 403: return "Forbidden";
+    case 404: return "Not Found";
+    case 405: return "Method Not Allowed";
+    case 429: return "Too Many Requests";
+    case 500: return "Internal Server Error";
+    case 502: return "Bad Gateway";
+    case 503: return "Service Unavailable";
+    default: return "Status";
+    }
+}
+
+// Host из заголовков запроса клиента: в redirect пробрасываем оригинальный.
+std::string header_host(const std::string& headers) {
+    std::istringstream in(headers);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        auto colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        if (lower_copy(line.substr(0, colon)) == "host") return trim(line.substr(colon + 1));
+    }
+    return {};
+}
+
+// Отдать ответ маскировочного сервиса в HTTP/1.1-клиент потоком: заголовки
+// пишем сразу, тело — по мере чтения. Chunked декодируем, длину не знаем —
+// клиенту уходит Connection: close.
+template <typename WriteFn>
+void stream_upstream_h1(WriteFn write, const std::string& method, const std::string& path,
+                        const std::string& headers_in, const std::string& body, const std::string& authority) {
+    auto fail_resp = [&] {
+        std::string resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                           "Content-Length: 20\r\nConnection: close\r\n\r\nupstream unavailable";
+        write(resp.data(), resp.size());
+    };
+    UpstreamStream up;
+    if (!up.begin(method, path, headers_in, body, authority)) { fail_resp(); return; }
+    std::vector<std::string> chunks;
+    bool head_written = false;
+    while (true) {
+        up.pump(1000, chunks);
+        if (up.head_done && !head_written) {
+            head_written = true;
+            std::string head = "HTTP/1.1 " + std::to_string(up.status) + " " + status_text(up.status) + "\r\n";
+            head += "Content-Type: " + up.type + "\r\n";
+            if (up.clen >= 0) head += "Content-Length: " + std::to_string(up.clen) + "\r\n";
+            head += "Connection: close\r\n" + up.extra + "\r\n";
+            write(head.data(), head.size());
+        }
+        for (auto& ch : chunks) write(ch.data(), ch.size());
+        chunks.clear();
+        if (up.finished) break;
+        if (up.failed) {
+            if (!head_written) fail_resp();
+            break;
+        }
+    }
+    up.close_fd();
 }
 
 void serve_h1(SSL* ssl, bool tls) {
@@ -2088,12 +2743,32 @@ void serve_h1(SSL* ssl, bool tls) {
     auto cl = low.find("Content-Length:");
     if (cl == std::string::npos) cl = low.find("content-length:");
     if (cl != std::string::npos) len = std::atoi(low.c_str() + cl + 15);
+    if (len < 0 || (size_t)len > kMaxHttpBody) {
+        std::string resp = "HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                           "Content-Length: 17\r\nConnection: close\r\n\r\npayload too large";
+        SSL_write(ssl, resp.data(), (int)resp.size());
+        return;
+    }
     while ((int)rest.size() < len) {
         int n = SSL_read(ssl, buf, sizeof(buf));
         if (n <= 0) break;
         rest.append(buf, buf + n);
     }
-    HttpOut out = handle_http(method, path, head, rest.substr(0, len));
+    std::string body = rest.substr(0, (size_t)len);
+    std::string path_only = path.substr(0, path.find('?'));
+    if (redirect_on() && !served_locally(path_only)) {
+        auto write = [&](const char* p, size_t n) {
+            size_t off = 0;
+            while (off < n) {
+                int w = SSL_write(ssl, p + off, (int)(n - off));
+                if (w <= 0) return;
+                off += (size_t)w;
+            }
+        };
+        stream_upstream_h1(write, method, path, head, body, header_host(head));
+        return;
+    }
+    HttpOut out = handle_http(method, path, head, body);
     std::string resp = http_response(out);
     SSL_write(ssl, resp.data(), (int)resp.size());
 }
@@ -2107,6 +2782,7 @@ void plain_client(int fd) {
         int n = (int)::recv(fd, buf, sizeof(buf), 0);
         if (n <= 0) { ::close(fd); return; }
         req.append(buf, buf + n);
+        if (req.size() > (8 << 20)) { ::close(fd); return; }
     }
     auto hdr_end = req.find("\r\n\r\n");
     std::string head = req.substr(0, hdr_end);
@@ -2118,12 +2794,25 @@ void plain_client(int fd) {
     auto cl = head.find("Content-Length:");
     if (cl == std::string::npos) cl = head.find("content-length:");
     if (cl != std::string::npos) len = std::atoi(head.c_str() + cl + 15);
+    if (len < 0 || (size_t)len > kMaxHttpBody) {
+        std::string resp = "HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                           "Content-Length: 17\r\nConnection: close\r\n\r\npayload too large";
+        ::send(fd, resp.data(), resp.size(), MSG_NOSIGNAL);
+        ::close(fd);
+        return;
+    }
     while ((int)rest.size() < len) {
         int n = (int)::recv(fd, buf, sizeof(buf), 0);
         if (n <= 0) break;
         rest.append(buf, buf + n);
     }
-    HttpOut out = handle_http(method, path, head, rest.substr(0, len));
+    std::string body = rest.substr(0, (size_t)len);
+    std::string path_only = path.substr(0, path.find('?'));
+    HttpOut out;
+    if (redirect_on() && !served_locally(path_only))
+        out = upstream_request(method, path, head, body, header_host(head));
+    else
+        out = handle_http(method, path, head, body);
     std::string resp = http_response(out);
     ::send(fd, resp.data(), resp.size(), MSG_NOSIGNAL);
     ::close(fd);
@@ -2186,6 +2875,9 @@ int main(int argc, char** argv) {
     }
     SSL_library_init();
     OpenSSL_add_ssl_algorithms();
+    // Оборванный клиент не должен гасить процесс SIGPIPE во время SSL_write:
+    // пишем в закрытый сокет часто, а служба должна переживать это.
+    std::signal(SIGPIPE, SIG_IGN);
     static mpx::App app;
     mpx::G = &app;
     app.data_dir = data;
@@ -2215,6 +2907,9 @@ int main(int argc, char** argv) {
     if (app.store.get("allow_exit").empty()) app.store.set("allow_exit", "1");
     mpx::reload_filters();
     if (app.store.get("display_name").empty()) app.store.set("display_name", domain_flag.empty() ? "node" : domain_flag);
+    // Один раз в журнал: как узел отвечает на трафик без ключа. На каждый
+    // запрос не пишем, чтобы не засорять журнал.
+    mpx::log_cover_config();
     if (app.store.get("admin_hash").empty()) {
         static const char* alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
         mpx::Bytes raw = mpx::random_bytes(18);

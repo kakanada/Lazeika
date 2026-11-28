@@ -89,6 +89,7 @@ object Engine {
         var lastAdvance: Long = 0L,
         var host: String = "",
         var port: String = "",
+        var sni: String = "",
         var path: String = "",
         var exit: String = ""
     )
@@ -207,6 +208,7 @@ object Engine {
                 .put("domain", domain)
                 .put("port", srv.portOr())
                 .put("auth", authTicket(sec, srv.slot, chainId, index))
+                .apply { if (srv.ip.isNotBlank()) put("ip", srv.ip) }
                 .put("skip", JSONObject().put("mode", mode).put("max_skip_n", hop.maxN).put("max_skip_m", hop.maxM))
             hops.put(hopJson)
             index++
@@ -223,7 +225,7 @@ object Engine {
         var body = Wire.frame(Wire.ANNOUNCE, chainId, an.toString().toByteArray(Charsets.UTF_8))
         body = Wire.pad(body, chainId, face.first)
         val srv = first ?: return
-        val post = H2Post(srv.host(), srv.portOr().toIntOrNull() ?: 18443, face.second.first, face.second.second, Engine::protect)
+        val post = H2Post(srv.host(), srv.portOr().toIntOrNull() ?: 18443, face.second.first, face.second.second, Engine::protect, srv.connectHost())
         if (!post.open()) {
             fail("нет связи с первым сервером.")
             post.close()
@@ -284,7 +286,7 @@ object Engine {
             return
         }
         if (rotate) {
-            val probe = H2Post(srv.host(), srv.portOr().toIntOrNull() ?: 18443, "/api/v1/sync", "application/json", Engine::protect)
+            val probe = H2Post(srv.host(), srv.portOr().toIntOrNull() ?: 18443, "/api/v1/sync", "application/json", Engine::protect, srv.connectHost())
             val ok = probe.open()
             if (ok) {
                 val meta = "{\"proto\":\"tcp\",\"target\":\"example.com:443\"}".toByteArray(Charsets.UTF_8)
@@ -303,8 +305,9 @@ object Engine {
             cur.session = sess
             cur.sig = sig
             cur.ready = true
-            cur.host = srv.host()
+            cur.host = srv.connectHost()
             cur.port = srv.portOr()
+            cur.sni = srv.host()
             cur.path = pathParts.joinToString(" → ")
             cur.exit = lastTitle
             if (cur.lastAdvance == 0L) cur.lastAdvance = now
@@ -314,19 +317,19 @@ object Engine {
         AppState.note("«${c.name}» работает через ${srv.host()}.")
     }
 
-    private class LiveView(val host: String, val port: String, val id: ByteArray, val session: ByteArray)
+    private class LiveView(val host: String, val port: String, val sni: String, val id: ByteArray, val session: ByteArray)
 
     private fun view(uid: Int): LiveView? = synchronized(lock) {
         val cur = live[uid] ?: return@synchronized null
         if (!cur.ready || cur.session.size != 32 || cur.host.isBlank()) return@synchronized null
-        LiveView(cur.host, cur.port, cur.id.copyOf(), cur.session.copyOf())
+        LiveView(cur.host, cur.port, cur.sni, cur.id.copyOf(), cur.session.copyOf())
     }
 
     fun openFlow(c: Chain, host: String, port: Int): Flow? {
         // Пока объявляется и проверяется новая цепочка, данные идут по той,
         // что уже работает: её сервер и ключи помнятся в Live.
         val cur = view(c.uid) ?: return null
-        val post = H2Post(cur.host, cur.port.toIntOrNull() ?: 18443, "/api/v1/sync", "application/json", Engine::protect)
+        val post = H2Post(cur.sni.ifBlank { cur.host }, cur.port.toIntOrNull() ?: 18443, "/api/v1/sync", "application/json", Engine::protect, cur.host)
         if (!post.open()) {
             post.close()
             return null

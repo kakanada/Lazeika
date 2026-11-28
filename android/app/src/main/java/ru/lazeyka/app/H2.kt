@@ -17,7 +17,10 @@ class H2Post(
     private val port: Int,
     private val path: String,
     private val contentType: String,
-    private val protect: (Socket) -> Boolean
+    private val protect: (Socket) -> Boolean,
+    // Куда идти по TCP. Обычно совпадает с host, но у узла без домена в DNS
+    // это IP, а TLS-имя и сертификат остаются от домена.
+    private val connectHost: String = host
 ) {
     private var ssl: SSLSocket? = null
     private var output: OutputStream? = null
@@ -29,7 +32,7 @@ class H2Post(
         return try {
             val raw = Socket()
             protect(raw)
-            raw.connect(InetSocketAddress(host, port), 8000)
+            raw.connect(InetSocketAddress(connectHost, port), 8000)
             raw.tcpNoDelay = true
             val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
             val s = factory.createSocket(raw, host, port, true) as SSLSocket

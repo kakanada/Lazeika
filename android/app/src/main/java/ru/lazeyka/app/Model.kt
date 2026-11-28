@@ -12,11 +12,15 @@ data class ServerInfo(
     val domains: List<String>,
     val slot: String,
     val key: String,
-    val port: String
+    val port: String,
+    val ip: String = ""
 ) {
     fun title(): String = if (name.isNotBlank()) name else domains.firstOrNull() ?: id
     fun portOr(): String = port.ifBlank { "18443" }
     fun host(): String = domains.firstOrNull().orEmpty()
+
+    /** Куда подключаться на самом деле: IP, если у узла нет домена в DNS. */
+    fun connectHost(): String = ip.ifBlank { host() }
 }
 
 data class Choice(val serverId: String, val domain: String, val slot: String)
@@ -97,7 +101,7 @@ object AppState {
             ss.put(JSONObject()
                 .put("id", s.id).put("name", s.name)
                 .put("domains", JSONArray(s.domains)).put("slot", s.slot)
-                .put("key", s.key).put("port", s.port))
+                .put("key", s.key).put("port", s.port).put("ip", s.ip))
         }
         val cc = JSONArray()
         for (c in chains) {
@@ -145,7 +149,7 @@ object AppState {
                 val domains = mutableListOf<String>()
                 val da = o.optJSONArray("domains") ?: JSONArray()
                 for (j in 0 until da.length()) domains.add(da.getString(j))
-                servers.add(ServerInfo(o.optString("id"), o.optString("name"), domains, o.optString("slot"), o.optString("key"), o.optString("port")))
+                servers.add(ServerInfo(o.optString("id"), o.optString("name"), domains, o.optString("slot"), o.optString("key"), o.optString("port"), o.optString("ip")))
             }
             val cc = root.optJSONArray("chains") ?: JSONArray()
             for (i in 0 until cc.length()) {
@@ -202,7 +206,8 @@ object AppState {
                     val id = o.optString("server_id").ifBlank { o.optString("id") }
                     if (id.isBlank() || key.isBlank()) continue
                     val name = o.optString("name").ifBlank { domains.firstOrNull().orEmpty() }
-                    out.add(ServerInfo(id, name, domains, o.optString("slot_public").ifBlank { o.optString("slot") }, key, o.optString("port")))
+                    val ip = o.optString("ip").ifBlank { o.optString("connect_ip") }
+                    out.add(ServerInfo(id, name, domains, o.optString("slot_public").ifBlank { o.optString("slot") }, key, o.optString("port"), ip))
                 }
                 if (out.isNotEmpty()) return out
             } catch (_: Exception) {
@@ -212,7 +217,7 @@ object AppState {
         val out = mutableListOf<ServerInfo>()
         for (chunk in chunks) {
             if (chunk.isBlank()) continue
-            var id = ""; var name = ""; var slot = ""; var key = ""; var port = ""; var domain = ""
+            var id = ""; var name = ""; var slot = ""; var key = ""; var port = ""; var domain = ""; var ip = ""
             for (line in chunk.split('\n')) {
                 val t = line.trim()
                 val eq = t.indexOf('=')
@@ -226,12 +231,13 @@ object AppState {
                     "slot_public" -> slot = v
                     "slot_key" -> key = v
                     "port" -> port = v
+                    "ip" -> ip = v
                 }
             }
             if (id.isNotEmpty() && key.isNotEmpty()) {
                 val domains = domain.split(',').map { it.trim() }.filter { it.isNotEmpty() }
                 val shown = name.ifBlank { domains.firstOrNull().orEmpty() }
-                out.add(ServerInfo(id, shown, domains, slot, key, port.ifBlank { "18443" }))
+                out.add(ServerInfo(id, shown, domains, slot, key, port.ifBlank { "18443" }, ip))
             }
         }
         return out

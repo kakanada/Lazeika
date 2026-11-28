@@ -261,6 +261,7 @@ class MainActivity : AppCompatActivity() {
             val line = label(serverLine(ping), 13, MUTED, false)
             line.tag = "ping-$key"
             names.addView(line)
+            if (s.ip.isNotBlank() && s.ip != s.host()) names.addView(label(s.ip, 12, MUTED, false))
             top.addView(names)
             box.addView(top)
 
@@ -280,7 +281,7 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(8) }
             del.setOnClickListener {
-                AlertDialog.Builder(this)
+                builder()
                     .setTitle("Удалить сервер?")
                     .setMessage("«${s.title()}» будет удалён из списка. Цепочки, где он используется, перестанут подключаться.")
                     .setPositiveButton("Удалить") { _, _ ->
@@ -387,12 +388,6 @@ class MainActivity : AppCompatActivity() {
         filterButton("IP-адреса") { editLines(c, false) }
         box.addView(filters)
         box.addView(muted(filterSummary(c)).apply { setPadding(0, dp(6), 0, 0) })
-        if (slotBusy(c)) {
-            box.addView(muted("Этот слот уже стоит в другой цепочке. Одновременно работает только одна — для второй нужен отдельный ключ с сайта.").apply {
-                setTextColor(BAD)
-                setPadding(0, dp(6), 0, 0)
-            })
-        }
 
         box.addView(section("Звенья"))
         for ((index, h) in c.hops.withIndex()) {
@@ -447,7 +442,7 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(12) }
         del.setOnClickListener {
-            AlertDialog.Builder(this)
+            builder()
                 .setTitle("Удалить цепочку?")
                 .setMessage("«${c.name}» будет удалена вместе с фильтрами и звеньями.")
                 .setPositiveButton("Удалить") { _, _ ->
@@ -462,16 +457,6 @@ class MainActivity : AppCompatActivity() {
         }
         box.addView(del)
         return box
-    }
-
-    private fun slotBusy(c: Chain): Boolean {
-        val mine = c.hops.mapNotNull { it.slot.ifBlank { null } }.toSet()
-        if (mine.isEmpty()) return false
-        for (other in AppState.chains) {
-            if (other.uid == c.uid) continue
-            for (h in other.hops) if (h.slot.isNotEmpty() && h.slot in mine) return true
-        }
-        return false
     }
 
     private fun filterSummary(c: Chain): String {
@@ -632,7 +617,9 @@ class MainActivity : AppCompatActivity() {
                 texts.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 val title = listOf(flag, srv?.title() ?: ch.serverId).filter { it.isNotBlank() }.joinToString(" ")
                 texts.addView(label(title, 15, INK, false))
-                texts.addView(label(ch.domain.ifBlank { "домен не задан" }, 12, MUTED, false))
+                val where = ch.domain.ifBlank { "домен не задан" } +
+                    if (srv != null && srv.ip.isNotBlank() && srv.ip != srv.host()) " · ${srv.ip}" else ""
+                texts.addView(label(where, 12, MUTED, false))
                 line.addView(texts)
                 if (i == pick) line.addView(label("сейчас", 12, OK, false))
                 line.setOnClickListener { pick = i; paintVariants() }
@@ -663,13 +650,13 @@ class MainActivity : AppCompatActivity() {
                     .filter { it.isNotBlank() }
                     .joinToString(" ")
             }.toTypedArray()
-            AlertDialog.Builder(this).setTitle("Сервер").setItems(names) { _, which ->
+            builder().setTitle("Сервер").setItems(names) { _, which ->
                 val srv = pool[which]
                 val domains = srv.domains.ifEmpty { listOf(srv.host()) }.filter { it.isNotBlank() }
                 if (domains.size <= 1) {
                     addChoice(srv, domains.firstOrNull().orEmpty())
                 } else {
-                    AlertDialog.Builder(this).setTitle("Домен сервера ${srv.title()}")
+                    builder().setTitle("Домен сервера ${srv.title()}")
                         .setItems(domains.toTypedArray()) { _, d -> addChoice(srv, domains[d]) }
                         .setNegativeButton("Отмена", null)
                         .show()
@@ -721,7 +708,7 @@ class MainActivity : AppCompatActivity() {
         var modeAt = modeValues.indexOf(hop.skipMode).coerceAtLeast(0)
         val modeBtn = button(modes[modeAt], false)
         modeBtn.setOnClickListener {
-            AlertDialog.Builder(this).setTitle("Если сервер недоступен").setItems(modes) { _, which ->
+            builder().setTitle("Если сервер недоступен").setItems(modes) { _, which ->
                 modeAt = which
                 modeBtn.text = modes[which]
             }.show()
@@ -747,7 +734,7 @@ class MainActivity : AppCompatActivity() {
 
         val scroll = ScrollView(this)
         scroll.addView(box)
-        AlertDialog.Builder(this).setTitle("Звено цепочки").setView(scroll)
+        builder().setTitle("Звено цепочки").setView(scroll)
             .setPositiveButton("ОК") { _, _ ->
                 hop.choices = choices
                 hop.pick = pick
@@ -763,7 +750,7 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("Отмена", null)
             .setNeutralButton("Убрать звено") { _, _ ->
-                AlertDialog.Builder(this)
+                builder()
                     .setTitle("Убрать звено?")
                     .setMessage("Звено выпадет из цепочки. Серверы и настройки других звеньев не изменятся.")
                     .setPositiveButton("Убрать") { _, _ ->
@@ -934,7 +921,7 @@ class MainActivity : AppCompatActivity() {
             AppState.note("Сначала добавьте сервер.")
             return
         }
-        AlertDialog.Builder(this)
+        builder()
             .setTitle("Звено цепочки")
             .setItems(servers.map { it.title() }.toTypedArray()) { _, which ->
                 val s = servers[which]
@@ -947,8 +934,12 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun builder(): AlertDialog.Builder = AlertDialog.Builder(this, R.style.AppDialog)
+
+    private fun builder(title: String): AlertDialog.Builder = builder().setTitle(title)
+
     private fun dialog(title: String, view: View, ok: () -> Unit): AlertDialog {
-        val d = AlertDialog.Builder(this).setTitle(title).setView(view)
+        val d = builder().setTitle(title).setView(view)
             .setPositiveButton("ОК") { _, _ -> ok() }
             .setNegativeButton("Отмена", null)
             .create()

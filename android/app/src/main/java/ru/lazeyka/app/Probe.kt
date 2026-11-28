@@ -45,8 +45,8 @@ object Probe {
             val key = key(s)
             AppState.pingMs.remove(key)
             AppState.country.remove(key)
-            AppState.pingMs[key] = tcp(s.host(), s.portOr().toIntOrNull() ?: 18443)
-            AppState.country[key] = country(s.host())
+            AppState.pingMs[key] = tcp(s.connectHost(), s.portOr().toIntOrNull() ?: 18443)
+            AppState.country[key] = country(s.ip.ifBlank { s.host() })
         }
     }
 
@@ -58,9 +58,9 @@ object Probe {
                 AppState.pingMs.remove(key)
                 AppState.country.remove(key)
             }
-            val ping = tcp(s.host(), s.portOr().toIntOrNull() ?: 18443)
+            val ping = tcp(s.connectHost(), s.portOr().toIntOrNull() ?: 18443)
             AppState.pingMs[key] = ping
-            if (clear || AppState.country[key].isNullOrBlank()) AppState.country[key] = country(s.host())
+            if (clear || AppState.country[key].isNullOrBlank()) AppState.country[key] = country(s.ip.ifBlank { s.host() })
         }
     }
 

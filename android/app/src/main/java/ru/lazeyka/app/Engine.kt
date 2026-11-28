@@ -86,7 +86,11 @@ object Engine {
         var session: ByteArray = ByteArray(0),
         var ready: Boolean = false,
         var sig: String = "",
-        var lastAdvance: Long = 0L
+        var lastAdvance: Long = 0L,
+        var host: String = "",
+        var port: String = "",
+        var path: String = "",
+        var exit: String = ""
     )
 
     fun protect(socket: Socket): Boolean = TunnelService.protect(socket)
@@ -98,11 +102,22 @@ object Engine {
             try {
                 announce(c)
             } catch (e: Exception) {
-                c.phase = "ошибка подключения"
-                c.ready = false
+                val cur = synchronized(lock) { live[c.uid] }
+                c.ready = cur?.ready == true
+                c.phase = if (c.ready) "меняет цепочку" else "ошибка подключения"
                 AppState.note("«${c.name}» не подключилась.")
             }
         }
+    }
+
+    /**
+     * Ошибка объявления не должна обрывать уже работающую цепочку: пока новая
+     * не объявлена и не проверена, данные продолжают идти по прежней.
+     */
+    private fun failed(c: Chain, keep: Boolean, why: String) {
+        c.ready = keep
+        c.phase = if (keep) "меняет цепочку" else "ошибка подключения"
+        AppState.note("«${c.name}»: $why" + if (keep) " Прежняя цепочка продолжает работать." else "")
     }
 
     private fun announce(c: Chain) {
@@ -128,52 +143,46 @@ object Engine {
         val sig = c.hops.joinToString("|") { it.sync(); it.serverId + "@" + it.domain }
         val cur = synchronized(lock) { live.getOrPut(c.uid) { Live() } }
         val rotate = !cur.ready || cur.sig != sig
-        val oldId = cur.id.copyOf()
-        val oldSess = cur.session.copyOf()
-        val oldSig = cur.sig
-        val oldReady = cur.ready
-        if (rotate) {
-            cur.sig = sig
-            cur.id = Crypto.random(16)
-            cur.session = ByteArray(0)
-            cur.ready = false
-        }
-        c.phase = "ожидает инициализации"
+        val keep = cur.ready
+        // Новый chain_id живёт только в объявлении: рабочая цепочка получает
+        // его, когда узел ответил и проба прошла.
+        val chainId = if (rotate) Crypto.random(16) else cur.id
+        if (!keep) c.phase = "ожидает инициализации"
         val hops = JSONArray()
         var first: ServerInfo? = null
         var index = 0
+        val pathParts = ArrayList<String>()
+        var lastTitle = ""
         for (hop in c.hops) {
             hop.sync()
             val srv = AppState.servers.firstOrNull { it.id == hop.serverId && (hop.slot.isEmpty() || it.slot == hop.slot) }
             if (srv == null) {
-                c.phase = "ошибка подключения"
-                c.ready = false
-                cur.ready = false
-                AppState.note("«${c.name}»: сервер звена не добавлен.")
+                failed(c, keep, "сервер звена не добавлен.")
                 return
             }
             val sec = Crypto.decodeKey(srv.key)
             if (sec == null) {
-                c.phase = "ошибка подключения"
-                c.ready = false
-                cur.ready = false
-                AppState.note("«${c.name}»: ключ сервера не подошёл.")
+                failed(c, keep, "ключ сервера не подошёл.")
                 return
             }
             val domain = hop.domain.ifBlank { srv.host() }
             if (domain.isEmpty()) {
-                c.phase = "ошибка подключения"
-                c.ready = false
-                cur.ready = false
+                failed(c, keep, "у звена нет домена.")
                 return
             }
             if (index == 0) first = srv
+            pathParts.add(
+                listOf(Probe.flag(AppState.country[Probe.key(srv)]), srv.title())
+                    .filter { it.isNotBlank() }
+                    .joinToString(" ")
+            )
+            lastTitle = srv.title()
             val mode = if (AppState.bypass) hop.skipMode else "off"
             val hopJson = JSONObject()
                 .put("server_id", srv.id)
                 .put("domain", domain)
                 .put("port", srv.portOr())
-                .put("auth", authTicket(sec, srv.slot, cur.id, index))
+                .put("auth", authTicket(sec, srv.slot, chainId, index))
                 .put("skip", JSONObject().put("mode", mode).put("max_skip_n", hop.maxN).put("max_skip_m", hop.maxM))
             hops.put(hopJson)
             index++
@@ -187,15 +196,12 @@ object Engine {
             .put("skip", JSONObject().put("mode", topMode).put("max_skip_n", head.maxN).put("max_skip_m", head.maxM))
             .put("client_tag", "")
         val face = faces[faceI++ % faces.size]
-        var body = Wire.frame(Wire.ANNOUNCE, cur.id, an.toString().toByteArray(Charsets.UTF_8))
-        body = Wire.pad(body, cur.id, face.first)
+        var body = Wire.frame(Wire.ANNOUNCE, chainId, an.toString().toByteArray(Charsets.UTF_8))
+        body = Wire.pad(body, chainId, face.first)
         val srv = first ?: return
         val post = H2Post(srv.host(), srv.portOr().toIntOrNull() ?: 18443, face.second.first, face.second.second, Engine::protect)
         if (!post.open()) {
-            c.phase = "ошибка подключения"
-            c.ready = false
-            cur.ready = false
-            AppState.note("«${c.name}»: нет связи с первым сервером.")
+            failed(c, keep, "нет связи с первым сервером.")
             post.close()
             return
         }
@@ -238,28 +244,19 @@ object Engine {
         post.close()
         val got = ack
         if (got == null) {
-            c.phase = "ошибка подключения"
-            c.ready = false
-            cur.ready = false
-            AppState.note("«${c.name}»: сервер не ответил.")
+            failed(c, keep, "сервер не ответил.")
             return
         }
         if (got.optString("error").isNotEmpty()) {
-            c.phase = "ошибка подключения"
-            c.ready = false
-            cur.ready = false
-            AppState.note("«${c.name}»: ${got.optString("error")}")
+            failed(c, keep, got.optString("error"))
             return
         }
         val sec = Crypto.decodeKey(srv.key) ?: return
         val wrapped = Wire.b64dec(got.optString("session"))
-        val wrap = Crypto.hkdfSha3(sec, "sess:" + Wire.hex(cur.id))
-        val sess = Crypto.open(wrap, cur.id, wrapped)
+        val wrap = Crypto.hkdfSha3(sec, "sess:" + Wire.hex(chainId))
+        val sess = Crypto.open(wrap, chainId, wrapped)
         if (sess == null || sess.size != 32) {
-            c.phase = "ошибка подключения"
-            c.ready = false
-            cur.ready = false
-            AppState.note("«${c.name}»: не удалось получить ключ соединения.")
+            failed(c, keep, "не удалось получить ключ соединения.")
             return
         }
         if (rotate) {
@@ -267,19 +264,14 @@ object Engine {
             val ok = probe.open()
             if (ok) {
                 val meta = "{\"proto\":\"tcp\",\"target\":\"example.com:443\"}".toByteArray(Charsets.UTF_8)
-                val ct = Crypto.seal(wrap, cur.id, meta)
-                probe.write(Wire.frame(Wire.CONTROL, cur.id, ct))
+                val ct = Crypto.seal(wrap, chainId, meta)
+                probe.write(Wire.frame(Wire.CONTROL, chainId, ct))
                 Thread.sleep(400)
             }
             probe.close()
             if (!ok) {
-                cur.id = oldId
-                cur.session = oldSess
-                cur.sig = oldSig
-                cur.ready = oldReady
-                c.ready = oldReady
-                // Возвращаем и выбор серверов в звеньях, иначе openFlow()
-                // пойдёт на новый сервер со старым chain_id.
+                // Возвращаем выбор серверов в звеньях: рабочая цепочка
+                // остаётся прежней, а новую попробуем на следующем круге.
                 advanced?.let { picks ->
                     for (i in picks.indices) {
                         if (i < c.hops.size) {
@@ -288,31 +280,44 @@ object Engine {
                         }
                     }
                 }
-                c.phase = if (oldReady) "меняет цепочку" else "ошибка подключения"
-                AppState.note("«${c.name}»: проверка не прошла, прежняя цепочка остаётся.")
+                failed(c, keep, "проверка не прошла, прежняя цепочка остаётся.")
                 return
             }
         }
-        cur.session = sess
-        cur.ready = true
-        if (cur.lastAdvance == 0L) cur.lastAdvance = now
+        synchronized(lock) {
+            cur.id = chainId
+            cur.session = sess
+            cur.sig = sig
+            cur.ready = true
+            cur.host = srv.host()
+            cur.port = srv.portOr()
+            cur.path = pathParts.joinToString(" → ")
+            cur.exit = lastTitle
+            if (cur.lastAdvance == 0L) cur.lastAdvance = now
+        }
         c.ready = true
         c.phase = "работает"
         AppState.note("«${c.name}» работает через ${srv.host()}.")
     }
 
+    private class LiveView(val host: String, val port: String, val id: ByteArray, val session: ByteArray)
+
+    private fun view(uid: Int): LiveView? = synchronized(lock) {
+        val cur = live[uid] ?: return@synchronized null
+        if (!cur.ready || cur.session.size != 32 || cur.host.isBlank()) return@synchronized null
+        LiveView(cur.host, cur.port, cur.id.copyOf(), cur.session.copyOf())
+    }
+
     fun openFlow(c: Chain, host: String, port: Int): Flow? {
-        val cur = synchronized(lock) { live[c.uid] } ?: return null
-        if (!cur.ready || cur.session.size != 32) return null
-        val hop = c.hops.firstOrNull() ?: return null
-        hop.sync()
-        val srv = AppState.servers.firstOrNull { it.id == hop.serverId && (hop.slot.isEmpty() || it.slot == hop.slot) } ?: return null
-        val post = H2Post(srv.host(), srv.portOr().toIntOrNull() ?: 18443, "/api/v1/sync", "application/json", Engine::protect)
+        // Пока объявляется и проверяется новая цепочка, данные идут по той,
+        // что уже работает: её сервер и ключи помнятся в Live.
+        val cur = view(c.uid) ?: return null
+        val post = H2Post(cur.host, cur.port.toIntOrNull() ?: 18443, "/api/v1/sync", "application/json", Engine::protect)
         if (!post.open()) {
             post.close()
             return null
         }
-        val flow = Flow(post, cur.id.copyOf(), cur.session.copyOf())
+        val flow = Flow(post, cur.id, cur.session)
         flow.sendControl(host, port)
         return flow
     }
@@ -331,16 +336,25 @@ object Engine {
     }
 
     fun reconnect(c: Chain) {
-        synchronized(lock) { live.remove(c.uid) }
-        c.ready = false
-        c.phase = "ожидает инициализации"
+        val had = synchronized(lock) { live[c.uid] }
+        if (had != null && had.ready) {
+            // Мягкий перезапуск: пока новая цепочка не проверена, данные
+            // продолжают идти по текущей.
+            synchronized(lock) { had.sig = "" }
+        } else {
+            synchronized(lock) { live.remove(c.uid) }
+            c.ready = false
+            c.phase = "ожидает инициализации"
+        }
         AppState.note("«${c.name}» переподключается.")
         if (!AppState.enabled) return
         thread(name = "reannounce", isDaemon = true) {
             try {
                 announce(c)
             } catch (_: Exception) {
-                c.phase = "ошибка подключения"
+                val cur = synchronized(lock) { live[c.uid] }
+                c.ready = cur?.ready == true
+                c.phase = if (c.ready) "меняет цепочку" else "ошибка подключения"
                 AppState.note("«${c.name}» не подключилась.")
             }
         }
@@ -391,14 +405,157 @@ object Engine {
         if (!AppState.enabled) return ""
         val list = synchronized(AppState) { AppState.chains.toList() }.filter { it.ready && it.hops.isNotEmpty() }
         val c = list.firstOrNull() ?: return ""
-        val parts = c.hops.map { h ->
-            h.sync()
-            val srv = AppState.servers.firstOrNull { it.id == h.serverId && (h.slot.isEmpty() || it.slot == h.slot) }
-            val flag = if (srv == null) "" else Probe.flag(AppState.country[Probe.key(srv)])
-            listOf(flag, srv?.title() ?: h.domain).filter { it.isNotBlank() }.joinToString(" ")
+        // Показываем фактический путь рабочей цепочки, а не текущий выбор звеньев.
+        val livePath = synchronized(lock) { live[c.uid]?.path }.orEmpty()
+        val parts = if (livePath.isNotBlank()) {
+            listOf(livePath)
+        } else {
+            c.hops.map { h ->
+                h.sync()
+                val srv = AppState.servers.firstOrNull { it.id == h.serverId && (h.slot.isEmpty() || it.slot == h.slot) }
+                val flag = if (srv == null) "" else Probe.flag(AppState.country[Probe.key(srv)])
+                listOf(flag, srv?.title() ?: h.domain).filter { it.isNotBlank() }.joinToString(" ")
+            }
         }
         val extra = if (list.size > 1) "  и ещё ${list.size - 1}" else ""
         return parts.joinToString(" → ") + extra
+    }
+
+    data class ChainCheck(
+        val name: String,
+        val state: String,
+        val exit: String,
+        val ping: Int,
+        val ip: String,
+        val country: String,
+        val region: String,
+        val note: String
+    )
+
+    /**
+     * Настоящая проверка цепочки: пинг до 8.8.8.8 и выходной адрес со страной
+     * и регионом, всё через саму цепочку, а не с телефона напрямую.
+     */
+    fun checkChain(c: Chain): ChainCheck {
+        val servers = synchronized(AppState) { AppState.servers.toList() }
+        val liveExit = synchronized(lock) { live[c.uid]?.exit }.orEmpty()
+        val lastHop = c.hops.lastOrNull()
+        val exit = liveExit.ifBlank {
+            lastHop?.let { h ->
+                h.sync()
+                servers.firstOrNull { it.id == h.serverId && (h.slot.isEmpty() || it.slot == h.slot) }?.title() ?: h.domain
+            } ?: ""
+        }
+        if (!AppState.enabled) {
+            return ChainCheck(c.name, "не подключена", exit, -1, "", "", "", "Сначала нажмите «Подключить».")
+        }
+        if (!c.ready) {
+            return ChainCheck(c.name, c.phase, exit, -1, "", "", "", "Цепочка не готова, проверять нечего.")
+        }
+        val ping = ping8(c, 6000)
+        val geo = httpGet(c, "ipwho.is", "/", 8000)
+        var ip = ""
+        var country = ""
+        var region = ""
+        val body = geo?.second?.let { httpBody(it) }
+        if (body != null && body.isNotEmpty()) {
+            try {
+                val j = JSONObject(String(body, Charsets.UTF_8))
+                if (j.optBoolean("success", false)) {
+                    ip = j.optString("ip")
+                    country = j.optString("country")
+                    region = listOf(j.optString("region"), j.optString("city"))
+                        .filter { it.isNotBlank() }
+                        .joinToString(", ")
+                }
+            } catch (_: Exception) {
+            }
+        }
+        val note = when {
+            ip.isEmpty() -> "выходной адрес узнать не удалось"
+            ping < 0 -> "8.8.8.8 не ответил"
+            else -> ""
+        }
+        return ChainCheck(c.name, c.phase, exit, ping, ip, country, region, note)
+    }
+
+    /** Пинг до 8.8.8.8: DNS-запрос по TCP, время до первого ответа. */
+    private fun ping8(c: Chain, timeoutMs: Long): Int {
+        val flow = openFlow(c, "8.8.8.8", 53) ?: return -1
+        val started = System.currentTimeMillis()
+        return try {
+            flow.send(dnsProbe)
+            val buf = ByteArray(512)
+            var result = -1
+            while (System.currentTimeMillis() - started < timeoutMs) {
+                val n = flow.read(buf.size, 150)
+                if (n.isNotEmpty()) {
+                    result = (System.currentTimeMillis() - started).toInt()
+                    break
+                }
+                if (!flow.alive) break
+            }
+            result
+        } catch (_: Exception) {
+            -1
+        } finally {
+            flow.close()
+        }
+    }
+
+    private val dnsProbe: ByteArray = run {
+        val head = byteArrayOf(
+            0x00, 0x1d,                          // длина DNS-сообщения по TCP
+            0x12, 0x34, 0x01, 0x00,              // id, флаги: обычный запрос
+            0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        )
+        val name = byteArrayOf(7) + "example".toByteArray(Charsets.US_ASCII) +
+            byteArrayOf(3) + "com".toByteArray(Charsets.US_ASCII) + byteArrayOf(0)
+        head + name + byteArrayOf(0x00, 0x01, 0x00, 0x01)
+    }
+
+    private fun httpGet(c: Chain, host: String, path: String, timeoutMs: Long): Pair<Long, ByteArray>? {
+        val flow = openFlow(c, host, 80) ?: return null
+        val started = System.currentTimeMillis()
+        return try {
+            flow.send(("GET $path HTTP/1.0\r\nHost: $host\r\nUser-Agent: Lazeyka/1.0\r\n\r\n").toByteArray(Charsets.US_ASCII))
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(4096)
+            var first = -1L
+            while (System.currentTimeMillis() - started < timeoutMs) {
+                val n = flow.read(buf.size, 200)
+                if (n.isEmpty()) {
+                    if (!flow.alive) break
+                    continue
+                }
+                if (first < 0) first = System.currentTimeMillis() - started
+                out.write(n)
+                if (out.size() > 65536) break
+                val want = contentEnd(out.toByteArray())
+                if (want > 0 && out.size() >= want) break
+            }
+            Pair(first, out.toByteArray())
+        } catch (_: Exception) {
+            Pair(-1L, ByteArray(0))
+        } finally {
+            flow.close()
+        }
+    }
+
+    private fun contentEnd(raw: ByteArray): Int {
+        val text = String(raw, Charsets.ISO_8859_1)
+        val at = text.indexOf("\r\n\r\n")
+        if (at < 0) return -1
+        val len = Regex("(?i)content-length:\\s*(\\d+)")
+            .find(text.substring(0, at))?.groupValues?.get(1)?.toIntOrNull() ?: return -1
+        return at + 4 + len
+    }
+
+    private fun httpBody(raw: ByteArray): ByteArray? {
+        val text = String(raw, Charsets.ISO_8859_1)
+        val at = text.indexOf("\r\n\r\n")
+        if (at < 0) return null
+        return raw.copyOfRange(at + 4, raw.size)
     }
 
     fun reset() {

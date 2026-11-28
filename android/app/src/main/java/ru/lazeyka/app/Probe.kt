@@ -11,6 +11,7 @@ import kotlin.concurrent.thread
 object Probe {
     private val lock = Any()
     @Volatile private var started = false
+    @Volatile private var busy = false
 
     fun start() {
         synchronized(lock) {
@@ -19,14 +20,47 @@ object Probe {
         }
         thread(name = "probe", isDaemon = true) {
             while (true) {
-                val list = synchronized(AppState) { AppState.servers.toList() }
-                for (s in list) {
-                    val key = s.id + "|" + s.slot
-                    AppState.pingMs[key] = tcp(s.host(), s.portOr().toIntOrNull() ?: 18443)
-                    if (AppState.country[key].isNullOrBlank()) AppState.country[key] = country(s.host())
-                }
+                round(clear = false)
                 Thread.sleep(10000)
             }
+        }
+    }
+
+    /** Принудительная проверка всех серверов: пинг и страна заново. */
+    fun checkNow() {
+        if (busy) return
+        busy = true
+        thread(name = "probe-now", isDaemon = true) {
+            try {
+                round(clear = true)
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    /** Принудительная проверка одного сервера. */
+    fun check(s: ServerInfo) {
+        thread(name = "probe-one", isDaemon = true) {
+            val key = key(s)
+            AppState.pingMs.remove(key)
+            AppState.country.remove(key)
+            AppState.pingMs[key] = tcp(s.host(), s.portOr().toIntOrNull() ?: 18443)
+            AppState.country[key] = country(s.host())
+        }
+    }
+
+    private fun round(clear: Boolean) {
+        val list = synchronized(AppState) { AppState.servers.toList() }
+        for (s in list) {
+            val key = key(s)
+            if (clear) {
+                AppState.pingMs.remove(key)
+                AppState.country.remove(key)
+            }
+            val ping = tcp(s.host(), s.portOr().toIntOrNull() ?: 18443)
+            AppState.pingMs[key] = ping
+            if (clear || AppState.country[key].isNullOrBlank()) AppState.country[key] = country(s.host())
         }
     }
 

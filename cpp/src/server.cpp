@@ -8,6 +8,7 @@
 #include <nghttp2/nghttp2.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
+#include <openssl/sha.h>
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -22,9 +23,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <fstream>
@@ -38,7 +41,33 @@
 #include <thread>
 
 namespace mpx {
-namespace {
+
+// Версия ПО узла. Узел 3 (45.83.26.150) раздаёт её как актуальную.
+const char* kServerVersion = "0.4.4";
+
+std::vector<int> version_parts(const std::string& v) {
+    std::vector<int> out;
+    std::string cur;
+    for (char c : v) {
+        if (c >= '0' && c <= '9') cur.push_back(c);
+        else if (c == '.') { out.push_back(cur.empty() ? 0 : std::atoi(cur.c_str())); cur.clear(); }
+        else break;
+    }
+    out.push_back(cur.empty() ? 0 : std::atoi(cur.c_str()));
+    return out;
+}
+
+bool version_newer(const std::string& a, const std::string& b) {
+    if (a.empty() || b.empty()) return false;
+    std::vector<int> x = version_parts(a), y = version_parts(b);
+    size_t n = std::max(x.size(), y.size());
+    for (size_t i = 0; i < n; i++) {
+        int xi = i < x.size() ? x[i] : 0;
+        int yi = i < y.size() ? y[i] : 0;
+        if (xi != yi) return xi > yi;
+    }
+    return false;
+}namespace {
 struct App;
 extern App* G;
 
@@ -146,7 +175,7 @@ struct App {
         std::string skip_mode = "auto";
         int max_n = 1, max_m = 2, skipped = 0, skip_run = 0;
         struct HopAddr {
-            std::string domain, port;
+            std::string domain, port, ip;
             std::string skip_mode = "auto";
             int max_n = 1, max_m = 2;
             int skipped = 0, skip_run = 0;
@@ -388,10 +417,12 @@ std::string one_line(std::string s) {
 }
 
 std::string format_key(const std::string& pub, const uint8_t sec[32]) {
+    std::string ip = trim(G->store.get("connect_ip"));
     return "mpx-slot-v1\nserver_id=" + G->store.get("server_id") +
            "\nname=" + one_line(G->store.get("display_name", "node")) +
            "\ndomain=" + first_domain() +
            "\nport=" + G->store.get("public_port", G->peer_port) +
+           (ip.empty() ? "" : "\nip=" + ip) +
            "\nslot_public=" + pub + "\nslot_key=" + encode_key(sec) + "\n";
 }
 
@@ -445,7 +476,7 @@ public:
     SSL* ssl = nullptr;
     int fd = -1;
     ~SslPipe() override { close(); }
-    bool connect_to(const std::string& host, const std::string& port) {
+    bool connect_to(const std::string& host, const std::string& port, const std::string& sni = "") {
         addrinfo hints{};
         hints.ai_socktype = SOCK_STREAM;
         addrinfo* res = nullptr;
@@ -462,7 +493,7 @@ public:
         const unsigned char alpn[] = "\x02h2";
         SSL_CTX_set_alpn_protos(ctx, alpn, sizeof(alpn) - 1);
         ssl = SSL_new(ctx);
-        SSL_set_tlsext_host_name(ssl, host.c_str());
+        SSL_set_tlsext_host_name(ssl, (sni.empty() ? host : sni).c_str());
         SSL_set_fd(ssl, fd);
         if (SSL_connect(ssl) != 1) return false;
         return true;
@@ -493,11 +524,11 @@ public:
     }
 };
 
-bool dial_hop(const std::string& domain, const std::string& port, const std::string& path, const std::string& ctype, const Bytes& req, Bytes& resp) {
+bool dial_hop(const std::string& addr, const std::string& sni, const std::string& port, const std::string& path, const std::string& ctype, const Bytes& req, Bytes& resp) {
     SslPipe pipe;
-    if (!pipe.connect_to(domain, port.empty() ? G->peer_port : port)) return false;
+    if (!pipe.connect_to(addr, port.empty() ? G->peer_port : port, sni.empty() ? addr : sni)) return false;
     H2Post post(&pipe);
-    if (!post.open(domain, path, ctype)) return false;
+    if (!post.open(sni.empty() ? addr : sni, path, ctype)) return false;
     if (!req.empty() && !post.write(req.data(), req.size())) return false;
     uint8_t buf[8192];
     for (int i = 0; i < 50; i++) {
@@ -593,6 +624,153 @@ struct HttpOut {
     std::string extra;
 };
 
+int connect_timeout(const std::string& host, int port, int timeout_ms) {
+    addrinfo hints{};
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* res = nullptr;
+    if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0) return -1;
+    int fd = -1;
+    for (addrinfo* p = res; p; p = p->ai_next) {
+        int s = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (s < 0) continue;
+        int flags = fcntl(s, F_GETFL, 0);
+        fcntl(s, F_SETFL, flags | O_NONBLOCK);
+        int rc = ::connect(s, p->ai_addr, p->ai_addrlen);
+        if (rc != 0 && errno == EINPROGRESS) {
+            pollfd pf{s, POLLOUT, 0};
+            if (poll(&pf, 1, timeout_ms) == 1) {
+                int err = 0;
+                socklen_t el = sizeof(err);
+                getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &el);
+                rc = err == 0 ? 0 : -1;
+            } else {
+                rc = -1;
+            }
+        }
+        if (rc == 0) {
+            fcntl(s, F_SETFL, flags);
+            fd = s;
+            break;
+        }
+        ::close(s);
+    }
+    freeaddrinfo(res);
+    return fd;
+}
+
+// Внешний вид узла: всё, что не цепочка и не наши страницы, уходит на
+// настроенный в админке адрес.
+HttpOut upstream_request(const std::string& method, const std::string& path,
+                         const std::string& headers_in, const std::string& body) {
+    HttpOut out;
+    std::string host = trim(G->store.get("redirect_host"));
+    int port = std::atoi(G->store.get("redirect_port", "80").c_str());
+    if (host.empty() || port <= 0) port = 80;
+    auto bad = [&](const std::string& why) {
+        out.status = 502;
+        out.type = "text/plain; charset=utf-8";
+        out.body = "upstream unavailable";
+        return out;
+    };
+    if (host.empty()) return bad("no host");
+    int fd = connect_timeout(host, port, 1500);
+    if (fd < 0) return bad("connect");
+    std::string req = method + " " + path + " HTTP/1.1\r\n";
+    std::istringstream hs(headers_in);
+    std::string line;
+    while (std::getline(hs, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == ':') continue;
+        auto colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        std::string name = line.substr(0, colon);
+        std::string low = name;
+        for (char& c : low) c = (char)std::tolower((unsigned char)c);
+        if (low == "connection" || low == "transfer-encoding" || low == "content-length" ||
+            low == "keep-alive" || low == "upgrade" || low == "te" || low == "proxy-connection" ||
+            low == "expect") continue;
+        req += line + "\r\n";
+    }
+    if (!body.empty()) req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    req += "Connection: close\r\n\r\n";
+    req += body;
+    size_t off = 0;
+    while (off < req.size()) {
+        ssize_t w = ::send(fd, req.data() + off, req.size() - off, MSG_NOSIGNAL);
+        if (w <= 0) { ::close(fd); return bad("send"); }
+        off += (size_t)w;
+    }
+    std::string raw;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+    while (raw.size() < (4u << 20)) {
+        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0) break;
+        pollfd pf{fd, POLLIN, 0};
+        if (poll(&pf, 1, (int)left) <= 0) break;
+        char buf[8192];
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        raw.append(buf, (size_t)n);
+    }
+    ::close(fd);
+    if (raw.empty()) return bad("empty");
+    auto hend = raw.find("\r\n\r\n");
+    if (hend == std::string::npos) return bad("malformed");
+    std::string head = raw.substr(0, hend);
+    std::istringstream hl(head);
+    std::string status_line;
+    std::getline(hl, status_line);
+    auto sp = status_line.find(' ');
+    if (sp != std::string::npos) out.status = std::atoi(status_line.c_str() + sp + 1);
+    if (out.status <= 0) out.status = 502;
+    while (std::getline(hl, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        auto colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        std::string name = line.substr(0, colon);
+        for (char& c : name) c = (char)std::tolower((unsigned char)c);
+        if (name == "content-type") out.type = trim(line.substr(colon + 1));
+        else if (name == "cache-control" || name == "location") out.extra += line + "\r\n";
+    }
+    out.body = raw.substr(hend + 4);
+    return out;
+}
+
+std::string release_binary() {
+    std::string own = read_file(G->data_dir + "/release/myproxy-server");
+    if (!own.empty()) return own;
+    return read_file("/proc/self/exe");
+}
+
+std::string fetch_url_text(const std::string& url, int timeout_sec) {
+    if (url.rfind("https://", 0) != 0) return {};
+    for (char c : url) {
+        if (!(std::isalnum((unsigned char)c) || std::strchr(":/._-?=&%", c))) return {};
+    }
+    std::string cmd = "curl -fsS --max-time " + std::to_string(timeout_sec) + " '" + url + "' 2>/dev/null";
+    FILE* p = popen(cmd.c_str(), "r");
+    if (!p) return {};
+    std::string out;
+    char buf[512];
+    size_t n = 0;
+    while ((n = fread(buf, 1, sizeof(buf), p)) > 0) {
+        out.append(buf, n);
+        if (out.size() > 4096) break;
+    }
+    pclose(p);
+    return trim(out);
+}
+
+std::string json_version_of(const std::string& text) {
+    auto key = text.find("\"version\"");
+    if (key == std::string::npos) return {};
+    auto q1 = text.find('"', text.find(':', key) + 1);
+    if (q1 == std::string::npos) return {};
+    auto q2 = text.find('"', q1 + 1);
+    if (q2 == std::string::npos) return {};
+    return text.substr(q1 + 1, q2 - q1 - 1);
+}
+
 std::string client_view_json(const ClientRow& c) {
     auto slots = G->store.slots_for(c.id);
     bool any_live = false, any_recent = false, any_ever = false;
@@ -666,12 +844,38 @@ std::string client_view_json(const ClientRow& c) {
 HttpOut handle_http(const std::string& method, const std::string& path, const std::string& headers, const std::string& body) {
     HttpOut r;
     auto json_body = [&] { bool ok=false; return J::parse(body, &ok); };
+    auto redirect_on = [&] { return !trim(G->store.get("redirect_host")).empty(); };
+    if (path == "/api/v1/version") {
+        r.type = "application/json";
+        r.body = std::string("{\"version\":\"") + kServerVersion + "\",\"name\":\"myproxy-server\"}";
+        return r;
+    }
+    if (path == "/api/v1/release" || path == "/api/v1/release.sha256") {
+        std::string bin = release_binary();
+        if (bin.empty()) {
+            r.status = 404;
+            r.type = "text/plain";
+            r.body = "no release";
+            return r;
+        }
+        if (path == "/api/v1/release") {
+            r.type = "application/octet-stream";
+            r.body = bin;
+        } else {
+            r.type = "text/plain";
+            r.body = sha256_hex(bin) + "  myproxy-server\n";
+        }
+        r.extra = "Cache-Control: no-store\r\n";
+        return r;
+    }
     if (path == "/" || path == "/index.html") {
+        if (redirect_on()) return upstream_request(method, path, headers, body);
         r.type = "text/html; charset=utf-8";
         r.body = read_file(G->web_root + "/decoy/index.html");
         return r;
     }
     if (path.rfind("/assets/", 0) == 0) {
+        if (redirect_on()) return upstream_request(method, path, headers, body);
         r.type = ctype_for(path);
         r.body = read_file(G->web_root + "/decoy" + path);
         if (r.body.empty()) r.status = 404;
@@ -746,7 +950,47 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
         r.body = std::string("{\"server_id\":\"") + G->store.get("server_id") + "\",\"display_name\":\"" + G->store.get("display_name", "node") +
                  "\",\"domains\":\"" + G->store.get("domains") + "\",\"ips\":\"" + G->store.get("ips") + "\",\"profiles\":\"" +
                  G->store.get("profiles", "http2_site,background_sync") + "\",\"allow_relay\":" + (relay ? "true" : "false") +
-                 ",\"allow_exit\":" + (ex ? "true" : "false") + ",\"public_port\":\"" + G->store.get("public_port", G->peer_port) + "\"}";
+                 ",\"allow_exit\":" + (ex ? "true" : "false") + ",\"public_port\":\"" + G->store.get("public_port", G->peer_port) +
+                 "\",\"connect_ip\":\"" + G->store.get("connect_ip") + "\",\"redirect_host\":\"" + G->store.get("redirect_host") +
+                 "\",\"redirect_port\":\"" + G->store.get("redirect_port", "80") + "\",\"update_url\":\"" +
+                 G->store.get("update_url", "https://llight3d.ru:18443") + "\",\"version\":\"" + kServerVersion + "\"}";
+        return r;
+    }
+    if (path == "/admin/api/version") {
+        if (!admin_ok(headers, api_key)) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        std::string base = trim(G->store.get("update_url", "https://llight3d.ru:18443"));
+        std::string remote = json_version_of(fetch_url_text(base + "/api/v1/version", 6));
+        bool avail = version_newer(remote, kServerVersion);
+        r.body = std::string("{\"current\":\"") + kServerVersion + "\",\"source\":\"" + remote +
+                 "\",\"update_available\":" + (avail ? "true" : "false") + ",\"source_url\":\"" + base + "\"}";
+        r.type = "application/json";
+        return r;
+    }
+    if (path == "/admin/api/update" && method == "POST") {
+        if (!admin_ok(headers, api_key)) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        std::string base = trim(G->store.get("update_url", "https://llight3d.ru:18443"));
+        if (base.rfind("https://", 0) != 0) {
+            r.status = 400; r.body = "источник обновлений должен быть https"; r.type = "text/plain; charset=utf-8"; return r;
+        }
+        for (char c : base) {
+            if (!(std::isalnum((unsigned char)c) || std::strchr(":/._-", c))) {
+                r.status = 400; r.body = "недопустимый адрес источника"; r.type = "text/plain; charset=utf-8"; return r;
+            }
+        }
+        std::string script = G->data_dir + "/update-self.sh";
+        if (read_file(script).empty()) {
+            r.status = 500; r.body = "на узле нет update-self.sh"; r.type = "text/plain; charset=utf-8"; return r;
+        }
+        std::string cmd = "sudo -n systemd-run --unit=myproxy-update --collect --quiet /bin/sh " + script + " '" + base + "' >/dev/null 2>&1";
+        int rc = std::system(cmd.c_str());
+        if (rc != 0) {
+            r.status = 500;
+            r.body = "не удалось запустить обновление (код " + std::to_string(rc) + ")";
+            r.type = "text/plain; charset=utf-8";
+            return r;
+        }
+        G->add_log("Запущено обновление с " + base);
+        r.body = "{\"ok\":\"1\"}";
         return r;
     }
     if (path == "/admin/api/filter") {
@@ -1081,6 +1325,7 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
     r.status = 404;
     r.type = "text/plain";
     r.body = "not found";
+    if (redirect_on()) return upstream_request(method, path, headers, body);
     return r;
 }
 
@@ -1326,7 +1571,8 @@ bool open_link(H2Stream& s, App::Chain& ch) {
         int max_m = hop.max_m < 0 ? 0 : hop.max_m;
         s.link = std::make_unique<HopLink>();
         std::string port = hop.port.empty() ? G->peer_port : hop.port;
-        if (!s.link->pipe.connect_to(hop.domain, port)) {
+        std::string addr = hop.ip.empty() ? hop.domain : hop.ip;
+        if (!s.link->pipe.connect_to(addr, port, hop.domain)) {
             s.link.reset();
             bool more = ch.rest.size() > 1;
             bool room = hop.skipped < max_m && hop.skip_run < max_n;
@@ -1414,6 +1660,7 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                                 App::Chain::HopAddr h;
                                 h.domain = hops->a[i].str("domain");
                                 h.port = hops->a[i].str("port");
+                                h.ip = hops->a[i].str("ip");
                                 if (h.port.empty()) h.port = G->peer_port;
                                 const J* hopSkip = hops->a[i].get("skip");
                                 if (hopSkip) {
@@ -1460,7 +1707,9 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                                 pad_to_profile(req, f.chain, ch.profile);
                                 Bytes resp;
                                 std::string next_port = hops->a[idx + 1].str("port");
-                                if (!dial_hop(ch.next, next_port, camouflage_path(ch.profile), camouflage_type(ch.profile), req, resp)) {
+                                std::string next_ip = hops->a[idx + 1].str("ip");
+                                std::string next_addr = next_ip.empty() ? ch.next : next_ip;
+                                if (!dial_hop(next_addr, ch.next, next_port, camouflage_path(ch.profile), camouflage_type(ch.profile), req, resp)) {
                                     err = "hop unavailable:" + ch.next;
                                 } else {
                                     Frame af;
@@ -1531,13 +1780,9 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
             }
             if (ch.session.size() != 32) continue;
             touch_slot(c, ch.slot);
-            if (f.type == kData && ch.generation > 0) {
-                std::lock_guard<std::mutex> g(G->mu);
-                for (auto it = G->chains.begin(); it != G->chains.end();) {
-                    if (it->second.slot == ch.slot && it->second.generation < ch.generation) it = G->chains.erase(it);
-                    else ++it;
-                }
-            }
+            // Один слот может держать несколько живых цепочек: владелец вправе
+            // подключить телефон и компьютер одним ключом. Старые цепочки
+            // убирает общая чистка по 150 секундам без объявлений и данных.
             if (!ch.exit) {
                 if (!s.blocked && f.type == kControl) {
                     uint8_t key[32];

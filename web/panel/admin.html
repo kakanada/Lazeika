@@ -106,6 +106,11 @@
           <label>Домены через запятую</label><input id="domains"/>
           <label>IP через запятую</label><input id="ips"/>
           <label>Публичный порт</label><input id="public_port"/>
+          <label>Адрес подключения клиентов</label><input id="connect_ip" placeholder="IP, если у узла нет домена"/>
+          <p class="muted">Если заполнено, в ключе слота появляется строка ip=, и клиенты подключаются по этому адресу, а TLS-имя и сертификат остаются от домена.</p>
+          <label>Переадресация прочего трафика: IP</label><input id="redirect_host" placeholder="например 127.0.0.1 или 203.0.113.10"/>
+          <label>Переадресация прочего трафика: порт</label><input id="redirect_port" placeholder="80"/>
+          <p class="muted">Всё, что приходит на порт узла и не является цепочкой, панелью или кабинетом, уходит HTTP-запросом на этот адрес. Пусто — показывается заглушка.</p>
           <div class="checks">
             <label><input type="checkbox" id="p_http2_site"/> http2_site — страницы и скрипты сайта</label>
             <label><input type="checkbox" id="p_background_sync"/> background_sync — фоновая синхронизация</label>
@@ -124,6 +129,12 @@
           <label>Текущий пароль</label><input id="oldp" type="password"/>
           <label>Новый пароль</label><input id="newp" type="password"/>
           <p><button onclick="changePass()">Сменить пароль</button> <span id="passmsg" class="muted"></span></p>
+        </div>
+        <div class="card">
+          <h3>ПО узла</h3>
+          <p class="muted">Текущая версия: <b id="ver-current">—</b> · у источника обновлений: <b id="ver-source">—</b></p>
+          <p class="muted">Обновление необязательное: база, ключи, слоты и настройки узла при нём сохраняются. Служба на несколько секунд останавливается.</p>
+          <p><button id="ver-update" class="hidden" onclick="doUpdate()">Обновить до <span id="ver-want"></span></button> <span id="ver-msg" class="muted"></span></p>
         </div>
       </section>
       <section id="tab-clients" class="hidden">
@@ -528,11 +539,15 @@ async function refresh() {
     domains.value = s.domains || "";
     ips.value = s.ips || "";
     public_port.value = s.public_port || "443";
+    connect_ip.value = s.connect_ip || "";
+    redirect_host.value = s.redirect_host || "";
+    redirect_port.value = s.redirect_port || "80";
     allow_relay.checked = !!s.allow_relay;
     allow_exit.checked = !!s.allow_exit;
     const on = new Set((s.profiles||"").split(",").map(x => x.trim()));
     profiles.forEach(p => { const el = document.getElementById("p_"+p); if (el) el.checked = on.has(p); });
   }
+  refreshVersion();
   paintClients(await api("/admin/api/clients") || []);
   try { await paintFilter(); } catch (e) {}
   lastLog = await api("/admin/api/log") || [];
@@ -549,9 +564,35 @@ async function saveSettings() {
   const selected = profiles.filter(p => document.getElementById("p_"+p).checked);
   await api("/admin/api/settings", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({
     display_name: display_name.value, domains: domains.value, ips: ips.value, public_port: public_port.value,
+    connect_ip: connect_ip.value.trim(), redirect_host: redirect_host.value.trim(),
+    redirect_port: redirect_port.value.trim() || "80",
     profiles: selected.join(","), allow_relay: allow_relay.checked, allow_exit: allow_exit.checked
   })});
   saved.textContent = "сохранено";
+}
+async function refreshVersion() {
+  try {
+    const v = await api("/admin/api/version");
+    ver_current.textContent = v.current || "—";
+    ver_source.textContent = v.source || "нет связи с источником";
+    const btn = document.getElementById("ver-update");
+    if (v.update_available) {
+      document.getElementById("ver-want").textContent = v.source;
+      btn.classList.remove("hidden");
+    } else {
+      btn.classList.add("hidden");
+    }
+  } catch (e) {}
+}
+async function doUpdate() {
+  ver_msg.textContent = "запускаю обновление…";
+  try {
+    await api("/admin/api/update", {method:"POST", headers:{"Content-Type":"application/json"}, body: "{}" });
+    ver_msg.textContent = "обновление запущено, страница перезагрузится через 20 секунд";
+    setTimeout(() => location.reload(), 20000);
+  } catch (e) {
+    ver_msg.textContent = "не удалось: " + e.message;
+  }
 }
 async function createClient() {
   try {

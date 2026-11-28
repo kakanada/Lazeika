@@ -67,6 +67,11 @@
 #include <QSslConfiguration>
 #include <QSslSocket>
 #include <QSaveFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
+#include <QJsonValue>
 #include <QWheelEvent>
 #include <QtMath>
 #include <cmath>
@@ -92,6 +97,7 @@
 #include <wininet.h>
 #include <iphlpapi.h>
 #include <tcpmib.h>
+#include <tlhelp32.h>
 #endif
 
 struct ServerInfo {
@@ -265,6 +271,9 @@ struct AppSettings {
     bool reannounceSet = false;
     QString pingHost = "1.1.1.1";
     QString timeProfile = "native";
+    bool maskLocale = true;
+    bool maskBrowsers = true;
+    bool maskEnv = true;
     QString logPath;
     qint64 logMaxBytes = 1024 * 1024;
 };
@@ -297,6 +306,9 @@ void loadAppSettings() {
     if (!host.trimmed().isEmpty()) GSettings.pingHost = host.trimmed();
     QString profile = QString::fromStdString(j.str("time_profile"));
     if (!profile.trimmed().isEmpty()) GSettings.timeProfile = profile.trimmed();
+    GSettings.maskLocale = j.flag("mask_locale", true);
+    GSettings.maskBrowsers = j.flag("mask_browsers", true);
+    GSettings.maskEnv = j.flag("mask_env", true);
     GSettings.logPath = QString::fromStdString(j.str("log_path"));
     int mb = (int)j.num("log_max_mb", 1);
     if (mb < 1) mb = 1;
@@ -313,6 +325,9 @@ void saveAppSettings() {
                           {"reannounce_sec", mpx::jnum(s.reannounce)},
                           {"ping_host", mpx::jstr(s.pingHost.toStdString())},
                           {"time_profile", mpx::jstr(s.timeProfile.toStdString())},
+                          {"mask_locale", mpx::jbool(s.maskLocale)},
+                          {"mask_browsers", mpx::jbool(s.maskBrowsers)},
+                          {"mask_env", mpx::jbool(s.maskEnv)},
                           {"log_path", mpx::jstr(s.logPath.toStdString())},
                           {"log_max_mb", mpx::jnum((int)(s.logMaxBytes / (1024 * 1024)))}});
     QDir().mkpath(dataDir());
@@ -1384,6 +1399,845 @@ void undoFirefoxOverride() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Маскировка языка и региона под сервер.
+// Локаль пользователя правится в HKCU\Control Panel\International значениями,
+// которые берутся у самой Windows через GetLocaleInfoEx — так формат совпадает
+// с обычной сменой языка. Браузерам выставляются языки в их профилях. Перед
+// первой правкой снимки кладутся в locale-backup.bin и mask-backup.json, а
+// restoreSavedTime() возвращает всё назад. Политики (HKLM и HKCU\Software\
+// Policies) не используются: без администратора они недоступны.
+void maskLog(const QString& m) { proxyLog(m); }
+
+QString localeBackupPath() { return dataDir() + "/locale-backup.bin"; }
+QString maskBackupPath() { return dataDir() + "/mask-backup.json"; }
+
+// Код страны профиля -> язык Windows (BCP-47). По умолчанию en-US.
+QString bcp47ForCountry(const QString& ccRaw) {
+    static const QHash<QString, QString> rows = {
+        {"NL", "nl-NL"}, {"DE", "de-DE"}, {"SE", "sv-SE"}, {"NO", "nb-NO"}, {"DK", "da-DK"},
+        {"FI", "fi-FI"}, {"FR", "fr-FR"}, {"GB", "en-GB"}, {"IE", "en-IE"}, {"PT", "pt-PT"},
+        {"ES", "es-ES"}, {"IT", "it-IT"}, {"CH", "de-CH"}, {"AT", "de-AT"}, {"BE", "nl-BE"},
+        {"PL", "pl-PL"}, {"CZ", "cs-CZ"}, {"SK", "sk-SK"}, {"HU", "hu-HU"}, {"RO", "ro-RO"},
+        {"BG", "bg-BG"}, {"GR", "el-GR"}, {"TR", "tr-TR"}, {"UA", "uk-UA"}, {"RU", "ru-RU"},
+        {"US", "en-US"}, {"CA", "en-CA"}, {"BR", "pt-BR"}, {"MX", "es-MX"}, {"AR", "es-AR"},
+        {"CL", "es-CL"}, {"JP", "ja-JP"}, {"KR", "ko-KR"}, {"CN", "zh-CN"}, {"HK", "zh-HK"},
+        {"TW", "zh-TW"}, {"SG", "en-SG"}, {"IN", "en-IN"}, {"AE", "ar-AE"}, {"IL", "he-IL"},
+        {"SA", "ar-SA"}, {"AU", "en-AU"}, {"NZ", "en-NZ"}, {"ZA", "en-ZA"}, {"EG", "ar-EG"},
+        {"ID", "id-ID"}, {"MY", "ms-MY"}, {"TH", "th-TH"}, {"VN", "vi-VN"}, {"PH", "en-PH"},
+        {"KZ", "ru-KZ"}, {"BY", "ru-BY"}, {"GE", "ka-GE"}, {"AM", "hy-AM"}, {"MD", "ro-MD"},
+        {"RS", "sr-RS"}, {"HR", "hr-HR"}, {"SI", "sl-SI"}, {"EE", "et-EE"}, {"LV", "lv-LV"},
+        {"LT", "lt-LT"}, {"IS", "is-IS"}, {"LU", "fr-LU"}, {"MT", "en-MT"},
+    };
+    return rows.value(ccRaw.trimmed().toUpper(), QString("en-US"));
+}
+
+bool localeIsAvailable(const QString& tag) {
+    if (tag.isEmpty()) return false;
+    std::wstring w = tag.toStdWString();
+    wchar_t buf[128] = {};
+    return GetLocaleInfoEx(w.c_str(), LOCALE_SNAME, buf, 128) > 0;
+}
+
+// Список языков для Chromium задаётся простыми кодами без q: веса для
+// заголовка Accept-Language браузер расставляет сам. Если записать сюда
+// готовую строку с q, Chromium добавит веса повторно и заголовок испортится.
+QString browserSelectedLanguages(const QString& tag) {
+    QString base = tag.section('-', 0, 0);
+    return base == "en" ? tag + ",en" : tag + "," + base + ",en";
+}
+
+// Готовая строка Accept-Language (для intl.accept_languages).
+QString browserAcceptLanguages(const QString& tag) {
+    QString base = tag.section('-', 0, 0);
+    return base == "en" ? tag + ",en;q=0.9" : tag + "," + base + ";q=0.9,en;q=0.8";
+}
+
+// Значения HKCU\Control Panel\International: имя значения и тип данных Windows.
+struct LocaleStringField {
+    const wchar_t* name;
+    LCTYPE kind;
+};
+struct LocaleDwordField {
+    const wchar_t* name;
+    LCTYPE kind;
+};
+// sLanguage в реестре хранит краткое имя языка (RUS, NLD), как его пишет сама
+// Windows, поэтому берём LOCALE_SABBREVLANGNAME, а не локализованное название.
+static const LocaleStringField kLocaleStringFields[] = {
+    {L"LocaleName", LOCALE_SNAME},
+    {L"sLanguage", LOCALE_SABBREVLANGNAME},
+    {L"sCountry", LOCALE_SCOUNTRY},
+    {L"sList", LOCALE_SLIST},
+    {L"sDecimal", LOCALE_SDECIMAL},
+    {L"sThousand", LOCALE_STHOUSAND},
+    {L"sGrouping", LOCALE_SGROUPING},
+    {L"sMonDecimalSep", LOCALE_SMONDECIMALSEP},
+    {L"sMonThousandSep", LOCALE_SMONTHOUSANDSEP},
+    {L"sMonGrouping", LOCALE_SMONGROUPING},
+    {L"sShortDate", LOCALE_SSHORTDATE},
+    {L"sLongDate", LOCALE_SLONGDATE},
+    {L"sYearMonth", LOCALE_SYEARMONTH},
+    {L"sDate", LOCALE_SDATE},
+    {L"sTime", LOCALE_STIME},
+    {L"sShortTime", LOCALE_SSHORTTIME},
+    {L"sTimeFormat", LOCALE_STIMEFORMAT},
+    {L"s1159", LOCALE_S1159},
+    {L"s2359", LOCALE_S2359},
+    {L"sCurrency", LOCALE_SCURRENCY},
+    {L"sNegativeSign", LOCALE_SNEGATIVESIGN},
+    {L"sPositiveSign", LOCALE_SPOSITIVESIGN},
+    {L"sNativeDigits", LOCALE_SNATIVEDIGITS},
+};
+static const LocaleDwordField kLocaleDwordFields[] = {
+    {L"iFirstDayOfWeek", LOCALE_IFIRSTDAYOFWEEK},
+    {L"iFirstWeekOfYear", LOCALE_IFIRSTWEEKOFYEAR},
+    {L"iMeasure", LOCALE_IMEASURE},
+    {L"iDigits", LOCALE_IDIGITS},
+    {L"iNegNumber", LOCALE_INEGNUMBER},
+    {L"iCurrDigits", LOCALE_ICURRDIGITS},
+    {L"iCurrency", LOCALE_ICURRENCY},
+    {L"iDate", LOCALE_IDATE},
+    {L"iTime", LOCALE_ITIME},
+    {L"iTLZero", LOCALE_ITLZERO},
+    {L"iTimePrefix", LOCALE_ITIMEMARKPOSN},
+    {L"iLZero", LOCALE_ILZERO},
+    {L"iNegCurr", LOCALE_INEGCURR},
+    {L"iCountry", LOCALE_ICOUNTRY},
+    {L"iPaperSize", LOCALE_IPAPERSIZE},
+    {L"iCalendarType", LOCALE_ICALENDARTYPE},
+    {L"NumShape", LOCALE_IDIGITSUBSTITUTION},
+};
+
+// Снимок всех значений ключа языка: имя, тип, размер и до 512 байт данных.
+const uint32_t kLocaleSnapshotMagic = 0x32434C4D;  // "MLC2"
+const uint32_t kLocaleSnapshotVersion = 1;
+struct LocaleSnapshotHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t count;
+};
+struct LocaleSnapshotEntry {
+    wchar_t name[64];
+    uint32_t type;
+    uint32_t size;
+    uint8_t data[512];
+};
+
+QStringList intlValueNames(HKEY key) {
+    QStringList out;
+    for (DWORD i = 0;; i++) {
+        wchar_t name[256] = {};
+        DWORD nameLen = 256;
+        LONG rc = RegEnumValueW(key, i, name, &nameLen, nullptr, nullptr, nullptr, nullptr);
+        if (rc == ERROR_NO_MORE_ITEMS) break;
+        if (rc != ERROR_SUCCESS) continue;
+        if (nameLen > 0) out << QString::fromWCharArray(name);
+    }
+    return out;
+}
+
+bool saveLocaleSnapshot() {
+    if (QFile::exists(localeBackupPath())) return true;  // прежнее состояние уже снято
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\International", 0, KEY_READ, &key) != ERROR_SUCCESS) {
+        maskLog("Маскировка: ключ языка и региона Windows не открылся, снимок не сохранён.");
+        return false;
+    }
+    std::vector<LocaleSnapshotEntry> entries;
+    for (DWORD i = 0;; i++) {
+        wchar_t name[256] = {};
+        DWORD nameLen = 256, type = 0;
+        LONG rc = RegEnumValueW(key, i, name, &nameLen, nullptr, &type, nullptr, nullptr);
+        if (rc == ERROR_NO_MORE_ITEMS) break;
+        if (rc != ERROR_SUCCESS) continue;
+        if (nameLen == 0 || nameLen >= 64) {
+            maskLog(QString("Маскировка: значение «%1» не помещается в снимок, пропускаю.").arg(QString::fromWCharArray(name)));
+            continue;
+        }
+        LocaleSnapshotEntry e{};
+        wcsncpy(e.name, name, 63);
+        DWORD got = 512, gotType = 0;
+        if (RegQueryValueExW(key, name, nullptr, &gotType, e.data, &got) != ERROR_SUCCESS) continue;  // больше 512 байт
+        e.type = gotType;
+        e.size = got;
+        entries.push_back(e);
+    }
+    RegCloseKey(key);
+    LocaleSnapshotHeader h{kLocaleSnapshotMagic, kLocaleSnapshotVersion, (uint32_t)entries.size()};
+    QDir().mkpath(dataDir());
+    QSaveFile f(localeBackupPath());
+    if (!f.open(QIODevice::WriteOnly)) {
+        maskLog("Маскировка: снимок языка не открылся для записи.");
+        return false;
+    }
+    f.write(reinterpret_cast<const char*>(&h), (qint64)sizeof(h));
+    if (!entries.empty())
+        f.write(reinterpret_cast<const char*>(entries.data()), (qint64)(entries.size() * sizeof(LocaleSnapshotEntry)));
+    if (!f.commit()) {
+        maskLog("Маскировка: снимок языка не записался.");
+        return false;
+    }
+    return true;
+}
+
+struct LocaleFieldValue {
+    std::wstring name;
+    enum Kind { Str, Dec, Hex } kind;
+    std::wstring text;   // как значение вернула Windows
+    DWORD number = 0;    // то же в виде числа
+};
+
+// Считать значения локали до записи: LocaleName/Locale меняют то, что потом
+// отдаёт GetLocaleInfoEx, поэтому сначала собираем весь набор.
+void collectLocaleValues(const std::wstring& wtag, std::vector<LocaleFieldValue>& out) {
+    for (const auto& f : kLocaleStringFields) {
+        wchar_t buf[512] = {};
+        int n = GetLocaleInfoEx(wtag.c_str(), f.kind, buf, 512);
+        if (n <= 1) continue;  // пустые значения не пишем
+        out.push_back({f.name, LocaleFieldValue::Str, std::wstring(buf), 0});
+    }
+    for (const auto& f : kLocaleDwordFields) {
+        wchar_t buf[64] = {};
+        int n = GetLocaleInfoEx(wtag.c_str(), f.kind, buf, 64);
+        if (n <= 0) continue;
+        out.push_back({f.name, LocaleFieldValue::Dec, std::wstring(buf), (DWORD)wcstoul(buf, nullptr, 10)});
+    }
+    // Locale — LCID нового языка. Windows хранит его строкой из четырёх
+    // шестнадцатеричных цифр; без него локаль считается прежней и форматы
+    // возвращаются старые.
+    wchar_t lang[32] = {};
+    if (GetLocaleInfoEx(wtag.c_str(), LOCALE_ILANGUAGE, lang, 32) > 0) {
+        DWORD lcid = (DWORD)wcstoul(lang, nullptr, 16);
+        // Windows держит LCID строкой из восьми hex-цифр: 00000413.
+        QString hex = QString::number(lcid, 16).toUpper().rightJustified(8, QChar('0'));
+        out.push_back({L"Locale", LocaleFieldValue::Hex, hex.toStdWString(), lcid});
+    }
+}
+
+// Записать значение тем типом, который уже лежит в реестре: на этой Windows
+// локаль хранится строками (REG_SZ), но на случай DWORD-значений пишем DWORD.
+bool writeLocaleValue(HKEY key, const LocaleFieldValue& v) {
+    DWORD existingType = 0;
+    const bool exists = RegQueryValueExW(key, v.name.c_str(), nullptr, &existingType, nullptr, nullptr) == ERROR_SUCCESS;
+    const bool asDword = (v.kind != LocaleFieldValue::Str) && exists && existingType == REG_DWORD;
+    if (asDword)
+        return RegSetValueExW(key, v.name.c_str(), 0, REG_DWORD, reinterpret_cast<const BYTE*>(&v.number),
+                              sizeof(v.number)) == ERROR_SUCCESS;
+    return RegSetValueExW(key, v.name.c_str(), 0, REG_SZ, reinterpret_cast<const BYTE*>(v.text.c_str()),
+                          (DWORD)((v.text.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+}
+
+// Применить локаль страны профиля. Порядок: BCP-47 по коду страны, при
+// недоступности — en-US, и только если недоступен и он — ничего не менять.
+bool applyMaskedLocale(const QString& cc, QString* appliedTag = nullptr) {
+    QString tag = bcp47ForCountry(cc);
+    if (!localeIsAvailable(tag)) {
+        maskLog(QString("Маскировка: локаль %1 недоступна в Windows, пробую en-US.").arg(tag));
+        tag = "en-US";
+    }
+    if (!localeIsAvailable(tag)) {
+        maskLog("Маскировка: локаль en-US недоступна, язык и регион Windows не меняю.");
+        return false;
+    }
+    if (appliedTag) *appliedTag = tag;
+    if (!saveLocaleSnapshot()) return false;
+    std::wstring wtag = tag.toStdWString();
+    std::vector<LocaleFieldValue> values;
+    collectLocaleValues(wtag, values);
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\International", 0, KEY_READ | KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
+        QFile::remove(localeBackupPath());  // ничего не изменили — снимок не нужен
+        maskLog("Маскировка: ключ языка и региона не открылся на запись, язык не меняю.");
+        return false;
+    }
+    int bad = 0;
+    for (const auto& v : values)
+        if (!writeLocaleValue(key, v)) bad++;
+    RegCloseKey(key);
+    SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"intl", SMTO_ABORTIFHUNG, 200, nullptr);
+    if (bad) maskLog(QString("Маскировка: %1 значений языка не записались.").arg(bad));
+    return true;
+}
+
+// Вернуть локаль по снимку: чужие (появившиеся позже) значения удалить, свои
+// записать обратно с прежним типом.
+bool restoreMaskedLocale() {
+    QFile f(localeBackupPath());
+    if (!f.open(QIODevice::ReadOnly)) return false;
+    LocaleSnapshotHeader h{};
+    bool ok = f.read(reinterpret_cast<char*>(&h), (qint64)sizeof(h)) == (qint64)sizeof(h) &&
+              h.magic == kLocaleSnapshotMagic && h.version == kLocaleSnapshotVersion && h.count <= 4096;
+    std::vector<LocaleSnapshotEntry> saved;
+    if (ok && h.count) {
+        saved.resize(h.count);
+        qint64 need = (qint64)h.count * (qint64)sizeof(LocaleSnapshotEntry);
+        ok = f.read(reinterpret_cast<char*>(saved.data()), need) == need;
+    }
+    f.close();
+    if (!ok) {
+        QFile::remove(localeBackupPath());
+        maskLog("Маскировка: снимок языка повреждён, убрал его.");
+        return false;
+    }
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\International", 0, KEY_READ | KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
+        maskLog("Маскировка: ключ языка и региона не открылся для восстановления.");
+        return false;
+    }
+    QSet<QString> keep;
+    for (const auto& e : saved) keep.insert(QString::fromWCharArray(e.name));
+    for (const QString& name : intlValueNames(key))
+        if (!keep.contains(name)) RegDeleteValueW(key, (LPCWSTR)name.utf16());
+    int bad = 0;
+    for (const auto& e : saved)
+        if (RegSetValueExW(key, e.name, 0, e.type, e.data, e.size) != ERROR_SUCCESS) bad++;
+    RegCloseKey(key);
+    SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"intl", SMTO_ABORTIFHUNG, 200, nullptr);
+    QFile::remove(localeBackupPath());
+    if (bad) maskLog(QString("Маскировка: %1 значений языка не вернулись.").arg(bad));
+    return true;
+}
+
+// Запущенные браузеры: профиль при правке может быть занят, поэтому исходники
+// для отката сохраняем всегда, а о перезапуске пишем в журнал.
+QSet<QString> runningBrowserExes() {
+    QSet<QString> out;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return out;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do out.insert(QString::fromWCharArray(pe.szExeFile).toLower());
+        while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return out;
+}
+
+QString browserLabel(const QString& exe) {
+    if (exe == "msedge.exe") return "Edge";
+    if (exe == "chrome.exe") return "Chrome";
+    if (exe == "browser.exe") return "Yandex Browser";
+    if (exe == "firefox.exe") return "Firefox";
+    return exe;
+}
+
+struct BrowserProfileFile {
+    QString path;
+    QString exe;
+    QString label;
+};
+
+struct ChromiumBase {
+    QString dir;
+    QString exe;
+    QString label;
+};
+
+// Каталоги User Data установленных Chromium-браузеров: Edge, Chrome и
+// Yandex Browser. Отсутствующие каталоги пропускаем, новых не создаём.
+QVector<ChromiumBase> chromiumBases() {
+    QVector<ChromiumBase> out;
+    QString local = qEnvironmentVariable("LOCALAPPDATA");
+    if (local.isEmpty()) return out;
+    struct Row {
+        QString dir;
+        QString exe;
+    };
+    const Row rows[] = {
+        {local + "/Microsoft/Edge/User Data", "msedge.exe"},
+        {local + "/Google/Chrome/User Data", "chrome.exe"},
+        {local + "/Yandex/YandexBrowser/User Data", "browser.exe"},
+    };
+    for (const Row& row : rows) {
+        if (!QDir(row.dir).exists()) continue;
+        ChromiumBase b;
+        b.dir = row.dir;
+        b.exe = row.exe;
+        b.label = browserLabel(row.exe);
+        out.push_back(b);
+    }
+    return out;
+}
+
+// Профили браузера: каталоги Default и Profile *, где уже есть Preferences.
+QVector<BrowserProfileFile> chromiumProfileFiles() {
+    QVector<BrowserProfileFile> out;
+    for (const ChromiumBase& base : chromiumBases()) {
+        QDir root(base.dir);
+        for (const QString& name : root.entryList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden, QDir::Name)) {
+            if (name != "Default" && !name.startsWith("Profile ")) continue;
+            QString prefs = base.dir + "/" + name + "/Preferences";
+            if (!QFileInfo::exists(prefs)) continue;
+            BrowserProfileFile f;
+            f.path = prefs;
+            f.exe = base.exe;
+            f.label = base.label;
+            out.push_back(f);
+        }
+    }
+    return out;
+}
+
+// Local State браузера: в нём intl.app_locale — язык интерфейса и Intl-локаль
+// Chromium (форматы дат, чисел, Intl.DateTimeFormat).
+QVector<BrowserProfileFile> chromiumLocalStateFiles() {
+    QVector<BrowserProfileFile> out;
+    for (const ChromiumBase& base : chromiumBases()) {
+        QString path = base.dir + "/Local State";
+        if (!QFileInfo::exists(path)) continue;
+        BrowserProfileFile f;
+        f.path = path;
+        f.exe = base.exe;
+        f.label = base.label;
+        out.push_back(f);
+    }
+    return out;
+}
+
+QStringList firefoxUserJsFiles() {
+    QStringList out;
+    QString roaming = qEnvironmentVariable("APPDATA");
+    if (roaming.isEmpty()) return out;
+    QString base = roaming + "/Mozilla/Firefox";
+    QFile ini(base + "/profiles.ini");
+    if (!ini.open(QIODevice::ReadOnly)) return out;
+    QSet<QString> seen;
+    for (const QString& line : QString::fromUtf8(ini.readAll()).split('\n')) {
+        QString t = line.trimmed();
+        if (!t.startsWith("Path=")) continue;
+        QString rel = t.mid(5).trimmed();
+        if (rel.isEmpty()) continue;
+        QString dir = QFileInfo(rel).isAbsolute() ? rel : base + "/" + rel;
+        if (!QFileInfo(dir).isDir()) continue;
+        QString js = dir + "/user.js";
+        if (seen.contains(js)) continue;
+        seen.insert(js);
+        out << js;
+    }
+    return out;
+}
+
+QString firefoxMaskBlock(const QString& tag) {
+    QString block;
+    block += "// Lazeyka mask begin\n";
+    block += QString("user_pref(\"intl.accept_languages\", \"%1\");\n").arg(browserSelectedLanguages(tag));
+    block += "user_pref(\"media.peerconnection.ice.proxy_only\", true);\n";
+    block += "user_pref(\"network.http.http3.enable\", false);\n";
+    block += "user_pref(\"network.trr.mode\", 5);\n";
+    block += "// Lazeyka mask end\n";
+    return block;
+}
+
+// Убрать прежний блок маскировки, чтобы повторное применение не дублировало его.
+QString withoutFirefoxMaskBlock(QString text) {
+    const QString begin = "// Lazeyka mask begin";
+    const QString end = "// Lazeyka mask end";
+    for (;;) {
+        int a = text.indexOf(begin);
+        if (a < 0) break;
+        int e = text.indexOf(end, a);
+        int stop = e < 0 ? text.size() : e + end.size();
+        text.remove(a, stop - a);
+        while (a < text.size() && (text[a] == '\n' || text[a] == '\r')) text.remove(a, 1);
+        while (a > 0 && (text[a - 1] == '\n' || text[a - 1] == '\r')) text.remove(a - 1, 1);
+    }
+    return text;
+}
+
+bool loadMaskBackup(QJsonObject& out) {
+    out = QJsonObject();
+    QFile f(maskBackupPath());
+    if (!f.open(QIODevice::ReadOnly)) return false;
+    QByteArray raw = withoutBom(f.readAll());
+    f.close();
+    QJsonParseError err{};
+    QJsonDocument doc = QJsonDocument::fromJson(raw, &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        maskLog("Маскировка: снимок браузеров повреждён, убираю его.");
+        QFile::remove(maskBackupPath());
+        return false;
+    }
+    out = doc.object();
+    return true;
+}
+
+bool saveMaskBackup(const QJsonObject& obj) {
+    QDir().mkpath(dataDir());
+    QSaveFile f(maskBackupPath());
+    if (!f.open(QIODevice::WriteOnly)) {
+        maskLog("Маскировка: снимок браузеров не открылся для записи.");
+        return false;
+    }
+    f.write(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+    if (!f.commit()) {
+        maskLog("Маскировка: снимок браузеров не записался.");
+        return false;
+    }
+    return true;
+}
+
+QString maskBackupDir() { return dataDir() + "/mask-backup"; }
+
+int findMaskEntry(const QJsonArray& entries, const QString& path) {
+    for (int i = 0; i < entries.size(); i++)
+        if (entries.at(i).toObject().value("path").toString() == path) return i;
+    return -1;
+}
+
+// Понятное имя для копии исходного файла: file-0.orig, file-1.orig, ...
+QString nextMaskOrigName(const QJsonArray& entries) {
+    QDir().mkpath(maskBackupDir());
+    for (int n = entries.size();; n++) {
+        QString name = QString("file-%1.orig").arg(n);
+        if (!QFile::exists(maskBackupDir() + "/" + name)) return name;
+    }
+}
+
+// Исходный файл браузера сохраняется целиком и возвращается байт-в-байт:
+// так большие Preferences и Local State не портятся пересборкой JSON.
+bool saveOriginalFile(const QString& src, const QString& origName, bool* existed) {
+    QDir().mkpath(maskBackupDir());
+    const bool has = QFile::exists(src);
+    if (existed) *existed = has;
+    if (!has) return true;
+    QFile in(src);
+    if (!in.open(QIODevice::ReadOnly)) return false;
+    QByteArray bytes = in.readAll();
+    in.close();
+    QSaveFile out(maskBackupDir() + "/" + origName);
+    if (!out.open(QIODevice::WriteOnly)) return false;
+    out.write(bytes);
+    return out.commit();
+}
+
+bool restoreOriginalFile(const QString& dst, const QString& origName, bool existed) {
+    if (!existed) {
+        if (!QFile::exists(dst)) return true;
+        return QFile::remove(dst);
+    }
+    QFile in(maskBackupDir() + "/" + origName);
+    if (!in.open(QIODevice::ReadOnly)) return false;
+    QByteArray bytes = in.readAll();
+    in.close();
+    QSaveFile out(dst);
+    if (!out.open(QIODevice::WriteOnly)) return false;
+    out.write(bytes);
+    return out.commit();
+}
+
+// Перед первой правкой файла запомнить его исходное состояние. Повторное
+// применение снимок не перезаписывает — откат всегда к самому первому виду.
+bool ensureMaskSnapshot(const QString& path, const QString& exe, const QString& label, QJsonArray& entries) {
+    if (findMaskEntry(entries, path) >= 0) return true;
+    const QString origName = nextMaskOrigName(entries);
+    bool existed = false;
+    if (!saveOriginalFile(path, origName, &existed)) {
+        maskLog(QString("Маскировка: не удалось сохранить исходный файл %1, не трогаю его.").arg(path));
+        return false;
+    }
+    QJsonObject rec;
+    rec["path"] = path;
+    rec["orig"] = existed ? origName : QString();
+    rec["existed"] = existed;
+    rec["exe"] = exe;
+    rec["label"] = label;
+    entries.append(rec);
+    return true;
+}
+
+bool writeMaskJson(const QString& path, const QJsonObject& root) {
+    QSaveFile out(path);
+    if (!out.open(QIODevice::WriteOnly)) return false;
+    out.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+    return out.commit();
+}
+
+bool writeMaskText(const QString& path, const QString& text) {
+    QSaveFile out(path);
+    if (!out.open(QIODevice::WriteOnly)) return false;
+    out.write(text.toUtf8());
+    return out.commit();
+}
+
+// Прочитать JSON-файл браузера, поправить intl и записать обратно, сохранив
+// прочие поля. При битом JSON файл не трогаем.
+bool maskJsonIntlFile(const BrowserProfileFile& file, QJsonArray& entries,
+                      const std::function<void(QJsonObject&)>& mutate) {
+    QFile in(file.path);
+    if (!in.open(QIODevice::ReadOnly)) {
+        maskLog(QString("Маскировка: %1 не открылся, пропускаю.").arg(file.path));
+        return false;
+    }
+    QByteArray raw = withoutBom(in.readAll());
+    in.close();
+    QJsonParseError err{};
+    QJsonDocument doc = QJsonDocument::fromJson(raw, &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        maskLog(QString("Маскировка: %1 не разобрался как JSON, пропускаю.").arg(file.path));
+        return false;
+    }
+    QJsonObject root = doc.object();
+    QJsonObject intl = root.value("intl").toObject();
+    mutate(intl);
+    root["intl"] = intl;
+    if (!ensureMaskSnapshot(file.path, file.exe, file.label, entries)) return false;
+    if (!writeMaskJson(file.path, root)) {
+        maskLog(QString("Маскировка: %1 не записался (запущен браузер?).").arg(file.path));
+        return false;
+    }
+    return true;
+}
+
+// Выставить язык Chromium-браузеров (Local State + профили) и блок user.js у
+// Firefox. Перед первой правкой исходные файлы сохраняются целиком.
+bool applyMaskedBrowsers(const QString& tag) {
+    const QString selected = browserSelectedLanguages(tag);
+    const QString accept = browserAcceptLanguages(tag);
+    QJsonObject backup;
+    loadMaskBackup(backup);
+    QJsonArray files = backup.value("files").toArray();
+    const QSet<QString> running = runningBrowserExes();
+    QSet<QString> warned;
+    auto warnRunning = [&](const QString& exe, const QString& label) {
+        if (!running.contains(exe) || warned.contains(exe)) return;
+        warned.insert(exe);
+        maskLog(QString("Маскировка: %1 запущен — закройте его, чтобы язык применился.").arg(label));
+    };
+    int changed = 0;
+    // Local State: язык интерфейса и Intl-локаль Chromium.
+    for (const BrowserProfileFile& file : chromiumLocalStateFiles()) {
+        warnRunning(file.exe, file.label);
+        if (maskJsonIntlFile(file, files, [&](QJsonObject& intl) { intl["app_locale"] = tag; })) changed++;
+    }
+    // Профили: Accept-Language и navigator.languages.
+    for (const BrowserProfileFile& file : chromiumProfileFiles()) {
+        warnRunning(file.exe, file.label);
+        bool touched = maskJsonIntlFile(file, files, [&](QJsonObject& intl) {
+            intl["selected_languages"] = selected;
+            if (intl.contains("accept_languages")) intl["accept_languages"] = accept;
+            // У Yandex Browser язык интерфейса лежит ещё и в профиле.
+            if (intl.contains("app_locale")) intl["app_locale"] = tag;
+        });
+        if (touched) changed++;
+    }
+    const QStringList ffProfiles = firefoxUserJsFiles();
+    if (!ffProfiles.isEmpty()) warnRunning("firefox.exe", "Firefox");
+    const QString block = firefoxMaskBlock(tag);
+    for (const QString& jsPath : ffProfiles) {
+        QFile in(jsPath);
+        QString content;
+        if (in.open(QIODevice::ReadOnly)) {
+            content = QString::fromUtf8(in.readAll());
+            in.close();
+        }
+        if (!ensureMaskSnapshot(jsPath, "firefox.exe", "Firefox", files)) continue;
+        QString next = withoutFirefoxMaskBlock(content);
+        if (!next.isEmpty() && !next.endsWith('\n')) next += '\n';
+        next += block;
+        if (!writeMaskText(jsPath, next)) {
+            maskLog(QString("Маскировка: user.js %1 не записался.").arg(jsPath));
+            continue;
+        }
+        changed++;
+    }
+    if (changed || !files.isEmpty()) {
+        backup["version"] = 2;
+        backup["files"] = files;
+        saveMaskBackup(backup);
+    }
+    return changed > 0;
+}
+
+// Список хостов, которым прокси не нужен: локальные и адреса самих серверов
+// проекта, иначе программа не сможет достучаться до узлов цепочки.
+QString envProxyNoDomains() {
+    QStringList out;
+    out << "localhost" << "127.0.0.1";
+    if (S) {
+        std::lock_guard<std::mutex> g(S->mu);
+        auto add = [&](const QString& d) {
+            QString v = d.trimmed();
+            if (!v.isEmpty() && !out.contains(v)) out << v;
+        };
+        for (const auto& s : S->servers) {
+            for (const QString& d : s.domains) add(d);
+            add(s.connect_ip);
+        }
+        for (const auto& c : S->chains)
+            for (const auto& h : c.hops) {
+                add(h.domain);
+                for (const auto& ch : h.choices) add(ch.domain);
+            }
+    }
+    return out.join(",");
+}
+
+// Переменные среды прокси для программ (Node, curl, Claude Code и т.п.).
+// Пишем только HKCU\Environment; уже запущенные программы подхватят их после
+// перезапуска. Прежние значения запоминаем в mask-backup.json.
+bool applyMaskedEnv() {
+    QJsonObject backup;
+    loadMaskBackup(backup);
+    QJsonArray env = backup.value("env").toArray();
+    QSet<QString> known;
+    for (const QJsonValue& v : env) known.insert(v.toObject().value("name").toString());
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Environment", 0, KEY_READ | KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
+        maskLog("Маскировка: ключ переменных среды HKCU не открылся, прокси для программ не меняю.");
+        return false;
+    }
+    const QString proxy = "http://127.0.0.1:1080";
+    struct EnvVar {
+        const wchar_t* name;
+        QString value;
+    };
+    const EnvVar vars[] = {
+        {L"HTTP_PROXY", proxy},
+        {L"HTTPS_PROXY", proxy},
+        {L"ALL_PROXY", proxy},
+        {L"NO_PROXY", envProxyNoDomains()},
+        {L"NODE_USE_ENV_PROXY", "1"},
+    };
+    int bad = 0;
+    for (const EnvVar& var : vars) {
+        const QString name = QString::fromWCharArray(var.name);
+        if (!known.contains(name)) {
+            wchar_t old[4096] = {};
+            DWORD n = sizeof(old), type = 0;
+            LONG rc = RegQueryValueExW(key, var.name, nullptr, &type, reinterpret_cast<BYTE*>(old), &n);
+            const bool existed = rc == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ);
+            QJsonObject rec;
+            rec["name"] = name;
+            rec["existed"] = existed;
+            rec["type"] = existed ? (int)type : (int)REG_SZ;
+            rec["value"] = existed ? QString::fromWCharArray(old) : QString();
+            env.append(rec);
+            known.insert(name);
+        }
+        std::wstring w = var.value.toStdWString();
+        if (RegSetValueExW(key, var.name, 0, REG_SZ, reinterpret_cast<const BYTE*>(w.c_str()),
+                           (DWORD)((w.size() + 1) * sizeof(wchar_t))) != ERROR_SUCCESS) bad++;
+    }
+    RegCloseKey(key);
+    SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"Environment", SMTO_ABORTIFHUNG, 200, nullptr);
+    if (bad) maskLog(QString("Маскировка: %1 переменных среды не записались.").arg(bad));
+    backup["version"] = 2;
+    backup["env"] = env;
+    saveMaskBackup(backup);
+    maskLog("Прокси для программ: переменные среды выставлены; уже запущенные программы нужно перезапустить.");
+    return bad == 0;
+}
+
+// Вернуть файлы браузеров по снимку байт-в-байт (или удалить созданный user.js).
+bool restoreMaskedBrowserFiles() {
+    QJsonObject backup;
+    if (!loadMaskBackup(backup)) return false;
+    QJsonArray files = backup.value("files").toArray();
+    if (files.isEmpty()) return false;
+    bool changed = false;
+    int failed = 0;
+    QJsonArray remaining;
+    const QSet<QString> running = runningBrowserExes();
+    QSet<QString> warned;
+    for (const QJsonValue& v : files) {
+        QJsonObject rec = v.toObject();
+        const QString path = rec.value("path").toString();
+        if (path.isEmpty()) continue;
+        const QString exe = rec.value("exe").toString();
+        const QString label = rec.value("label").toString().isEmpty() ? browserLabel(exe) : rec.value("label").toString();
+        // Браузер держит настройки в памяти и при выходе перезапишет файл,
+        // поэтому возвращаем файл всегда, но запись оставляем в снимке и
+        // повторим возврат позже, когда браузер уже будет закрыт.
+        const bool busy = !exe.isEmpty() && running.contains(exe);
+        if (busy && !warned.contains(exe)) {
+            warned.insert(exe);
+            maskLog(QString("Маскировка: %1 запущен — закройте его, чтобы прежний язык вернулся.").arg(label));
+        }
+        if (!restoreOriginalFile(path, rec.value("orig").toString(), rec.value("existed").toBool())) {
+            maskLog(QString("Маскировка: %1 не восстановился из снимка.").arg(path));
+            failed++;
+            remaining.append(rec);
+            continue;
+        }
+        changed = true;
+        if (busy) remaining.append(rec);
+    }
+    if (failed) maskLog(QString("Маскировка: %1 браузерных файлов не вернулись, снимок оставлен.").arg(failed));
+    if (!remaining.isEmpty()) {
+        backup["files"] = remaining;
+        backup["version"] = 2;
+        saveMaskBackup(backup);
+        return changed;
+    }
+    backup["files"] = QJsonArray();
+    const QJsonArray env = backup.value("env").toArray();
+    if (env.isEmpty()) {
+        QFile::remove(maskBackupPath());
+        QDir(maskBackupDir()).removeRecursively();
+    } else {
+        backup["version"] = 2;
+        saveMaskBackup(backup);
+    }
+    return changed;
+}
+
+int restoreMaskedEnvEntries(const QJsonArray& env, bool& changed) {
+    if (env.isEmpty()) return 0;
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Environment", 0, KEY_READ | KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
+        maskLog("Маскировка: ключ переменных среды HKCU не открылся для восстановления.");
+        return (int)env.size();
+    }
+    int failed = 0, done = 0;
+    for (const QJsonValue& v : env) {
+        QJsonObject rec = v.toObject();
+        const QString name = rec.value("name").toString();
+        if (name.isEmpty()) continue;
+        std::wstring wname = name.toStdWString();
+        if (!rec.value("existed").toBool()) {
+            LONG rc = RegDeleteValueW(key, wname.c_str());
+            if (rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND) done++;
+            else failed++;
+            continue;
+        }
+        std::wstring w = rec.value("value").toString().toStdWString();
+        DWORD type = (DWORD)rec.value("type").toInt();
+        if (type != REG_SZ && type != REG_EXPAND_SZ) type = REG_SZ;
+        if (RegSetValueExW(key, wname.c_str(), 0, type, reinterpret_cast<const BYTE*>(w.c_str()),
+                           (DWORD)((w.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS) done++;
+        else failed++;
+    }
+    RegCloseKey(key);
+    SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"Environment", SMTO_ABORTIFHUNG, 200, nullptr);
+    if (done) changed = true;
+    return failed;
+}
+
+bool restoreMaskedEnv() {
+    QJsonObject backup;
+    if (!loadMaskBackup(backup)) return false;
+    QJsonArray env = backup.value("env").toArray();
+    if (env.isEmpty()) return false;
+    bool changed = false;
+    int failed = restoreMaskedEnvEntries(env, changed);
+    if (failed) {
+        maskLog(QString("Маскировка: %1 переменных среды не вернулись, снимок оставлен.").arg(failed));
+        return changed;
+    }
+    backup["env"] = QJsonArray();
+    const QJsonArray files = backup.value("files").toArray();
+    if (files.isEmpty()) {
+        QFile::remove(maskBackupPath());
+        QDir(maskBackupDir()).removeRecursively();
+    } else {
+        backup["version"] = 2;
+        saveMaskBackup(backup);
+    }
+    return changed;
+}
+
 QString timeBackupPath() { return dataDir() + "/time-backup.bin"; }
 
 struct TimeBackup {
@@ -1501,19 +2355,26 @@ bool readWindowsZone(const wchar_t* keyName, DYNAMIC_TIME_ZONE_INFORMATION& dtz)
 }
 
 void restoreSavedTime() {
+    bool restored = false;
     QFile f(timeBackupPath());
-    if (!f.open(QIODevice::ReadOnly)) return;
-    TimeBackup bak;
-    if (f.read(reinterpret_cast<char*>(&bak), sizeof(bak)) != (qint64)sizeof(bak) || bak.magic != 0x315A4D54) {
-        f.close();
-        QFile::remove(timeBackupPath());
-        return;
+    if (f.open(QIODevice::ReadOnly)) {
+        TimeBackup bak;
+        if (f.read(reinterpret_cast<char*>(&bak), sizeof(bak)) != (qint64)sizeof(bak) || bak.magic != 0x315A4D54) {
+            f.close();
+            QFile::remove(timeBackupPath());
+        } else {
+            f.close();
+            SetDynamicTimeZoneInformation(&bak.tz);
+            if (bak.geoid) SetUserGeoID((GEOID)bak.geoid);
+            QFile::remove(timeBackupPath());
+            SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"intl", SMTO_ABORTIFHUNG, 200, nullptr);
+            restored = true;
+        }
     }
-    f.close();
-    SetDynamicTimeZoneInformation(&bak.tz);
-    if (bak.geoid) SetUserGeoID((GEOID)bak.geoid);
-    QFile::remove(timeBackupPath());
-    SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"intl", SMTO_ABORTIFHUNG, 200, nullptr);
+    if (restoreMaskedLocale()) restored = true;
+    if (restoreMaskedBrowserFiles()) restored = true;
+    if (restoreMaskedEnv()) restored = true;
+    if (restored) maskLog("Маскировка снята.");
 }
 
 bool applyRegionTime(const wchar_t* zone, GEOID geo) {
@@ -1542,7 +2403,14 @@ std::mutex placeMu;
 
 void syncRegionTime(bool connected) {
     QString profile = "native";
-    { std::lock_guard<std::mutex> g(settingsMu); profile = GSettings.timeProfile.trimmed(); }
+    bool maskLocale = true, maskBrowsers = true, maskEnv = true;
+    {
+        std::lock_guard<std::mutex> g(settingsMu);
+        profile = GSettings.timeProfile.trimmed();
+        maskLocale = GSettings.maskLocale;
+        maskBrowsers = GSettings.maskBrowsers;
+        maskEnv = GSettings.maskEnv;
+    }
     if (!connected || profile.isEmpty() || profile == "native") {
         restoreSavedTime();
         return;
@@ -1553,6 +2421,27 @@ void syncRegionTime(bool connected) {
     const wchar_t* zone = windowsZoneName(iana, cc);
     if (!applyRegionTime(zone, geo)) logm("Не удалось переключить время компьютера на регион сервера.");
     else logm(QString("Время компьютера переключено на регион %1.").arg(cc));
+    if (!maskLocale && !maskBrowsers && !maskEnv) return;
+    // Язык Windows и браузеров — под страну выбранного профиля времени.
+    QString tag = bcp47ForCountry(cc);
+    bool localeOk = true, browserOk = true;
+    QString appliedTag;
+    if (maskLocale) {
+        localeOk = applyMaskedLocale(cc, &appliedTag);
+        if (localeOk && !appliedTag.isEmpty()) tag = appliedTag;
+    } else {
+        restoreMaskedLocale();  // настройку выключили — вернуть прежний язык
+    }
+    if (maskBrowsers) browserOk = applyMaskedBrowsers(tag);
+    else restoreMaskedBrowserFiles();
+    if (maskEnv) applyMaskedEnv();
+    else restoreMaskedEnv();
+    if (!maskLocale && !maskBrowsers) return;
+    QStringList bits;
+    if (maskLocale) bits << QString("язык %1").arg(localeOk ? tag : QString("не изменён"));
+    bits << QString("регион %1").arg(cc);
+    if (maskBrowsers) bits << QString("браузеры под %1").arg(browserOk ? tag : QString("не изменены"));
+    logm("Маскировка: " + bits.join(", ") + ".");
 }
 
 // Сторож: ждёт, пока основной процесс исчезнет, и возвращает системный прокси
@@ -4002,7 +4891,7 @@ public:
         settingsDlg = dlg;
         dress(dlg);
         dlg->setWindowTitle("Настройки");
-        dlg->resize(520, 360);
+        dlg->resize(560, 480);
         auto* form = new QFormLayout(dlg);
         auto* autoStart = new QCheckBox("Запускать вместе с Windows");
         autoStart->setChecked(cur.autostart);
@@ -4011,6 +4900,15 @@ public:
         auto* allowBypass = new QCheckBox("Разрешить обход");
         allowBypass->setChecked(cur.allowBypass);
         allowBypass->setToolTip("Если сервер в звене не отвечает, соединение может пойти через следующий. Пределы задаются в настройках этого звена.");
+        auto* maskLocale = new QCheckBox("Язык и регион под сервер");
+        maskLocale->setChecked(cur.maskLocale);
+        maskLocale->setToolTip("Пока цепочка подключена, язык и регионы Windows переключаются на страну выбранного профиля времени. При отключении возвращаются прежние.");
+        auto* maskBrowsers = new QCheckBox("Язык браузеров под сервер (нужен перезапуск браузера)");
+        maskBrowsers->setChecked(cur.maskBrowsers);
+        maskBrowsers->setToolTip("В профилях Edge, Chrome, Yandex Browser и Firefox выставляется язык и регион страны профиля. Уже открытый браузер подхватит это после перезапуска.");
+        auto* maskEnv = new QCheckBox("Прокси для программ через переменные среды (нужен перезапуск программ)");
+        maskEnv->setChecked(cur.maskEnv);
+        maskEnv->setToolTip("Пока цепочка подключена, в переменные среды пользователя пишутся HTTP_PROXY, HTTPS_PROXY, ALL_PROXY и NO_PROXY для Node, curl и подобных программ. При отключении возвращаются прежние значения.");
         auto* rotate = new QSpinBox;
         rotate->setRange(15, 600);
         rotate->setSuffix(" с");
@@ -4039,6 +4937,9 @@ public:
         form->addRow(autoStart);
         form->addRow(connectNow);
         form->addRow(allowBypass);
+        form->addRow(maskLocale);
+        form->addRow(maskBrowsers);
+        form->addRow(maskEnv);
         form->addRow("Смена сервера", rotate);
         form->addRow("Домен для пинга", ping);
         form->addRow("Файл журнала", pathRow);
@@ -4056,6 +4957,9 @@ public:
             next.autostart = autoStart->isChecked();
             next.connectOnStart = connectNow->isChecked();
             next.allowBypass = allowBypass->isChecked();
+            next.maskLocale = maskLocale->isChecked();
+            next.maskBrowsers = maskBrowsers->isChecked();
+            next.maskEnv = maskEnv->isChecked();
             next.reannounce = rotate->value();
             next.pingHost = ping->text().trimmed().isEmpty() ? "1.1.1.1" : ping->text().trimmed();
             QString file = path->text().trimmed();
@@ -4071,6 +4975,9 @@ public:
             save_state();
             setAutostart(next.autostart);
             logm("Настройки сохранены.");
+            bool on = false;
+            { std::lock_guard<std::mutex> g(S->mu); on = S->enabled; }
+            if (on) syncRegionTime(true);  // применить или снять маскировку сразу
         });
         dlg->setAttribute(Qt::WA_DeleteOnClose);
         connect(dlg, &QDialog::destroyed, this, [this] { settingsDlg = nullptr; });

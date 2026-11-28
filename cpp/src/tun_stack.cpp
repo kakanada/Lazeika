@@ -265,7 +265,9 @@ struct Stack::Impl {
     void stop();
 
     // ---- вход/выход ------------------------------------------------------
-    void inputLocked(const uint8_t* packet, int len);
+    // selftest=true — пакет синтетический (selfTest): считается отдельно и не
+    // попадает в статистику реального трафика.
+    void inputLocked(const uint8_t* packet, int len, bool selftest = false);
     void enqueuePbuf(struct pbuf* p);
     void pumpLocked();
 
@@ -537,41 +539,72 @@ void Stack::Impl::enqueuePbuf(struct pbuf* p)
     cv.notify_one();
 }
 
-void Stack::Impl::inputLocked(const uint8_t* packet, int len)
+void Stack::Impl::inputLocked(const uint8_t* packet, int len, bool selftest)
 {
     if (!up) {
         return;
     }
-    ++stats.packets_in;
+    if (selftest) {
+        ++stats.selftest_in;
+    } else {
+        ++stats.packets_in;
+    }
     if (packet == nullptr || len < 20) {
         ++stats.dropped_in;
+        if (!selftest) ++stats.dropped_bad;
         return;
     }
 
     const uint8_t version_ihl = packet[0];
-    if ((version_ihl >> 4) != 4) {
-        // IPv6 и прочий мусор: TUN-режим IPv6 не поддерживает.
+    const uint8_t version = static_cast<uint8_t>(version_ihl >> 4);
+    if (version != 4) {
+        // IPv6 и прочий мусор: TUN-режим IPv6 не поддерживает. Считаем
+        // отдельно — по журналу видно, что именно приходит из адаптера.
         ++stats.dropped_in;
+        if (!selftest) {
+            if (version == 6) {
+                ++stats.ipv6_in;
+            } else {
+                ++stats.dropped_bad;
+            }
+        }
         return;
+    }
+    if (!selftest) {
+        ++stats.ipv4_in;
+        switch (packet[9]) {
+        case kProtoTcp: ++stats.proto_tcp; break;
+        case kProtoUdp: ++stats.proto_udp; break;
+        case kProtoIcmp: ++stats.proto_icmp; break;
+        default: ++stats.proto_other; break;
+        }
     }
     const size_t ihl = static_cast<size_t>(version_ihl & 0x0F) * 4;
     if (ihl < 20 || ihl > static_cast<size_t>(len)) {
         ++stats.dropped_in;
+        if (!selftest) ++stats.dropped_bad;
         return;
     }
     const uint16_t total_len = readBe16(packet + 2);
     if (total_len < ihl || total_len > len) {
         ++stats.dropped_in;
+        if (!selftest) ++stats.dropped_bad;
         return;
     }
     if (!ipChecksumOk(packet, ihl)) {
         ++stats.dropped_in;
+        if (!selftest) ++stats.dropped_bad;
         return;
     }
 
     const uint8_t ttl = packet[8];
     const uint8_t proto = packet[9];
     const bool to_us = std::memcmp(packet + 16, cfg.virtual_ip, 4) == 0;
+
+    if (!selftest && proto == kProtoIcmp && total_len >= ihl + 8 &&
+        packet[ihl] == 8) {
+        ++stats.icmp_echo_requests;
+    }
 
     // Заглушка traceroute: настоящего маршрута нет, на TTL<=1 отвечаем
     // ICMP time-exceeded от адреса виртуального стека (см. tun_stack.hpp).
@@ -587,11 +620,13 @@ void Stack::Impl::inputLocked(const uint8_t* packet, int len)
     }
     if (p == nullptr) {
         ++stats.dropped_in;
+        if (!selftest) ++stats.dropped_bad;
         return;
     }
     if (pbuf_take(p, packet, static_cast<u16_t>(total_len)) != ERR_OK) {
         pbuf_free(p);
         ++stats.dropped_in;
+        if (!selftest) ++stats.dropped_bad;
         return;
     }
     netif_storage.input(p, &netif_storage);
@@ -669,11 +704,13 @@ err_t Stack::Impl::handleAccept(struct tcp_pcb* pcb, err_t err)
         c->kind = Kind::kChain;
         TcpFlow* chain = nullptr;
         const std::string host = ip4ToString(pcb->local_ip);
+        ++stats.cb_open_tcp;
         if (!cb->openTcp(host, target_port, chain) || chain == nullptr) {
             delete c;
             tcp_abort(pcb);
             return ERR_ABRT;
         }
+        ++stats.cb_open_tcp_ok;
         c->chain = chain;
     }
 
@@ -939,12 +976,14 @@ bool Stack::Impl::processDnsTcp(TcpConn* c)
         }
         ++stats.dns_requests;
         const uint8_t* query = c->dns_rx.data() + 2;
+        ++stats.cb_dns;
         int rc = cb->resolveDns(query, static_cast<int>(qlen),
                                 dns_answer.data(),
                                 static_cast<int>(dns_answer.size()));
         if (rc < 0 || rc > static_cast<int>(dns_answer.size())) {
             rc = 0;
         }
+        if (rc > 0) ++stats.cb_dns_ok;
 
         std::vector<uint8_t> response;
         size_t resp_len = 0;
@@ -1077,11 +1116,13 @@ void Stack::Impl::handleDnsUdp(const ip4_addr_t& dst_addr, uint16_t dst_port,
                                const uint8_t* query, size_t len)
 {
     ++stats.dns_requests;
+    ++stats.cb_dns;
     int rc = cb->resolveDns(query, static_cast<int>(len), dns_answer.data(),
                             static_cast<int>(dns_answer.size()));
     if (rc < 0 || rc > static_cast<int>(dns_answer.size())) {
         rc = 0;
     }
+    if (rc > 0) ++stats.cb_dns_ok;
     if (rc > 0) {
         sendUdpFrom(dst_addr, dst_port, src_addr, src_port, dns_answer.data(),
                     static_cast<size_t>(rc));
@@ -1146,10 +1187,12 @@ void Stack::Impl::handleUdpDatagram(const ip_addr_t& dst_ip, uint16_t dst_port,
             closeUdpFlow(victim);
         }
         UdpFlow* chain = nullptr;
+        ++stats.cb_open_udp;
         if (!cb->openUdp(ip4ToString(dst_ip), dst_port, chain) ||
             chain == nullptr) {
             return;
         }
+        ++stats.cb_open_udp_ok;
         UdpConn* c = new (std::nothrow) UdpConn();
         if (c == nullptr) {
             cb->udpClose(chain);
@@ -1368,6 +1411,318 @@ Stack::Stats Stack::stats() const
     result.tcp_flows = static_cast<uint32_t>(impl->tcp.size());
     result.udp_flows = static_cast<uint32_t>(impl->udp.size());
     return result;
+}
+
+// --------------------------------------------------------------------------
+// Встроенная самодиагностика: синтетические пакеты в input()
+// --------------------------------------------------------------------------
+namespace {
+
+// Адреса повторяют tun_helper.hpp: 10.77.0.2 — адрес TUN-адаптера (источник
+// пакетов приложения), 10.77.0.1 — virtual_ip стека (DNS), 1.1.1.1 — target.
+const uint8_t kSelfAppIp[4] = {10, 77, 0, 2};
+const uint8_t kSelfDnsIp[4] = {10, 77, 0, 1};
+const uint8_t kSelfTargetIp[4] = {1, 1, 1, 1};
+
+void selfPut16(std::vector<uint8_t>& v, size_t off, uint16_t x)
+{
+    v[off] = static_cast<uint8_t>(x >> 8);
+    v[off + 1] = static_cast<uint8_t>(x & 0xFF);
+}
+
+void selfPut32(std::vector<uint8_t>& v, size_t off, uint32_t x)
+{
+    v[off] = static_cast<uint8_t>(x >> 24);
+    v[off + 1] = static_cast<uint8_t>((x >> 16) & 0xFF);
+    v[off + 2] = static_cast<uint8_t>((x >> 8) & 0xFF);
+    v[off + 3] = static_cast<uint8_t>(x & 0xFF);
+}
+
+uint32_t selfSum(const uint8_t* d, size_t n)
+{
+    uint32_t sum = 0;
+    size_t i = 0;
+    for (; i + 1 < n; i += 2) {
+        sum += static_cast<uint32_t>((d[i] << 8) | d[i + 1]);
+    }
+    if (i < n) {
+        sum += static_cast<uint32_t>(d[i] << 8);
+    }
+    return sum;
+}
+
+uint16_t selfFold(uint32_t sum)
+{
+    while (sum >> 16) {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    return static_cast<uint16_t>(~sum & 0xFFFF);
+}
+
+void selfPseudo(const uint8_t src[4], const uint8_t dst[4], uint8_t proto,
+                size_t seg_len, uint8_t out[12])
+{
+    std::copy(src, src + 4, out);
+    std::copy(dst, dst + 4, out + 4);
+    out[8] = 0;
+    out[9] = proto;
+    out[10] = static_cast<uint8_t>((seg_len >> 8) & 0xFF);
+    out[11] = static_cast<uint8_t>(seg_len & 0xFF);
+}
+
+std::vector<uint8_t> selfIpv4(uint8_t proto, const uint8_t src[4],
+                              const uint8_t dst[4],
+                              const std::vector<uint8_t>& payload)
+{
+    std::vector<uint8_t> p(20, 0);
+    p[0] = 0x45;  // IPv4, IHL=5
+    selfPut16(p, 2, static_cast<uint16_t>(p.size() + payload.size()));
+    selfPut16(p, 6, 0x4000);  // DF
+    p[8] = 64;
+    p[9] = proto;
+    std::copy(src, src + 4, p.begin() + 12);
+    std::copy(dst, dst + 4, p.begin() + 16);
+    p.insert(p.end(), payload.begin(), payload.end());
+    selfPut16(p, 10, selfFold(selfSum(p.data(), 20)));
+    return p;
+}
+
+std::vector<uint8_t> selfUdp(const uint8_t src[4], uint16_t sport,
+                             const uint8_t dst[4], uint16_t dport,
+                             const std::vector<uint8_t>& data)
+{
+    std::vector<uint8_t> seg(8, 0);
+    selfPut16(seg, 0, sport);
+    selfPut16(seg, 2, dport);
+    selfPut16(seg, 4, static_cast<uint16_t>(seg.size() + data.size()));
+    seg.insert(seg.end(), data.begin(), data.end());
+    uint8_t pseudo[12];
+    selfPseudo(src, dst, 17, seg.size(), pseudo);
+    uint32_t sum = selfSum(pseudo, sizeof(pseudo));
+    sum = selfSum(seg.data(), seg.size()) + sum;
+    uint16_t csum = selfFold(sum);
+    if (csum == 0) csum = 0xFFFF;
+    selfPut16(seg, 6, csum);
+    return seg;
+}
+
+std::vector<uint8_t> selfTcp(const uint8_t src[4], uint16_t sport,
+                             const uint8_t dst[4], uint16_t dport,
+                             uint32_t seq, uint32_t ack, uint8_t flags,
+                             const std::vector<uint8_t>& data)
+{
+    std::vector<uint8_t> seg(20, 0);
+    selfPut16(seg, 0, sport);
+    selfPut16(seg, 2, dport);
+    selfPut32(seg, 4, seq);
+    selfPut32(seg, 8, ack);
+    seg[12] = 5 << 4;
+    seg[13] = flags;
+    selfPut16(seg, 14, 65535);
+    seg.insert(seg.end(), data.begin(), data.end());
+    uint8_t pseudo[12];
+    selfPseudo(src, dst, 6, seg.size(), pseudo);
+    uint32_t sum = selfSum(pseudo, sizeof(pseudo));
+    sum = selfSum(seg.data(), seg.size()) + sum;
+    uint16_t csum = selfFold(sum);
+    if (csum == 0) csum = 0xFFFF;
+    selfPut16(seg, 16, csum);
+    return seg;
+}
+
+std::vector<uint8_t> selfIcmpEcho(uint16_t id, uint16_t seq)
+{
+    const char text[] = "lazeyka-selftest";
+    std::vector<uint8_t> icmp(8, 0);
+    icmp[0] = 8;  // echo request
+    icmp[1] = 0;
+    selfPut16(icmp, 4, id);
+    selfPut16(icmp, 6, seq);
+    icmp.insert(icmp.end(), text, text + sizeof(text) - 1);
+    selfPut16(icmp, 2, selfFold(selfSum(icmp.data(), icmp.size())));
+    return icmp;
+}
+
+std::vector<uint8_t> selfDnsQuery(uint16_t id)
+{
+    const char name[] = "example.com";
+    std::vector<uint8_t> q(12, 0);
+    selfPut16(q, 0, id);
+    selfPut16(q, 2, 0x0100);  // RD
+    selfPut16(q, 4, 1);       // QDCOUNT
+    std::string n(name);
+    size_t start = 0;
+    while (start < n.size()) {
+        size_t dot = n.find('.', start);
+        if (dot == std::string::npos) dot = n.size();
+        q.push_back(static_cast<uint8_t>(dot - start));
+        q.insert(q.end(), n.begin() + static_cast<std::ptrdiff_t>(start),
+                 n.begin() + static_cast<std::ptrdiff_t>(dot));
+        start = dot + 1;
+    }
+    q.push_back(0);  // конец имени
+    q.push_back(0);
+    q.push_back(1);  // TYPE A
+    q.push_back(0);
+    q.push_back(1);  // CLASS IN
+    return q;
+}
+
+}  // namespace
+
+Stack::SelfTestReport Stack::selfTest()
+{
+    SelfTestReport report;
+    Impl* impl = impl_;
+    if (impl == nullptr || !impl->up) {
+        report.detail = "стек не инициализирован";
+        return report;
+    }
+    const int mtu = impl->mtu;
+    auto feed = [impl](const std::vector<uint8_t>& packet) {
+        std::lock_guard<std::mutex> lock(impl->mu);
+        impl->inputLocked(packet.data(), static_cast<int>(packet.size()), true);
+    };
+    std::vector<std::vector<uint8_t>> outs;
+    std::vector<uint8_t> buf(static_cast<size_t>(mtu) + 256);
+    auto drain = [&]() {
+        outs.clear();
+        for (int i = 0; i < 32; ++i) {
+            const int n = output(buf.data(), static_cast<int>(buf.size()), 0);
+            if (n <= 0) break;
+            outs.emplace_back(buf.begin(), buf.begin() + n);
+        }
+    };
+    const auto tick = [] {
+        return std::chrono::steady_clock::now();
+    };
+    const auto ms = [](std::chrono::steady_clock::time_point a,
+                       std::chrono::steady_clock::time_point b) {
+        return static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(b - a)
+                .count());
+    };
+    auto addDetail = [&report](const std::string& text) {
+        if (!report.detail.empty()) report.detail += "; ";
+        report.detail += text;
+    };
+
+    // (а) UDP DNS к 10.77.0.1:53. Проверяет resolveDns (цепочку) И путь
+    // ответа обратно в output(): приложение должно получить ответ с QR=1.
+    {
+        const auto statsBefore = stats();
+        const int sport = 40153;
+        const auto t0 = tick();
+        feed(selfIpv4(17, kSelfAppIp, kSelfDnsIp,
+                      selfUdp(kSelfAppIp, static_cast<uint16_t>(sport),
+                              kSelfDnsIp, 53, selfDnsQuery(0x4C5A))));
+        drain();
+        const auto statsAfter = stats();
+        report.dns_ms = ms(t0, tick());
+        bool answered = false;
+        for (const auto& raw : outs) {
+            if (raw.size() < 28 || (raw[0] >> 4) != 4) continue;
+            const size_t ihl = static_cast<size_t>(raw[0] & 0x0F) * 4;
+            if (raw[9] != 17 || raw.size() < ihl + 8) continue;
+            const uint16_t from = static_cast<uint16_t>((raw[ihl] << 8) | raw[ihl + 1]);
+            const uint16_t to = static_cast<uint16_t>((raw[ihl + 2] << 8) | raw[ihl + 3]);
+            if (from != 53 || to != sport) continue;
+            if (raw.size() < ihl + 8 + 12) continue;
+            const uint8_t* dns = raw.data() + ihl + 8;
+            if ((dns[2] & 0x80) != 0 && (dns[3] & 0x0F) == 0) answered = true;
+        }
+        if (statsAfter.cb_dns <= statsBefore.cb_dns) {
+            addDetail("DNS: resolveDns не вызывался");
+        } else if (statsAfter.cb_dns_ok <= statsBefore.cb_dns_ok) {
+            addDetail("DNS: resolveDns не вернул ответ (цепочка/SERVFAIL)");
+        } else if (!answered) {
+            addDetail("DNS: ответ не дошёл до output()");
+        } else {
+            report.dns = true;
+        }
+    }
+
+    // (б) TCP SYN к 1.1.1.1:80. Стек должен ответить SYN-ACK, а после ACK —
+    // вызвать openTcp(). Это проверяет any-dest слушатель и колбэк цепочки.
+    {
+        const auto statsBefore = stats();
+        const uint16_t sport = 40180;
+        const uint32_t cli_seq = 0x5A5A1234u;
+        const auto t0 = tick();
+        feed(selfIpv4(6, kSelfAppIp, kSelfTargetIp,
+                      selfTcp(kSelfAppIp, sport, kSelfTargetIp, 80, cli_seq, 0,
+                              0x02 /*SYN*/, {})));
+        drain();
+        uint32_t srv_seq = 0;
+        bool synack = false;
+        for (const auto& raw : outs) {
+            if (raw.size() < 40 || (raw[0] >> 4) != 4) continue;
+            const size_t ihl = static_cast<size_t>(raw[0] & 0x0F) * 4;
+            if (raw[9] != 6 || raw.size() < ihl + 20) continue;
+            const uint16_t from = static_cast<uint16_t>((raw[ihl] << 8) | raw[ihl + 1]);
+            const uint16_t to = static_cast<uint16_t>((raw[ihl + 2] << 8) | raw[ihl + 3]);
+            const uint8_t flags = raw[ihl + 13];
+            if (from != 80 || to != sport || (flags & 0x12) != 0x12) continue;
+            srv_seq = (static_cast<uint32_t>(raw[ihl + 4]) << 24) |
+                      (static_cast<uint32_t>(raw[ihl + 5]) << 16) |
+                      (static_cast<uint32_t>(raw[ihl + 6]) << 8) |
+                      static_cast<uint32_t>(raw[ihl + 7]);
+            synack = true;
+        }
+        if (!synack) {
+            addDetail("TCP: нет SYN-ACK — any-dest слушатель не принял SYN");
+        } else {
+            feed(selfIpv4(6, kSelfAppIp, kSelfTargetIp,
+                          selfTcp(kSelfAppIp, sport, kSelfTargetIp, 80,
+                                  cli_seq + 1, srv_seq + 1, 0x10 /*ACK*/, {})));
+            drain();
+            const auto statsAfter = stats();
+            if (statsAfter.cb_open_tcp <= statsBefore.cb_open_tcp) {
+                addDetail("TCP: openTcp не вызывался после установления");
+            } else if (statsAfter.cb_open_tcp_ok <= statsBefore.cb_open_tcp_ok) {
+                addDetail("TCP: openTcp вернул ошибку (общее соединение цепочки)");
+            } else {
+                report.tcp = true;
+            }
+            // Закрываем тестовое соединение RST, чтобы оно не висело.
+            feed(selfIpv4(6, kSelfAppIp, kSelfTargetIp,
+                          selfTcp(kSelfAppIp, sport, kSelfTargetIp, 80,
+                                  cli_seq + 1, srv_seq + 1, 0x14 /*RST|ACK*/,
+                                  {})));
+            drain();
+        }
+        report.tcp_ms = ms(t0, tick());
+    }
+
+    // (в) ICMP echo на 1.1.1.1. Стек отвечает локально; проверяем echo-reply
+    // в output(). Это проверяет путь стек → TUN без участия цепочки.
+    {
+        const auto t0 = tick();
+        feed(selfIpv4(1, kSelfAppIp, kSelfTargetIp, selfIcmpEcho(7, 1)));
+        drain();
+        report.icmp_ms = ms(t0, tick());
+        bool reply = false;
+        for (const auto& raw : outs) {
+            if (raw.size() < 28 || (raw[0] >> 4) != 4) continue;
+            const size_t ihl = static_cast<size_t>(raw[0] & 0x0F) * 4;
+            if (raw[9] != 1 || raw.size() < ihl + 8) continue;
+            if (raw[ihl] != 0) continue;  // echo-reply
+            if (std::memcmp(raw.data() + 12, kSelfTargetIp, 4) != 0) continue;
+            if (std::memcmp(raw.data() + 16, kSelfAppIp, 4) != 0) continue;
+            reply = true;
+        }
+        if (!reply) {
+            addDetail("ICMP: нет echo-reply в output()");
+        } else {
+            report.icmp = true;
+        }
+    }
+
+    report.ok = report.dns && report.tcp && report.icmp;
+    if (report.ok) {
+        report.detail = "DNS через цепочку, TCP (openTcp) и ICMP — ок";
+    }
+    return report;
 }
 
 }  // namespace lazeyka_tun

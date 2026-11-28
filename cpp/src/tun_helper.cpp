@@ -77,6 +77,7 @@
 #include <wintun.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -707,6 +708,138 @@ bool FindAdapterByGuid(const GUID& guid, AdapterInfo* out) {
     return false;
 }
 
+// Состояние адаптера в терминах Windows: поднят ли, есть ли линк, индекс,
+// метрика. Нужно для диагностики включения TUN: маршруты 0/1+128/1 не дают
+// трафика, если адаптер Down (именно так выглядел один из неудачных сеансов —
+// «маршруты есть, пакетов из TUN 0»).
+struct AdapterRuntime {
+    bool present = false;
+    NET_IFINDEX index = 0;
+    IF_OPER_STATUS oper = IfOperStatusUnknown;
+    NET_IF_MEDIA_CONNECT_STATE media = MediaConnectStateUnknown;
+    NET_IF_ADMIN_STATUS admin = NET_IF_ADMIN_STATUS_DOWN;
+    ULONG mtu = 0;
+    ULONG metric4 = 0;
+    ULONG metric6 = 0;
+};
+
+const wchar_t* OperStatusText(IF_OPER_STATUS s) {
+    switch (s) {
+    case IfOperStatusUp: return L"Up";
+    case IfOperStatusDown: return L"Down";
+    case IfOperStatusTesting: return L"Testing";
+    case IfOperStatusUnknown: return L"Unknown";
+    case IfOperStatusDormant: return L"Dormant";
+    case IfOperStatusNotPresent: return L"NotPresent";
+    case IfOperStatusLowerLayerDown: return L"LowerLayerDown";
+    default: return L"?";
+    }
+}
+
+const wchar_t* MediaConnectText(NET_IF_MEDIA_CONNECT_STATE m) {
+    switch (m) {
+    case MediaConnectStateConnected: return L"Connected";
+    case MediaConnectStateDisconnected: return L"Disconnected";
+    default: return L"Unknown";
+    }
+}
+
+bool ReadAdapterRuntime(const NET_LUID& luid, AdapterRuntime* out) {
+    if (!out) return false;
+    *out = AdapterRuntime{};
+    MIB_IF_ROW2 row{};
+    row.InterfaceLuid = luid;
+    if (GetIfEntry2(&row) != NO_ERROR) return false;
+    out->present = true;
+    out->index = row.InterfaceIndex;
+    out->oper = row.OperStatus;
+    out->media = row.MediaConnectState;
+    out->admin = row.AdminStatus;
+    out->mtu = row.Mtu;
+    for (ADDRESS_FAMILY fam :
+         {(ADDRESS_FAMILY)AF_INET, (ADDRESS_FAMILY)AF_INET6}) {
+        MIB_IPINTERFACE_ROW ir{};
+        InitializeIpInterfaceEntry(&ir);
+        ir.InterfaceLuid = luid;
+        ir.Family = fam;
+        if (GetIpInterfaceEntry(&ir) != NO_ERROR) continue;
+        if (fam == AF_INET) {
+            out->metric4 = ir.Metric;
+        } else {
+            out->metric6 = ir.Metric;
+        }
+    }
+    return true;
+}
+
+bool AdapterRuntimeIsUp(const AdapterRuntime& s) {
+    // Главный критерий — OperStatus=Up. Media/admin проверяем мягко: часть
+    // драйверов (и Wintun в том числе) может не заполнять их, и жёсткое
+    // требование Media=Connected ложно отключало бы рабочий режим. Явные
+    // Disconnected/Down при Up-статусе — повод подождать/сообщить.
+    if (!s.present || s.oper != IfOperStatusUp) return false;
+    if (s.media == MediaConnectStateDisconnected) return false;
+    if (s.admin == NET_IF_ADMIN_STATUS_DOWN) return false;
+    return true;
+}
+
+std::wstring FormatAdapterRuntime(const AdapterRuntime& s) {
+    if (!s.present) return L"адаптера нет в системе";
+    return WFormat(
+        L"ifIndex=%lu, OperStatus=%ls, Media=%ls, admin=%ls, MTU=%lu, "
+        L"метрика IPv4=%lu",
+        (unsigned long)s.index, OperStatusText(s.oper),
+        MediaConnectText(s.media),
+        s.admin == NET_IF_ADMIN_STATUS_UP ? L"Up" : L"Down",
+        (unsigned long)s.mtu, (unsigned long)s.metric4);
+}
+
+void LogAdapterState(const wchar_t* tag, const NET_LUID& luid) {
+    AdapterRuntime s;
+    if (!ReadAdapterRuntime(luid, &s)) {
+        LogWarn(L"%ls: адаптер не читается из системы", tag);
+        return;
+    }
+    LogInfo(L"%ls: %ls", tag, FormatAdapterRuntime(s).c_str());
+}
+
+// Ждём, пока Wintun-адаптер станет реально рабочим (OperStatus=Up,
+// Media=Connected). После StartSession драйвер переводит устройство в Up не
+// мгновенно; маршруты, добавленные в Down-адаптер, трафик не притягивают.
+// Возвращает true, когда адаптер Up; иначе false и понятный текст ошибки.
+bool WaitAdapterUp(const NET_LUID& luid, int timeoutMs, std::wstring* err) {
+    const ULONGLONG deadline =
+        GetTickCount64() + (ULONGLONG)(timeoutMs > 0 ? timeoutMs : 0);
+    AdapterRuntime last;
+    bool haveLast = false;
+    for (;;) {
+        AdapterRuntime st;
+        if (ReadAdapterRuntime(luid, &st)) {
+            if (AdapterRuntimeIsUp(st)) {
+                LogInfo(L"adapter: TUN в рабочем состоянии (%ls)",
+                        FormatAdapterRuntime(st).c_str());
+                return true;
+            }
+            if (!haveLast || last.oper != st.oper || last.media != st.media) {
+                LogInfo(L"adapter: жду Up — %ls",
+                        FormatAdapterRuntime(st).c_str());
+                last = st;
+                haveLast = true;
+            }
+        }
+        if (GetTickCount64() >= deadline) break;
+        Sleep(100);
+    }
+    if (err) {
+        *err = L"TUN-адаптер не перешёл в рабочее состояние за " +
+               std::to_wstring(timeoutMs) + L" мс (" +
+               (haveLast ? FormatAdapterRuntime(last)
+                         : std::wstring(L"адаптер не найден")) +
+               L")";
+    }
+    return false;
+}
+
 bool AdapterAliasExists(const std::wstring& alias) {
     AdapterInfo ai;
     return FindAdapterByAlias(alias, &ai);
@@ -784,13 +917,30 @@ bool AddRoute(const NET_LUID& luid, const SOCKADDR_INET& dest, int prefixLen,
     row.ValidLifetime = 0xFFFFFFFF;
     row.PreferredLifetime = 0xFFFFFFFF;
     DWORD rc = CreateIpForwardEntry2(&row);
-    if (rc == NO_ERROR || rc == ERROR_OBJECT_ALREADY_EXISTS) return true;
-    if (err) {
-        *err = WFormat(L"не удалось добавить маршрут %ls/%d: %ls",
-                       SockaddrToString(dest).c_str(), prefixLen,
-                       WinErrText(rc).c_str());
+    if (rc != NO_ERROR && rc != ERROR_OBJECT_ALREADY_EXISTS) {
+        if (err) {
+            *err = WFormat(L"не удалось добавить маршрут %ls/%d: %ls",
+                           SockaddrToString(dest).c_str(), prefixLen,
+                           WinErrText(rc).c_str());
+        }
+        return false;
     }
-    return false;
+    // Обязательная проверка фактической таблицы: раньше в журнал писалось
+    // «маршрут добавлен» без проверки, и при конфликте/ошибке 0/1+128/1 могли
+    // оказаться не на TUN — трафик шёл мимо, а режим считался включённым.
+    MIB_IPFORWARD_ROW2 actual{};
+    if (!FindRoute(dest, prefixLen, &luid, &actual)) {
+        if (err) {
+            *err = WFormat(
+                L"маршрут %ls/%d не появился в таблице на нужном интерфейсе "
+                L"(CreateIpForwardEntry2 вернул: %ls)",
+                SockaddrToString(dest).c_str(), prefixLen,
+                rc == NO_ERROR ? L"успех" : WinErrText(rc).c_str());
+        }
+        return false;
+    }
+    if (err) err->clear();
+    return true;
 }
 
 bool DeleteRoute(const NET_LUID& luid, const SOCKADDR_INET& dest, int prefixLen,
@@ -820,6 +970,31 @@ bool DeleteRoute(const NET_LUID& luid, const SOCKADDR_INET& dest, int prefixLen,
     }
     FreeMibTable(table);
     return ok;
+}
+
+// Печать фактической таблицы маршрутов через TUN — для журнала. Если
+// маршрутов 0/1+128/1 тут нет, трафик ПК в туннель не идёт, что бы ни
+// сообщала карточка режима.
+void LogTunRouteTable(const NET_LUID& tunLuid, ADDRESS_FAMILY family) {
+    PMIB_IPFORWARD_TABLE2 table = nullptr;
+    if (GetIpForwardTable2(family, &table) != NO_ERROR || !table) {
+        LogWarn(L"route: таблица маршрутов %ls не читается",
+                family == AF_INET ? L"IPv4" : L"IPv6");
+        return;
+    }
+    int count = 0;
+    for (ULONG i = 0; i < table->NumEntries; i++) {
+        const MIB_IPFORWARD_ROW2& row = table->Table[i];
+        if (row.InterfaceLuid.Value != tunLuid.Value) continue;
+        ++count;
+        LogInfo(L"route: в таблице %ls/%u через TUN (ifIndex=%lu, metric=%lu)",
+                SockaddrToString(row.DestinationPrefix.Prefix).c_str(),
+                (unsigned)row.DestinationPrefix.PrefixLength,
+                (unsigned long)row.InterfaceIndex, (unsigned long)row.Metric);
+    }
+    FreeMibTable(table);
+    LogInfo(L"route: всего через TUN (%ls) — %d маршрут(ов)",
+            family == AF_INET ? L"IPv4" : L"IPv6", count);
 }
 
 // ===========================================================================
@@ -1697,7 +1872,15 @@ bool CreateTunAdapter(WintunApi* api, std::wstring* usedAlias,
                 // Осиротевший адаптер с нашим GUID — убираем и пробуем ещё раз.
                 LogWarn(L"adapter: удаляю осиротевшее устройство SWD\\WINTUN и пробую снова");
                 RemoveWintunDevice(kTunAdapterGuid);
-                Sleep(300);
+                // Ждём фактического исчезновения устройства: если сразу
+                // создать адаптер заново, драйвер может отдать ещё не
+                // удалённое устройство, и сессия окажется на «мёртвом»
+                // адаптере (в журнале — «пакетов из TUN 0»).
+                for (int i = 0; i < 40; i++) {
+                    AdapterInfo gone;
+                    if (!FindAdapterByGuid(kTunAdapterGuid, &gone)) break;
+                    Sleep(100);
+                }
                 ad = api->CreateAdapter(alias.c_str(), kTunnelType, &kTunAdapterGuid);
                 if (!ad) {
                     e = GetLastError();
@@ -1749,11 +1932,34 @@ bool ApplyNetwork(const Backup& b, const NET_LUID& tunLuid,
         if (!AddPlannedRoute(plan, tunLuid, physLuid, phys.next_hop_be, err)) {
             return false;
         }
-        LogInfo(L"route: добавлен %ls/%d (%ls)", plan.dest.c_str(), plan.prefix,
-                plan.via_tun ? L"TUN" : L"физический");
+        // Пишем в журнал реальный результат: маршрут обязан быть в таблице
+        // именно на нужном интерфейсе, а не просто «Create вернул успех».
+        SOCKADDR_INET dest;
+        if (MakeSockaddr(plan.dest, &dest)) {
+            NET_LUID target = plan.via_tun ? tunLuid : physLuid;
+            MIB_IPFORWARD_ROW2 row{};
+            if (FindRoute(dest, plan.prefix, &target, &row)) {
+                LogInfo(L"route: добавлен %ls/%d (%ls, ifIndex=%lu, metric=%lu)",
+                        plan.dest.c_str(), plan.prefix,
+                        plan.via_tun ? L"TUN" : L"физический",
+                        (unsigned long)row.InterfaceIndex,
+                        (unsigned long)row.Metric);
+            } else {
+                if (err) {
+                    *err = WFormat(L"маршрут %ls/%d отсутствует в таблице "
+                                   L"после добавления",
+                                   plan.dest.c_str(), plan.prefix);
+                }
+                return false;
+            }
+        }
     }
     if (b.dns_changed && !SetDnsToTun(phys.alias, err)) return false;
     LogInfo(L"dns: выставлен %ls на \"%ls\"", kDnsIp, phys.alias.c_str());
+    // Полный список маршрутов через TUN: по нему видно, попали ли 0/1 и
+    // 128/1 куда надо, даже если сообщение «добавлен» окажется оптимистичным.
+    LogTunRouteTable(tunLuid, AF_INET);
+    LogTunRouteTable(tunLuid, AF_INET6);
     return true;
 }
 
@@ -1902,6 +2108,14 @@ struct Session {
     Backup backup;
     bool backup_written = false;
     std::vector<std::wstring> server_ips_text;
+    // Счётчики транспорта для журнала: по ним видно, на каком участке пропал
+    // трафик — адаптер не отдаёт пакеты, pipe их не доносит или клиент не
+    // присылает. Пишутся в журнал службы раз в 5 с.
+    std::atomic<uint64_t> rx_packets{0};   // пакетов из Wintun
+    std::atomic<uint64_t> tx_packets{0};   // пакетов в Wintun
+    std::atomic<uint64_t> rx_frames{0};    // кадров PACKET от клиента
+    std::atomic<uint64_t> tx_frames{0};    // кадров PACKET клиенту
+    std::atomic<uint64_t> errors{0};       // ошибок Wintun/pipe
 };
 
 bool StopRequested(HANDLE service_stop) {
@@ -2064,6 +2278,7 @@ bool StartTunSession(WintunApi* api, const std::vector<uint32_t>& serverIpsBe,
         return false;
     }
     LogInfo(L"tun: адрес %ls/%d, MTU %u", kTunIp, kTunPrefixLength, kTunMtu);
+    LogAdapterState(L"adapter: TUN после назначения адреса", luid);
     // 7. Сессия Wintun.
     ses->tun_session = api->StartSession(adapter, 0x400000 /* 4 MiB */);
     if (!ses->tun_session) {
@@ -2085,6 +2300,23 @@ bool StartTunSession(WintunApi* api, const std::vector<uint32_t>& serverIpsBe,
         RollbackNetwork(ses->backup, nullptr);
         return false;
     }
+    // 7b. Дождаться рабочего состояния адаптера ДО маршрутов. Раньше маршруты
+    //     добавлялись сразу; если устройство ещё не поднялось, 0/1+128/1
+    //     висели на Down-адаптере и трафик в TUN не шёл (в журнале — «пакетов
+    //     из TUN 0» при формально добавленных маршрутах).
+    {
+        std::wstring upErr;
+        if (!WaitAdapterUp(luid, 8000, &upErr)) {
+            if (err) *err = upErr;
+            api->EndSession(ses->tun_session);
+            ses->tun_session = nullptr;
+            api->CloseAdapter(adapter);
+            ses->tun_adapter = nullptr;
+            RollbackNetwork(ses->backup, nullptr);
+            return false;
+        }
+    }
+    LogAdapterState(L"adapter: TUN перед маршрутами", luid);
     // 8. Маршруты + DNS.
     if (!ApplyNetwork(ses->backup, luid, phys.luid, phys, err)) {
         api->EndSession(ses->tun_session);
@@ -2094,6 +2326,7 @@ bool StartTunSession(WintunApi* api, const std::vector<uint32_t>& serverIpsBe,
         RollbackNetwork(ses->backup, nullptr);
         return false;
     }
+    LogAdapterState(L"adapter: TUN после маршрутов", luid);
     ses->server_ips_text.clear();
     for (uint32_t ip : serverIpsBe) ses->server_ips_text.push_back(FormatIpv4(ip));
     LogInfo(L"tun: режим включён, серверы: %ls",
@@ -2186,7 +2419,9 @@ DWORD WINAPI SessionReaderThread(LPVOID param) {
         std::vector<uint8_t> payload;
         if (!ReadFrameBlocking(ses->pipe, &type, &payload)) break;
         if (type == kFramePacket) {
+            ses->rx_frames.fetch_add(1, std::memory_order_relaxed);
             if (payload.size() < 20 || payload.size() > kMaxFramePayload) {
+                ses->errors.fetch_add(1, std::memory_order_relaxed);
                 LogWarn(L"tun: отброшен пакет недопустимого размера (%lu)",
                         (unsigned long)payload.size());
                 continue;
@@ -2194,11 +2429,13 @@ DWORD WINAPI SessionReaderThread(LPVOID param) {
             BYTE* buf = ses->api->AllocateSendPacket(
                 ses->tun_session, (DWORD)payload.size());
             if (!buf) {
+                ses->errors.fetch_add(1, std::memory_order_relaxed);
                 LogWarn(L"tun: SendPacket buffer full, пакет отброшен");
                 continue;
             }
             std::memcpy(buf, payload.data(), payload.size());
             ses->api->SendPacket(ses->tun_session, buf);
+            ses->tx_packets.fetch_add(1, std::memory_order_relaxed);
         } else if (type == kFramePing) {
             SendFrame(ses->pipe, &ses->write_cs, kFramePong, payload.data(),
                       payload.size());
@@ -2208,6 +2445,7 @@ DWORD WINAPI SessionReaderThread(LPVOID param) {
         } else if (type == kFrameStart) {
             SendStatusFrame(ses->pipe, &ses->write_cs, 1, L"режим уже включён");
         } else {
+            ses->errors.fetch_add(1, std::memory_order_relaxed);
             LogWarn(L"pipe: неизвестный тип кадра %u", (unsigned)type);
             break;
         }
@@ -2231,12 +2469,22 @@ DWORD WINAPI SessionTunThread(LPVOID param) {
         DWORD size = 0;
         BYTE* pkt = ses->api->ReceivePacket(ses->tun_session, &size);
         if (pkt) {
+            const uint64_t n =
+                ses->rx_packets.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n == 1) {
+                LogInfo(L"tun: первый пакет из адаптера (%lu байт)",
+                        (unsigned long)size);
+            }
             if (size > 0 && size <= kMaxFramePayload) {
                 if (!SendFrame(ses->pipe, &ses->write_cs, kFramePacket, pkt,
                                size)) {
+                    ses->errors.fetch_add(1, std::memory_order_relaxed);
                     ses->api->ReleaseReceivePacket(ses->tun_session, pkt);
                     break;
                 }
+                ses->tx_frames.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                ses->errors.fetch_add(1, std::memory_order_relaxed);
             }
             ses->api->ReleaseReceivePacket(ses->tun_session, pkt);
             continue;
@@ -2251,6 +2499,7 @@ DWORD WINAPI SessionTunThread(LPVOID param) {
             LogInfo(L"tun: адаптер завершает работу");
             break;
         }
+        ses->errors.fetch_add(1, std::memory_order_relaxed);
         LogWarn(L"tun: WintunReceivePacket: %ls", WinErrText(e).c_str());
         break;
     }
@@ -2417,9 +2666,48 @@ DWORD WINAPI PipeServerThread(LPVOID /*param*/) {
             LogErr(L"tun: не удалось создать рабочие потоки");
             SetEvent(ses->session_stop);
         }
-        // Наблюдение: ждём остановку службы или конца сессии.
+        // Наблюдение: ждём остановку службы или конца сессии. Раз в 5 с (или
+        // раз в 30 с без изменений) пишем счётчики транспорта и состояние
+        // адаптера: по журналу видно, приходят ли пакеты из Wintun вообще и
+        // доходят ли кадры клиента, даже когда в UI «0 пакетов».
         HANDLE waits[2] = {g_rt.stop_event, ses->session_stop};
-        WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+        uint64_t shownRx = ~0ull, shownTx = ~0ull, shownClient = ~0ull,
+                 shownToClient = ~0ull, shownErrors = ~0ull;
+        ULONGLONG lastCountsLog = 0;
+        for (;;) {
+            DWORD w = WaitForMultipleObjects(2, waits, FALSE, 1000);
+            if (w != WAIT_TIMEOUT) break;
+            const ULONGLONG now = GetTickCount64();
+            const uint64_t rx = ses->rx_packets.load(std::memory_order_relaxed);
+            const uint64_t tx = ses->tx_packets.load(std::memory_order_relaxed);
+            const uint64_t client =
+                ses->rx_frames.load(std::memory_order_relaxed);
+            const uint64_t toClient =
+                ses->tx_frames.load(std::memory_order_relaxed);
+            const uint64_t errors = ses->errors.load(std::memory_order_relaxed);
+            const bool changed = rx != shownRx || tx != shownTx ||
+                                 client != shownClient ||
+                                 toClient != shownToClient ||
+                                 errors != shownErrors;
+            // При активном трафике счётчики меняются каждую секунду — пишем
+            // не чаще раза в 5 с; без изменений — раз в 30 с.
+            const bool due = lastCountsLog == 0 ||
+                             now - lastCountsLog >= (changed ? 5000 : 30000);
+            if (due) {
+                LogInfo(L"tun: счётчики: из адаптера %I64u, в адаптер %I64u, "
+                        L"кадров от клиента %I64u, клиенту %I64u, ошибок %I64u",
+                        (unsigned long long)rx, (unsigned long long)tx,
+                        (unsigned long long)client, (unsigned long long)toClient,
+                        (unsigned long long)errors);
+                LogAdapterState(L"tun: адаптер", ses->tun_luid);
+                shownRx = rx;
+                shownTx = tx;
+                shownClient = client;
+                shownToClient = toClient;
+                shownErrors = errors;
+                lastCountsLog = now;
+            }
+        }
         LogInfo(L"tun: выключение режима");
         if (!TeardownTunSession(ses)) {
             // Потоки не удалось остановить. Сеть уже откачена, память и

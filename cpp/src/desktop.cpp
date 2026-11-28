@@ -99,9 +99,15 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+// winsock2.h должен идти до windows.h: иначе wininet/iphlpapi подтянут
+// winsock.h, и таблицы IP Helper версии 2 (GetIfTable2/GetIpForwardTable2)
+// останутся недоступны.
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <wininet.h>
 #include <iphlpapi.h>
+#include <netioapi.h>
 #include <shellapi.h>
 #include <tcpmib.h>
 #include <tlhelp32.h>
@@ -2183,6 +2189,19 @@ struct TunDiag {
     std::atomic<int> stackUdp{0};
     std::atomic<uint64_t> pktIn{0};
     std::atomic<uint64_t> pktOut{0};
+
+    // ---- диагностика входа из TUN --------------------------------------
+    // По этим счётчикам видно, что реально приходит из адаптера: IPv6 стек
+    // молча выбрасывает, и «10 пакетов, 0 колбэков» — это обычно именно он.
+    std::atomic<uint64_t> inIpv4{0};
+    std::atomic<uint64_t> inIpv6{0};
+    std::atomic<uint64_t> inTcp{0};
+    std::atomic<uint64_t> inUdp{0};
+    std::atomic<uint64_t> inIcmp{0};
+    std::atomic<uint64_t> inIpv4Other{0};
+    std::atomic<uint64_t> inShort{0};
+    std::atomic<int> samplesLogged{0};   // сколько первых пакетов уже в журнале
+    std::atomic<uint64_t> firstPacketMs{0};
     TunDiag() {
         for (auto& n : cbBy) n.store(0);
     }
@@ -2192,6 +2211,256 @@ TunDiag g_tun;
 void tunBeat() {
     g_tun.beat.fetch_add(1, std::memory_order_relaxed);
     g_tun.beatMs.store(GetTickCount64(), std::memory_order_relaxed);
+}
+
+// Сброс счётчиков колбэков: самодиагностика вызывает те же колбэки, и её
+// вызовы не должны выглядеть как реальный трафик в heartbeat.
+void tunResetCallbackCounters() {
+    g_tun.cbCalls.store(0, std::memory_order_relaxed);
+    g_tun.cbSlow.store(0, std::memory_order_relaxed);
+    g_tun.cbMaxMs.store(0, std::memory_order_relaxed);
+    g_tun.cbId.store(-1, std::memory_order_relaxed);
+    for (auto& n : g_tun.cbBy) n.store(0, std::memory_order_relaxed);
+    tunBeat();
+}
+
+// Сброс клиентской диагностики входа — на старте каждой попытки.
+void tunResetPacketDiag() {
+    g_tun.inIpv4.store(0, std::memory_order_relaxed);
+    g_tun.inIpv6.store(0, std::memory_order_relaxed);
+    g_tun.inTcp.store(0, std::memory_order_relaxed);
+    g_tun.inUdp.store(0, std::memory_order_relaxed);
+    g_tun.inIcmp.store(0, std::memory_order_relaxed);
+    g_tun.inIpv4Other.store(0, std::memory_order_relaxed);
+    g_tun.inShort.store(0, std::memory_order_relaxed);
+    g_tun.samplesLogged.store(0, std::memory_order_relaxed);
+    g_tun.firstPacketMs.store(0, std::memory_order_relaxed);
+}
+
+QString tunIpText(const uint8_t* b) {
+    return QString("%1.%2.%3.%4").arg((int)b[0]).arg((int)b[1]).arg((int)b[2]).arg((int)b[3]);
+}
+
+// Подробный разбор пакета из TUN для журнала: первые 30 пакетов печатаем
+// целиком (family/proto/src/dst/len), дальше — только счётчики по типам.
+void tunDiagPacket(const std::vector<uint8_t>& pkt) {
+    if (g_tun.firstPacketMs.load(std::memory_order_relaxed) == 0)
+        g_tun.firstPacketMs.store(GetTickCount64(), std::memory_order_relaxed);
+    if (pkt.size() < 20) {
+        g_tun.inShort.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const uint8_t version = (uint8_t)(pkt[0] >> 4);
+    if (version == 6) {
+        g_tun.inIpv6.fetch_add(1, std::memory_order_relaxed);
+    } else if (version == 4) {
+        g_tun.inIpv4.fetch_add(1, std::memory_order_relaxed);
+        switch (pkt[9]) {
+        case 6: g_tun.inTcp.fetch_add(1, std::memory_order_relaxed); break;
+        case 17: g_tun.inUdp.fetch_add(1, std::memory_order_relaxed); break;
+        case 1: g_tun.inIcmp.fetch_add(1, std::memory_order_relaxed); break;
+        default: g_tun.inIpv4Other.fetch_add(1, std::memory_order_relaxed); break;
+        }
+    } else {
+        g_tun.inShort.fetch_add(1, std::memory_order_relaxed);
+    }
+    const int no = g_tun.samplesLogged.fetch_add(1, std::memory_order_relaxed);
+    if (no >= 30) return;
+    if (version == 4) {
+        const int ihl = (int)(pkt[0] & 0x0F) * 4;
+        const uint8_t proto = pkt[9];
+        QString protoText;
+        QString ports;
+        if (proto == 6 && ihl >= 20 && pkt.size() >= (size_t)ihl + 20) {
+            protoText = "TCP";
+            const int sp = (pkt[ihl] << 8) | pkt[ihl + 1];
+            const int dp = (pkt[ihl + 2] << 8) | pkt[ihl + 3];
+            ports = QString(" %1 → %2").arg(sp).arg(dp);
+        } else if (proto == 17 && ihl >= 20 && pkt.size() >= (size_t)ihl + 8) {
+            protoText = "UDP";
+            const int sp = (pkt[ihl] << 8) | pkt[ihl + 1];
+            const int dp = (pkt[ihl + 2] << 8) | pkt[ihl + 3];
+            ports = QString(" %1 → %2").arg(sp).arg(dp);
+        } else if (proto == 1) {
+            protoText = "ICMP";
+        } else {
+            protoText = QString("протокол %1").arg((int)proto);
+        }
+        logm(QString("TUN: пакет #%1: IPv4 %2%3 %4 → %5, %6 байт.")
+                 .arg(no + 1)
+                 .arg(protoText)
+                 .arg(ports)
+                 .arg(tunIpText(pkt.data() + 12))
+                 .arg(tunIpText(pkt.data() + 16))
+                 .arg(pkt.size()));
+    } else if (version == 6) {
+        const int next = pkt.size() >= 7 ? (int)pkt[6] : 0;
+        logm(QString("TUN: пакет #%1: IPv6 (стек IPv6 не поддерживает), "
+                     "следующий заголовок %2, %3 байт.")
+                 .arg(no + 1)
+                 .arg(next)
+                 .arg(pkt.size()));
+    } else {
+        logm(QString("TUN: пакет #%1: неизвестная версия IP %2, %3 байт.")
+                 .arg(no + 1)
+                 .arg((int)version)
+                 .arg(pkt.size()));
+    }
+}
+
+// ---- клиентская проверка фактической сети TUN ----------------------------
+// Клиент читает таблицу маршрутов и состояние адаптера без прав
+// администратора, поэтому проверка работает и со службой старой версии.
+// Если адаптер Down или 0/1+128/1 не на TUN, включать самодиагностику
+// бессмысленно: трафик в туннель не пойдёт, режим надо гасить сразу.
+struct TunAdapterView {
+    bool present = false;
+    QString alias;
+    NET_IFINDEX index = 0;
+    NET_LUID luid{};
+    IF_OPER_STATUS oper = IfOperStatusUnknown;
+    NET_IF_MEDIA_CONNECT_STATE media = MediaConnectStateUnknown;
+    NET_IF_ADMIN_STATUS admin = NET_IF_ADMIN_STATUS_DOWN;
+};
+
+QString tunOperText(IF_OPER_STATUS s) {
+    switch (s) {
+    case IfOperStatusUp: return "Up";
+    case IfOperStatusDown: return "Down";
+    case IfOperStatusTesting: return "Testing";
+    case IfOperStatusDormant: return "Dormant";
+    case IfOperStatusNotPresent: return "NotPresent";
+    case IfOperStatusLowerLayerDown: return "LowerLayerDown";
+    default: return "Unknown";
+    }
+}
+
+QString tunMediaText(NET_IF_MEDIA_CONNECT_STATE m) {
+    switch (m) {
+    case MediaConnectStateConnected: return "Connected";
+    case MediaConnectStateDisconnected: return "Disconnected";
+    default: return "Unknown";
+    }
+}
+
+bool tunAdapterView(const QString& alias, TunAdapterView* out) {
+    if (!out) return false;
+    *out = TunAdapterView{};
+    PMIB_IF_TABLE2 table = nullptr;
+    if (GetIfTable2(&table) != NO_ERROR || !table) return false;
+    bool ok = false;
+    for (ULONG i = 0; i < table->NumEntries; i++) {
+        const MIB_IF_ROW2& row = table->Table[i];
+        const QString rowAlias = QString::fromWCharArray(row.Alias);
+        if (!alias.isEmpty()) {
+            if (QString::compare(rowAlias, alias, Qt::CaseInsensitive) != 0)
+                continue;
+        } else {
+            // Имя от службы не пришло — ищем наш Wintun-адаптер по описанию.
+            const QString desc = QString::fromWCharArray(row.Description);
+            if (!desc.contains("wintun", Qt::CaseInsensitive)) continue;
+        }
+        out->present = true;
+        out->alias = rowAlias;
+        out->index = row.InterfaceIndex;
+        out->luid = row.InterfaceLuid;
+        out->oper = row.OperStatus;
+        out->media = row.MediaConnectState;
+        out->admin = row.AdminStatus;
+        ok = true;
+        break;
+    }
+    FreeMibTable(table);
+    return ok;
+}
+
+bool tunRouteOnLuid(const uint8_t dst[4], int prefix, const NET_LUID& luid,
+                    MIB_IPFORWARD_ROW2* rowOut) {
+    PMIB_IPFORWARD_TABLE2 table = nullptr;
+    if (GetIpForwardTable2(AF_INET, &table) != NO_ERROR || !table) return false;
+    bool ok = false;
+    for (ULONG i = 0; i < table->NumEntries; i++) {
+        const MIB_IPFORWARD_ROW2& row = table->Table[i];
+        if (row.InterfaceLuid.Value != luid.Value) continue;
+        if (row.DestinationPrefix.PrefixLength != (UINT8)prefix) continue;
+        if (row.DestinationPrefix.Prefix.si_family != AF_INET) continue;
+        if (std::memcmp(&row.DestinationPrefix.Prefix.Ipv4.sin_addr, dst, 4) != 0)
+            continue;
+        if (rowOut) *rowOut = row;
+        ok = true;
+        break;
+    }
+    FreeMibTable(table);
+    return ok;
+}
+
+// Возвращает true, если сеть действительно заворачивает IPv4 в TUN.
+// summary — строка для журнала (пишется всегда), failText — причина отказа.
+bool tunVerifyNetwork(const QString& adapterName, QString* failText,
+                      QString* summary) {
+    if (failText) failText->clear();
+    if (summary) summary->clear();
+    TunAdapterView a;
+    if (!tunAdapterView(adapterName, &a)) {
+        if (failText) {
+            *failText = "TUN-адаптер не найден в системе после включения "
+                        "режима — маршруты не могут вести в него трафик";
+        }
+        return false;
+    }
+    static const uint8_t kZero[4] = {0, 0, 0, 0};
+    static const uint8_t kHigh[4] = {128, 0, 0, 0};
+    MIB_IPFORWARD_ROW2 r0{};
+    MIB_IPFORWARD_ROW2 r128{};
+    const bool has0 = tunRouteOnLuid(kZero, 1, a.luid, &r0);
+    const bool has128 = tunRouteOnLuid(kHigh, 1, a.luid, &r128);
+    if (summary) {
+        *summary =
+            QString("TUN: проверка сети: адаптер «%1», ifIndex=%2, "
+                    "OperStatus=%3, Media=%4, admin=%5; 0.0.0.0/1 — %6, "
+                    "128.0.0.0/1 — %7.")
+                .arg(a.alias)
+                .arg((qulonglong)a.index)
+                .arg(tunOperText(a.oper))
+                .arg(tunMediaText(a.media))
+                .arg(a.admin == NET_IF_ADMIN_STATUS_UP ? "Up" : "Down")
+                .arg(has0 ? QString("на TUN (metric %1)")
+                                .arg((qulonglong)r0.Metric)
+                          : QString("НЕ на TUN"))
+                .arg(has128 ? QString("на TUN (metric %1)")
+                                  .arg((qulonglong)r128.Metric)
+                            : QString("НЕ на TUN"));
+    }
+    if (a.oper != IfOperStatusUp) {
+        if (failText) {
+            *failText = QString("TUN-адаптер «%1» не поднялся (OperStatus=%2) — "
+                                "маршруты трафик не притянут")
+                            .arg(a.alias)
+                            .arg(tunOperText(a.oper));
+        }
+        return false;
+    }
+    if (a.admin == NET_IF_ADMIN_STATUS_DOWN ||
+        a.media == MediaConnectStateDisconnected) {
+        if (failText) {
+            *failText = QString("TUN-адаптер «%1» выключен (Media=%2) — "
+                                "маршруты трафик не притянут")
+                            .arg(a.alias)
+                            .arg(tunMediaText(a.media));
+        }
+        return false;
+    }
+    if (!has0 || !has128) {
+        if (failText) {
+            *failText = QString("маршруты 0/1 и 128/1 не на TUN "
+                                "(0.0.0.0/1: %1, 128.0.0.0/1: %2) — трафик "
+                                "ПК идёт мимо туннеля")
+                            .arg(has0 ? "есть" : "нет")
+                            .arg(has128 ? "есть" : "нет");
+        }
+        return false;
+    }
+    return true;
 }
 
 // Отметка «поток вошёл в колбэк / вышел из него». Публикует имя колбэка для
@@ -2935,6 +3204,18 @@ private:
 // службы успевал сработать только к концу этого срока. 10 с хватает на
 // штатное переобъявление (первая повторная попытка — через 1–5 с).
 constexpr int kTunNoPoolGraceSecs = 10;
+// Сколько секунд после включения ждём первый реальный пакет из TUN. Если
+// адаптер не прислал ни одного пакета — маршруты 0/1+128/1 или состояние
+// адаптера не пропускают трафик; держать ПК без сети и ждать пользователя
+// нельзя: гасим режим, возвращаем сеть и делаем одну повторную попытку.
+constexpr int kTunFirstPacketGraceSecs = 10;
+
+// Итог одной попытки включения TUN-режима.
+enum class TunAttemptOutcome {
+    kStopped,      // режим выключен штатно (кнопкой/сторожем); состояние уже в UI
+    kFailedFinal,  // ошибка, повторять нельзя (например, не прошла самодиагностика)
+    kFailedRetry,  // ошибка, имеет смысл одна автоматическая повторная попытка
+};
 
 class TunThread : public QThread {
 public:
@@ -2968,47 +3249,189 @@ public:
                  .arg(ips.size())
                  .arg(ipText.join(", ")));
 
+        // Не больше двух попыток: если первая не заработала (нет пакетов из
+        // адаптера, не прошла самодиагностика, служба не включилась), сессия
+        // пересоздаётся один раз. При повторной неудаче TUN остаётся
+        // выключенным, сеть возвращена, в карточке — понятная причина.
+        QString failText;
+        for (int attempt = 1; attempt <= 2; ++attempt) {
+            if (stopFlag_.load()) break;
+            if (attempt > 1) {
+                logm("TUN: повторная попытка включения (сессия пересоздаётся).");
+                tunStateStarting();
+                tunBeat();
+                Sleep(300);
+            }
+            const TunAttemptOutcome outcome = runAttempt(ips, &failText);
+            tunBeat();
+            if (outcome == TunAttemptOutcome::kStopped) return;
+            if (outcome == TunAttemptOutcome::kFailedRetry && attempt < 2 &&
+                !stopFlag_.load()) {
+                logm("TUN: " + failText +
+                     " Сеть возвращена; повторяю включение один раз автоматически.");
+                tunStateStarting();
+                continue;
+            }
+            if (outcome == TunAttemptOutcome::kFailedRetry)
+                failText += " (повторная попытка тоже не удалась)";
+            // Остановку могли нажать ровно между проверкой и этим местом:
+            // тогда это не ошибка, а штатное «выключено».
+            if (stopFlag_.load()) {
+                if (g_tunForcedError.load()) {
+                    tunStateError(kTunWatchdogError);
+                } else {
+                    tunStateOff();
+                    logm("TUN-режим выключен, сеть возвращена службой.");
+                }
+                return;
+            }
+            tunStateError(failText);
+            logm("TUN: режим не включён: " + failText);
+            return;
+        }
+        // Остановка пришла между попытками: сеть уже возвращена службой.
+        if (g_tunForcedError.load()) {
+            tunStateError(kTunWatchdogError);
+        } else {
+            tunStateOff();
+            logm("TUN-режим выключен, сеть возвращена службой.");
+        }
+    }
+
+private:
+    TunAttemptOutcome runAttempt(const std::vector<std::wstring>& ips,
+                                 QString* failText) {
+        auto fail = [failText](const QString& text) {
+            if (failText) *failText = text;
+            return TunAttemptOutcome::kFailedRetry;
+        };
+        const auto stopService = [](lazeyka_tun::Client* cli) {
+            if (!cli || !cli->is_connected()) {
+                if (cli) cli->close();
+                return false;
+            }
+            std::wstring serr;
+            const bool stopOk = cli->stop(&serr, 15000);
+            cli->close();
+            if (!stopOk) tunEmergencyRestore();
+            return stopOk;
+        };
+
+        tunResetPacketDiag();
+        tunResetCallbackCounters();
+
         lazeyka_tun::Client cli;
         if (!cli.connect(5000)) {
-            tunStateError("служба не отвечает: " + QString::fromStdWString(cli.last_error()));
-            return;
+            return fail("служба не отвечает: " +
+                        QString::fromStdWString(cli.last_error()));
         }
         std::wstring err;
         if (!cli.start(ips, &err, 45000)) {
             cli.close();
-            tunStateError("служба не включила режим: " +
-                          QString::fromStdWString(err.empty() ? L"неизвестная ошибка" : err));
-            return;
+            return fail("служба не включила режим: " +
+                        QString::fromStdWString(err.empty() ? L"неизвестная ошибка"
+                                                            : err));
         }
-        {
+        // Имя адаптера служба пишет в файл состояния уже после ответа на
+        // START, поэтому пару секунд ждём его появления; пустое имя — не
+        // ошибка, проверка сети тогда найдёт Wintun-адаптер по описанию.
+        QString adapter;
+        for (int i = 0; i < 20 && adapter.isEmpty(); i++) {
             lazeyka_tun::Status st;
-            QString adapter;
             if (lazeyka_tun::QueryStatus(&st) && !st.tun_adapter_name.empty())
                 adapter = QString::fromStdWString(st.tun_adapter_name);
-            tunStateRunning(adapter);
-            logm("TUN: служба включила режим" +
-                 (adapter.isEmpty() ? QString() : ", адаптер «" + adapter + "»") + ".");
+            else
+                Sleep(100);
+        }
+        tunStateRunning(adapter);
+        logm("TUN: служба включила режим" +
+             (adapter.isEmpty() ? QString()
+                                : ", адаптер «" + adapter + "»") +
+             ".");
+
+        // Проверяем фактическую сеть до самодиагностики: адаптер должен быть
+        // Up, а 0/1+128/1 — реально на нём. Если нет — сразу гасим режим
+        // (одна повторная попытка будет в run()).
+        {
+            QString netFail;
+            QString netSummary;
+            const bool netOk = tunVerifyNetwork(adapter, &netFail, &netSummary);
+            if (!netSummary.isEmpty()) logm(netSummary);
+            if (!netOk) {
+                stopService(&cli);
+                return fail(netFail + ". Сеть возвращена, режим выключен");
+            }
         }
 
+        // Цепочка должна быть живой до самодиагностики: она проверяет
+        // колбэки стека через общее соединение.
+        TunChainRef ref;
+        if (!tunPickChain(&ref)) {
+            stopService(&cli);
+            return fail("нет готового общего соединения цепочки — TUN не включаю");
+        }
         TunCallbacks cb;
+        cb.setRef(ref);
+        g_tun.pool.store(1, std::memory_order_relaxed);
+
         lazeyka_tun::Stack stack;
         lazeyka_tun::StackConfig cfg;
         if (!stack.init(&cb, (int)lazeyka_tun::kTunMtu, cfg)) {
-            std::wstring serr;
-            bool stopOk = cli.stop(&serr, 15000);
-            cli.close();
-            if (!stopOk) tunEmergencyRestore();
-            tunStateError("не удалось поднять встроенный TCP/IP-стек (lwIP)");
-            return;
+            cb.setRef(TunChainRef{});
+            g_tun.pool.store(0, std::memory_order_relaxed);
+            stopService(&cli);
+            return fail("не удалось поднять встроенный TCP/IP-стек (lwIP)");
         }
-        logm("TUN: стек запущен (MTU " + QString::number((int)lazeyka_tun::kTunMtu) + ").");
+        logm("TUN: стек запущен (MTU " +
+             QString::number((int)lazeyka_tun::kTunMtu) + ").");
         tunBeat();
+
+        // Встроенная самодиагностика: синтетический UDP DNS через цепочку,
+        // TCP SYN/ACK с вызовом openTcp и локальный ICMP echo. Если она не
+        // прошла — режим сразу выключается службой, ждать от пользователя
+        // «Восстановить» нечего.
+        logm("TUN: самодиагностика: UDP DNS через цепочку, TCP openTcp, ICMP...");
+        lazeyka_tun::Stack::SelfTestReport test = stack.selfTest();
+        logm(QString("TUN: самодиагностика: DNS %1 (%2 мс), TCP %3 (%4 мс), "
+                     "ICMP %5 (%6 мс); %7.")
+                 .arg(test.dns ? "ок" : "ОШИБКА")
+                 .arg(test.dns_ms)
+                 .arg(test.tcp ? "ок" : "ОШИБКА")
+                 .arg(test.tcp_ms)
+                 .arg(test.icmp ? "ок" : "ОШИБКА")
+                 .arg(test.icmp_ms)
+                 .arg(QString::fromStdString(test.detail)));
+        // Вызовы колбэков самодиагностики не должны попадать в heartbeat
+        // реального трафика.
+        tunResetCallbackCounters();
+        if (!test.ok) {
+            cb.setRef(TunChainRef{});
+            stack.shutdown();
+            g_tun.pool.store(0, std::memory_order_relaxed);
+            stopService(&cli);
+            if (failText) {
+                *failText = "самодиагностика TUN не прошла (" +
+                            QString::fromStdString(test.detail) +
+                            "). Сеть возвращена, режим выключен.";
+            }
+            return TunAttemptOutcome::kFailedFinal;
+        }
+        // Диагностика реального трафика — с чистого листа.
+        tunResetPacketDiag();
+        // Базовая линия колбэков: самодиагностика уже вызвала resolveDns и
+        // openTcp, их не надо считать «реальным трафиком».
+        const uint64_t cbBaseline = [&stack] {
+            const lazeyka_tun::Stack::Stats ss = stack.stats();
+            return ss.cb_dns + ss.cb_open_tcp + ss.cb_open_udp;
+        }();
 
         std::vector<uint8_t> pkt;
         std::vector<uint8_t> outbuf((size_t)lazeyka_tun::kTunMtu + 256);
         bool pipeLost = false;
         QString lostReason;
         uint64_t packetsIn = 0, packetsOut = 0;
+        bool sawAnyPacket = false;
+        bool usefulTrafficSeen = false;
         auto lastRefresh = std::chrono::steady_clock::time_point{};
         auto lastStats = std::chrono::steady_clock::time_point{};
         bool hadPool = false;
@@ -3028,11 +3451,11 @@ public:
             if (lastRefresh.time_since_epoch().count() == 0 ||
                 now - lastRefresh >= std::chrono::seconds(1)) {
                 lastRefresh = now;
-                TunChainRef ref;
-                bool ok = tunPickChain(&ref);
+                TunChainRef poolRef;
+                bool ok = tunPickChain(&poolRef);
                 havePool = ok;
                 g_tun.pool.store(ok ? 1 : 0, std::memory_order_relaxed);
-                cb.setRef(ok ? ref : TunChainRef{});
+                cb.setRef(ok ? poolRef : TunChainRef{});
                 if (ok) {
                     hadPool = true;
                     noPoolSince = {};
@@ -3056,6 +3479,46 @@ public:
                     logm("TUN: " + lostReason + " — выключаю режим, сеть возвращается.");
                     break;
                 }
+                // Пакеты из адаптера есть, но до цепочки за отведённое время
+                // не дошёл ни один колбэк: значит, в туннель идёт только
+                // IPv6/битый трафик, а IPv4 — мимо (или стек его выбрасывает).
+                // Это тот же отказ, что «10 пакетов, 0 колбэков».
+                if (sawAnyPacket && !usefulTrafficSeen &&
+                    now - runStart >
+                        std::chrono::seconds(kTunFirstPacketGraceSecs)) {
+                    const lazeyka_tun::Stack::Stats ss = stack.stats();
+                    const uint64_t cbNow =
+                        ss.cb_dns + ss.cb_open_tcp + ss.cb_open_udp;
+                    // ICMP echo — тоже реальный признак жизни (ping/проверки);
+                    // остальное без TCP/UDP/DNS-колбэков считаем «трафик мимо».
+                    if (cbNow > cbBaseline || ss.icmp_echo_requests > 0) {
+                        usefulTrafficSeen = true;
+                    } else {
+                        lostReason =
+                            QString("за %1 с из TUN пришло %2 пакет(ов), но ни "
+                                    "один не дошёл до цепочки (колбэков 0): в "
+                                    "туннель идёт только IPv6/битый трафик, "
+                                    "IPv4 — мимо")
+                                .arg(kTunFirstPacketGraceSecs)
+                                .arg(packetsIn);
+                        logm("TUN: " + lostReason +
+                             " — выключаю режим, сеть возвращается.");
+                        break;
+                    }
+                }
+            }
+            // Сторож первого пакета: если адаптер за отведённое время не
+            // прислал ни одного пакета, маршруты 0/1+128/1 или состояние
+            // адаптера не пропускают трафик. Ждать пользователя нельзя —
+            // выключаем режим, возвращаем сеть (одна повторная попытка будет
+            // в run()).
+            if (!sawAnyPacket && now - runStart > std::chrono::seconds(kTunFirstPacketGraceSecs)) {
+                lostReason = QString("за %1 с из TUN-адаптера не пришло ни одного "
+                                     "пакета: маршруты 0/1+128/1 или состояние "
+                                     "адаптера не пропускают трафик")
+                                 .arg(kTunFirstPacketGraceSecs);
+                logm("TUN: " + lostReason + " — выключаю режим, сеть возвращается.");
+                break;
             }
             // Heartbeat и счётчики пакетов. Пока идёт цикл, beat обновляется
             // (см. TunDiag); если TUN-поток уйдёт в колбэк и встанет, beat
@@ -3083,18 +3546,66 @@ public:
                 lazeyka_tun::Stack::Stats ss = stack.stats();
                 g_tun.stackTcp.store((int)ss.tcp_flows, std::memory_order_relaxed);
                 g_tun.stackUdp.store((int)ss.udp_flows, std::memory_order_relaxed);
-                logm(QString("TUN: heartbeat %1 с: пакетов из TUN %2, в TUN %3, "
-                             "цепочка %4, TCP %5, UDP %6, служба %7, колбэков %8 "
-                             "(медленных %9).")
+                const qulonglong in4 = (qulonglong)g_tun.inIpv4.load(std::memory_order_relaxed);
+                const qulonglong in6 = (qulonglong)g_tun.inIpv6.load(std::memory_order_relaxed);
+                const qulonglong inTcp = (qulonglong)g_tun.inTcp.load(std::memory_order_relaxed);
+                const qulonglong inUdp = (qulonglong)g_tun.inUdp.load(std::memory_order_relaxed);
+                const qulonglong inIcmp = (qulonglong)g_tun.inIcmp.load(std::memory_order_relaxed);
+                const qulonglong inOther = (qulonglong)g_tun.inIpv4Other.load(std::memory_order_relaxed);
+                const qulonglong inShort = (qulonglong)g_tun.inShort.load(std::memory_order_relaxed);
+                logm(QString("TUN: heartbeat %1 с: из TUN %2 (IPv4 %3, IPv6 %4; "
+                             "TCP %5, UDP %6, ICMP %7, прочее %8, коротких %9), "
+                             "в TUN %10, цепочка %11, TCP-потоков %12, "
+                             "UDP-потоков %13, служба %14.")
                          .arg((int)runSecs)
                          .arg(packetsIn)
+                         .arg(in4)
+                         .arg(in6)
+                         .arg(inTcp)
+                         .arg(inUdp)
+                         .arg(inIcmp)
+                         .arg(inOther)
+                         .arg(inShort)
                          .arg(packetsOut)
                          .arg(havePool ? "да" : "нет")
                          .arg(ss.tcp_flows)
                          .arg(ss.udp_flows)
-                         .arg(svc.isEmpty() ? QString("неизвестно") : svc)
-                         .arg(g_tun.cbCalls.load(std::memory_order_relaxed))
-                         .arg(cbSlow));
+                         .arg(svc.isEmpty() ? QString("неизвестно") : svc));
+                logm(QString("TUN: стек: вход %1 (self-test %2; IPv4 %3, "
+                             "IPv6 %4; TCP %5, UDP %6, ICMP %7, прочее %8), "
+                             "выброшено %9 (битых %10), DNS %11 (ок %12), "
+                             "openTcp %13 (ок %14), openUdp %15 (ок %16).")
+                         .arg((qulonglong)ss.packets_in)
+                         .arg((qulonglong)ss.selftest_in)
+                         .arg((qulonglong)ss.ipv4_in)
+                         .arg((qulonglong)ss.ipv6_in)
+                         .arg((qulonglong)ss.proto_tcp)
+                         .arg((qulonglong)ss.proto_udp)
+                         .arg((qulonglong)ss.proto_icmp)
+                         .arg((qulonglong)ss.proto_other)
+                         .arg((qulonglong)ss.dropped_in)
+                         .arg((qulonglong)ss.dropped_bad)
+                         .arg((qulonglong)ss.cb_dns)
+                         .arg((qulonglong)ss.cb_dns_ok)
+                         .arg((qulonglong)ss.cb_open_tcp)
+                         .arg((qulonglong)ss.cb_open_tcp_ok)
+                         .arg((qulonglong)ss.cb_open_udp)
+                         .arg((qulonglong)ss.cb_open_udp_ok));
+                logm(QString("TUN: колбэки: openTcp %1, tcpRead %2, tcpWrite %3, "
+                             "tcpClose %4, openUdp %5, udpRead %6, udpWrite %7, "
+                             "udpClose %8, resolveDns %9 (медленных %10, "
+                             "макс. %11 мс).")
+                         .arg((qulonglong)g_tun.cbBy[kCbOpenTcp].load(std::memory_order_relaxed))
+                         .arg((qulonglong)g_tun.cbBy[kCbTcpRead].load(std::memory_order_relaxed))
+                         .arg((qulonglong)g_tun.cbBy[kCbTcpWrite].load(std::memory_order_relaxed))
+                         .arg((qulonglong)g_tun.cbBy[kCbTcpClose].load(std::memory_order_relaxed))
+                         .arg((qulonglong)g_tun.cbBy[kCbOpenUdp].load(std::memory_order_relaxed))
+                         .arg((qulonglong)g_tun.cbBy[kCbUdpRead].load(std::memory_order_relaxed))
+                         .arg((qulonglong)g_tun.cbBy[kCbUdpWrite].load(std::memory_order_relaxed))
+                         .arg((qulonglong)g_tun.cbBy[kCbUdpClose].load(std::memory_order_relaxed))
+                         .arg((qulonglong)g_tun.cbBy[kCbDns].load(std::memory_order_relaxed))
+                         .arg(cbSlow)
+                         .arg((qulonglong)g_tun.cbMaxMs.load(std::memory_order_relaxed)));
                 lastBeatLog = now;
                 lastPoolLogged = havePool;
                 lastSvcLogged = svc;
@@ -3109,6 +3620,8 @@ public:
                 if (tunNow() - batchStart > std::chrono::milliseconds(50)) break;
                 if (!cli.receive_packet(&pkt, i == 0 ? 2 : 1)) break;
                 if (pkt.size() >= 20) {
+                    tunDiagPacket(pkt);
+                    sawAnyPacket = true;
                     stack.input(pkt.data(), (int)pkt.size());
                     ++packetsIn;
                 }
@@ -3158,16 +3671,29 @@ public:
         g_tun.pktOut.store(packetsOut, std::memory_order_relaxed);
         if (!stopOk) {
             tunEmergencyRestore();
-            tunStateError(lostReason.isEmpty()
-                              ? "служба не подтвердила остановку: " +
-                                    QString::fromStdWString(serr)
-                              : lostReason + " (остановка службы не подтверждена)");
-            return;
+            if (stopFlag_.load()) {
+                if (g_tunForcedError.load()) {
+                    tunStateError(kTunWatchdogError);
+                } else {
+                    tunStateOff();
+                    logm("TUN-режим выключен, сеть возвращена службой.");
+                }
+                return TunAttemptOutcome::kStopped;
+            }
+            if (failText) {
+                *failText = lostReason.isEmpty()
+                                ? "служба не подтвердила остановку: " +
+                                      QString::fromStdWString(serr)
+                                : lostReason +
+                                      " (остановка службы не подтверждена)";
+            }
+            return TunAttemptOutcome::kFailedRetry;
         }
         {
             lazeyka_tun::Status st;
             if (lazeyka_tun::QueryStatus(&st))
-                logm("TUN: служба вернула сеть, состояние — " + QString::fromStdWString(st.service_state_text) + ".");
+                logm("TUN: служба вернула сеть, состояние — " +
+                     QString::fromStdWString(st.service_state_text) + ".");
         }
         if (stopFlag_.load()) {
             if (g_tunForcedError.load()) {
@@ -3179,14 +3705,27 @@ public:
                 tunStateOff();
                 logm("TUN-режим выключен, сеть возвращена службой.");
             }
-        } else if (g_tunForcedError.load()) {
-            tunStateError(kTunWatchdogError);
-        } else {
-            tunStateError(lostReason.isEmpty() ? QString("связь со службой потеряна") : lostReason);
+            return TunAttemptOutcome::kStopped;
         }
+        if (g_tunForcedError.load()) {
+            tunStateError(kTunWatchdogError);
+            return TunAttemptOutcome::kStopped;
+        }
+        if (failText)
+            *failText = lostReason.isEmpty() ? QString("связь со службой потеряна")
+                                             : lostReason;
+        // Повтор после «адаптер ничего не прислал» и потери цепочки имеет
+        // смысл: новая сессия создаёт адаптер заново. Остальные обрывы —
+        // финальная ошибка.
+        const bool retryable =
+            lostReason.contains("не пришло ни одного пакета") ||
+            lostReason.contains("ни один не дошёл до цепочки") ||
+            lostReason.contains("общее соединение") ||
+            lostReason.contains("не подтвердила остановку");
+        return retryable ? TunAttemptOutcome::kFailedRetry
+                         : TunAttemptOutcome::kFailedFinal;
     }
 
-private:
     std::vector<TunServerHint> hints_;
     std::atomic<bool> stopFlag_{false};
 };
@@ -6373,6 +6912,8 @@ public:
         g_tun.beatMs.store(0, std::memory_order_relaxed);
         g_tun.cbId.store(-1, std::memory_order_relaxed);
         g_tun.pool.store(0, std::memory_order_relaxed);
+        tunResetCallbackCounters();
+        tunResetPacketDiag();
         connect(th, &QThread::finished, this, [this, th] {
             if (g_tunThread == th) g_tunThread = nullptr;
             th->deleteLater();

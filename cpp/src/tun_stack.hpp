@@ -60,6 +60,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace lazeyka_tun {
 
@@ -176,6 +177,9 @@ public:
     void shutdown();
 
     // Счётчики для логов/диагностики. Снимок под мьютексом.
+    // Часть счётчиков нужна, чтобы по журналу отличить «пакеты не доходят»
+    // от «доходят, но стек их выбрасывает» и от «стек обработал, но колбэк
+    // цепочки не вызвался» (см. selfTest()).
     struct Stats {
         uint64_t packets_in = 0;       // принято пакетов из TUN
         uint64_t packets_out = 0;      // отдано пакетов в TUN
@@ -185,8 +189,49 @@ public:
         uint64_t icmp_ttl_exceeded = 0;  // ответов-заглушек time-exceeded
         uint32_t tcp_flows = 0;        // активно TCP-соединений
         uint32_t udp_flows = 0;        // активно UDP-потоков
+
+        // ---- диагностика входа -------------------------------------------
+        uint64_t ipv4_in = 0;          // IPv4-пакетов на входе
+        uint64_t ipv6_in = 0;          // IPv6-пакетов (стек их не умеет)
+        uint64_t dropped_bad = 0;      // обрезанные/битые/неизвестная версия
+        uint64_t proto_tcp = 0;        // IPv4 TCP на входе
+        uint64_t proto_udp = 0;        // IPv4 UDP на входе
+        uint64_t proto_icmp = 0;       // IPv4 ICMP на входе
+        uint64_t proto_other = 0;      // прочие IPv4-протоколы
+        uint64_t icmp_echo_requests = 0;  // входящих ICMP echo-запросов
+
+        // ---- счётчики колбэков цепочки ----------------------------------
+        // Сколько раз стек позвал колбэк и сколько вызовов завершились
+        // успешно. Если *_ok заметно меньше вызовов — виновата цепочка.
+        uint64_t cb_dns = 0;
+        uint64_t cb_dns_ok = 0;
+        uint64_t cb_open_tcp = 0;
+        uint64_t cb_open_tcp_ok = 0;
+        uint64_t cb_open_udp = 0;
+        uint64_t cb_open_udp_ok = 0;
+
+        uint64_t selftest_in = 0;      // синтетических пакетов selfTest()
     };
     Stats stats() const;
+
+    // Итог встроенной самодиагностики (см. selfTest()).
+    struct SelfTestReport {
+        bool dns = false;    // UDP DNS через цепочку: resolveDns + ответ в output()
+        bool tcp = false;    // TCP SYN/ACK → openTcp вызван и открыл поток
+        bool icmp = false;   // локальный ICMP echo-reply в output()
+        bool ok = false;     // все три проверки пройдены
+        int dns_ms = 0;
+        int tcp_ms = 0;
+        int icmp_ms = 0;
+        std::string detail;  // по-русски: что не прошло и почему
+    };
+
+    // Встроенная самодиагностика стека и колбэков после init(): подаёт в
+    // input() синтетические пакеты и проверяет, что колбэки цепочки
+    // вызываются, а ответы возвращаются в output(). Вызывать сразу после
+    // init(), пока рабочий цикл не начал читать/писать из других потоков.
+    // Пакеты теста считаются отдельно (stats().selftest_in).
+    SelfTestReport selfTest();
 
 private:
     struct Impl;

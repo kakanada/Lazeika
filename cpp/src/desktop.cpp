@@ -1992,7 +1992,7 @@ bool maskJsonIntlFile(const BrowserProfileFile& file, QJsonArray& entries,
 
 // Выставить язык Chromium-браузеров (Local State + профили) и блок user.js у
 // Firefox. Перед первой правкой исходные файлы сохраняются целиком.
-bool applyMaskedBrowsers(const QString& tag) {
+bool applyMaskedBrowsers(const QString& tag, bool onlyIdle = false) {
     const QString selected = browserSelectedLanguages(tag);
     const QString accept = browserAcceptLanguages(tag);
     QJsonObject backup;
@@ -2001,7 +2001,7 @@ bool applyMaskedBrowsers(const QString& tag) {
     const QSet<QString> running = runningBrowserExes();
     QSet<QString> warned;
     auto warnRunning = [&](const QString& exe, const QString& label) {
-        if (!running.contains(exe) || warned.contains(exe)) return;
+        if (onlyIdle || !running.contains(exe) || warned.contains(exe)) return;
         warned.insert(exe);
         maskLog(QString("Маскировка: %1 запущен — закройте его, чтобы язык применился.").arg(label));
     };
@@ -2009,11 +2009,13 @@ bool applyMaskedBrowsers(const QString& tag) {
     // Local State: язык интерфейса и Intl-локаль Chromium.
     for (const BrowserProfileFile& file : chromiumLocalStateFiles()) {
         warnRunning(file.exe, file.label);
+        if (onlyIdle && running.contains(file.exe)) continue;
         if (maskJsonIntlFile(file, files, [&](QJsonObject& intl) { intl["app_locale"] = tag; })) changed++;
     }
     // Профили: Accept-Language и navigator.languages.
     for (const BrowserProfileFile& file : chromiumProfileFiles()) {
         warnRunning(file.exe, file.label);
+        if (onlyIdle && running.contains(file.exe)) continue;
         bool touched = maskJsonIntlFile(file, files, [&](QJsonObject& intl) {
             intl["selected_languages"] = selected;
             if (intl.contains("accept_languages")) intl["accept_languages"] = accept;
@@ -2024,8 +2026,10 @@ bool applyMaskedBrowsers(const QString& tag) {
     }
     const QStringList ffProfiles = firefoxUserJsFiles();
     if (!ffProfiles.isEmpty()) warnRunning("firefox.exe", "Firefox");
+    const bool ffIdle = !running.contains("firefox.exe");
     const QString block = firefoxMaskBlock(tag);
     for (const QString& jsPath : ffProfiles) {
+        if (onlyIdle && !ffIdle) continue;
         QFile in(jsPath);
         QString content;
         if (in.open(QIODevice::ReadOnly)) {
@@ -2506,27 +2510,33 @@ QString maskProfileTag() {
 // не трогаем (они всё равно будут перезаписаны), а как только закрылись —
 // возвращаем маскировку, чтобы следующее открытие было с языком сервера.
 void maskBrowserTick() {
+    static QSet<QString> lastRunning;
     if (!S) return;
     bool enabled = false;
     { std::lock_guard<std::mutex> g(S->mu); enabled = S->enabled; }
     if (!enabled) {
+        lastRunning.clear();
         gMaskBrowserDirty = true;
         gMaskBrowserWasRunning = false;
         return;
     }
     const QString tag = maskProfileTag();
-    if (tag.isEmpty()) return;
-    if (!runningBrowserExes().isEmpty()) {
-        gMaskBrowserWasRunning = true;
+    if (tag.isEmpty()) {
+        lastRunning.clear();
         return;
     }
-    if (!gMaskBrowserDirty.load() && !gMaskBrowserWasRunning.load()) return;
-    const bool sawRunning = gMaskBrowserWasRunning.exchange(false);
+    const QSet<QString> running = runningBrowserExes();
+    const bool justChanged = (running != lastRunning);
+    lastRunning = running;
+    gMaskBrowserWasRunning = !running.isEmpty();
+    if (!justChanged && !gMaskBrowserDirty.load()) return;
     gMaskBrowserDirty = false;
-    if (maskBrowserFilesApplied(tag)) return;
-    if (applyMaskedBrowsers(tag))
-        maskLog(sawRunning ? "Маскировка: браузер закрыт, язык применён заново. Откройте его снова."
-                           : "Маскировка: язык браузеров применён.");
+    // Применяем только к браузерам, которых сейчас нет в памяти: открытый
+    // браузер держит язык в памяти и перезапишет файлы при выходе. Так
+    // закрыли именно Yandex — его файлы получат маскировку, даже если
+    // Firefox ещё открыт, и наоборот.
+    if (applyMaskedBrowsers(tag, true))
+        maskLog("Маскировка: браузер закрыт, язык снова применён. Откройте его заново.");
 }
 
 void syncRegionTime(bool connected) {

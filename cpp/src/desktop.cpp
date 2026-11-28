@@ -197,6 +197,10 @@ struct ChainCfg {
         QString live_ip, live_for;
         std::vector<Choice> choices;
         int pick = 0;
+        // Последний выбор, на котором ротация не удалась: его пропускаем,
+        // пока не истечёт срок (потом снова пробуем — узел мог ожить).
+        int bad_pick = -1;
+        std::chrono::steady_clock::time_point bad_until{};
         void sync() {
             if (choices.empty() && !server_id.isEmpty()) choices.push_back({server_id, domain, slot});
             if (choices.empty()) return;
@@ -212,10 +216,19 @@ struct ChainCfg {
             pick = (pick + 1) % (int)choices.size();
             server_id = choices[pick].server_id;
             domain = choices[pick].domain;
+            // Слот обязателен для поиска сервера в списке: без него следующий
+            // выбор не находится и ротация падает с «Сервер звена не добавлен».
+            slot = choices[pick].slot;
         }
     };
     std::vector<Hop> hops;
     std::chrono::steady_clock::time_point last_advance{};
+    // Тайминг переобъявления: когда объявляли последний раз, когда можно
+    // пробовать снова (backoff после неудач) и сколько неудач подряд.
+    // В config.json не пишется, живёт до перезапуска.
+    std::chrono::steady_clock::time_point last_announce{};
+    std::chrono::steady_clock::time_point next_try{};
+    int fail_streak = 0;
     bool ready = false;
     bool degraded = false;
     int force_gen = 0;
@@ -287,7 +300,6 @@ struct State {
     bool insecure = true;
     bool api_touch = false;
     bool announce_now = false;
-    bool fast_retry = false;
     bool enabled = false;
     QString status = "Выключено";
     QStringList log;
@@ -701,15 +713,26 @@ QString host_ip(const QString& host) {
 // --- Общее соединение версии 2 (одно на цепочку) ---------------------------
 // Ключ пула — идентификатор цепочки плюс первый узел: ротация, новый chain_id
 // или смена первого узла дают новый ключ, и announce_chain поднимает новый
-// TLS/HTTP2, закрывая прежний. Потоки прокси берут пул отсюда, поэтому
-// объявление и данные не плодят по соединению на каждый поток.
+// TLS/HTTP2. Потоки прокси берут пул отсюда, поэтому объявление и данные не
+// плодят по соединению на каждый поток.
 struct MuxRegistry {
     std::mutex mu;
     struct Entry {
         std::shared_ptr<mpx::H2Mux> mux;
         QString key;
     };
+    // Пул прежней цепочки после смены. Не рвём его сразу: потоки, начатые до
+    // ротации, должны дожить до конца, иначе каждый переход рвёт загрузки.
+    // Закрываем, когда потоков не осталось (с небольшим запасом) или когда
+    // истекает срок жизни прежней цепочки на узле (150 с).
+    struct Retired {
+        int uid = 0;
+        std::shared_ptr<mpx::H2Mux> mux;
+        std::chrono::steady_clock::time_point born{};
+        std::chrono::steady_clock::time_point until{};
+    };
     std::map<int, Entry> byUid;
+    std::vector<Retired> retired;
 };
 MuxRegistry g_mux;
 
@@ -728,10 +751,10 @@ std::shared_ptr<mpx::H2Mux> muxGet(int uid, const QString& key) {
     return it->second.mux;
 }
 
-// Поставить новый пул вместо прежнего. Прежний закрываем: его потоки должны
-// оборваться, это ожидаемая плата за смену цепочки.
+// Поставить новый пул вместо прежнего. Живой прежний не закрываем сразу —
+// уводим в отставку, чтобы уже открытые потоки не оборвались на ровном месте.
 void muxInstall(int uid, const QString& key, const std::shared_ptr<mpx::H2Mux>& mux) {
-    std::shared_ptr<mpx::H2Mux> old;
+    std::shared_ptr<mpx::H2Mux> dead;
     {
         std::lock_guard<std::mutex> g(g_mux.mu);
         auto it = g_mux.byUid.find(uid);
@@ -740,11 +763,38 @@ void muxInstall(int uid, const QString& key, const std::shared_ptr<mpx::H2Mux>& 
                 it->second.key = key;
                 return;
             }
-            old = it->second.mux;
+            std::shared_ptr<mpx::H2Mux> old = it->second.mux;
+            if (old->alive()) {
+                MuxRegistry::Retired r;
+                r.uid = uid;
+                r.mux = old;
+                r.born = std::chrono::steady_clock::now();
+                r.until = r.born + std::chrono::seconds(150);
+                g_mux.retired.push_back(r);
+            } else {
+                dead = old;
+            }
         }
         g_mux.byUid[uid] = {mux, key};
     }
-    if (old) old->close();
+    if (dead) dead->close();
+}
+
+// Закрыть отставные пулы, у которых кончились потоки или срок.
+void muxPruneRetired() {
+    std::vector<std::shared_ptr<mpx::H2Mux>> closeNow;
+    {
+        std::lock_guard<std::mutex> g(g_mux.mu);
+        auto now = std::chrono::steady_clock::now();
+        std::vector<MuxRegistry::Retired> keep;
+        for (const auto& r : g_mux.retired) {
+            bool emptyLongEnough = now - r.born >= std::chrono::seconds(10) && r.mux->streamCount() == 0;
+            if (now >= r.until || emptyLongEnough) closeNow.push_back(r.mux);
+            else keep.push_back(r);
+        }
+        g_mux.retired.swap(keep);
+    }
+    for (auto& m : closeNow) m->close();
 }
 
 // Закрыть конкретное соединение, только если оно лежит в реестре под этим uid.
@@ -776,11 +826,59 @@ void muxPrune(const std::vector<int>& keep) {
             old.push_back(it->second.mux);
             it = g_mux.byUid.erase(it);
         }
+        for (auto it = g_mux.retired.begin(); it != g_mux.retired.end();) {
+            if (std::find(keep.begin(), keep.end(), it->uid) != keep.end()) {
+                ++it;
+                continue;
+            }
+            old.push_back(it->mux);
+            it = g_mux.retired.erase(it);
+        }
     }
     for (auto& m : old) m->close();
 }
 
 void muxCloseAll() { muxPrune({}); }
+
+// Разбудить объявление: интервалы всех цепочек считаем истёкшими. Нужно после
+// смены сети, включения и правки настроек — это редкие события, не шторм.
+void announceSoon() {
+    {
+        std::lock_guard<std::mutex> g(S->mu);
+        for (auto& c : S->chains) {
+            c.last_announce = {};
+            c.next_try = {};
+        }
+        S->announce_now = true;
+    }
+}
+
+// Попросить переобъявить конкретную цепочку, но не чаще раза в секунду.
+// Вызывается потоками прокси, когда общий пул пропал: без этого каждый поток
+// дёргал объявление и получался шторм.
+void chainNeedsReannounce(int uid, const std::array<uint8_t, 16>& chain) {
+    bool wake = false;
+    {
+        std::lock_guard<std::mutex> g(S->mu);
+        auto now = std::chrono::steady_clock::now();
+        for (auto& c : S->chains) {
+            if (c.uid != uid) continue;
+            // Поток мог начаться до ротации: если цепочка уже другая, его
+            // проблема не повод переобъявлять новую.
+            if (std::memcmp(c.live.data(), chain.data(), 16) != 0) break;
+            if (c.next_try.time_since_epoch().count() == 0 || c.next_try <= now) {
+                c.next_try = now + std::chrono::milliseconds(1000);
+                wake = true;
+            }
+            if (c.last_announce.time_since_epoch().count() != 0) {
+                c.last_announce = {};
+                wake = true;
+            }
+            break;
+        }
+        if (wake) S->announce_now = true;
+    }
+}
 
 void publish_hop_ips(std::vector<ChainCfg>& chains, const std::vector<ServerInfo>& servers) {
     auto connectIpFor = [&](const ChainCfg::Hop& h) {
@@ -825,10 +923,14 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
     if (c.ready && multi && c.last_advance.time_since_epoch().count() != 0)
         due = now - c.last_advance >= std::chrono::seconds(reannounce_sec < 5 ? 5 : reannounce_sec);
     if (due) {
+        auto nowPick = std::chrono::steady_clock::now();
         for (auto& h : c.hops) {
             int before = h.pick;
             QString beforeDom = h.domain;
             h.advance();
+            // Выбор, на котором недавно обожглись, пропускаем: иначе при
+            // одном недоступном узле ротация вечно бьётся в него же.
+            if (h.choices.size() > 1 && h.pick == h.bad_pick && nowPick < h.bad_until) h.advance();
             if (h.pick != before)
                 logm(QString("«%1»: сервер %2 сменился на %3. Следующая смена через %4 с.").arg(c.name, beforeDom, h.domain).arg(reannounce_sec));
         }
@@ -843,6 +945,48 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
     mpx::Bytes old_session = c.session;
     bool old_ready = c.ready;
     bool old_ok = c.live_ok;
+    int old_proto = c.proto;
+    // Неудача объявления: вернуть прежний рабочий путь и назначить паузу.
+    // Пока новая цепочка не проверена, трафик идёт по прежней, а старый пул
+    // не трогаем — иначе каждый неудачный переход рвёт соединения.
+    auto fail = [&](const QString& why) {
+        if (rotate) {
+            c.live = old_live;
+            c.id_hex = old_hex;
+            c.sig = old_sig;
+            c.live_ok = old_ok;
+            c.session = old_session;
+            c.ready = old_ready;
+            c.proto = old_proto;
+        }
+        for (size_t i = 0; i < old_picks.size() && i < c.hops.size(); i++) {
+            int failedPick = c.hops[i].pick;
+            c.hops[i].pick = old_picks[i];
+            c.hops[i].sync();
+            // Запоминаем неудачный выбор ротации и минуту-пять его не трогаем.
+            if (failedPick != c.hops[i].pick && c.hops[i].choices.size() > 1) {
+                c.hops[i].bad_pick = failedPick;
+                c.hops[i].bad_until = std::chrono::steady_clock::now() + std::chrono::seconds(300);
+            }
+            if (!old_ready && c.hops[i].choices.size() > 1) {
+                c.hops[i].advance();
+                if (c.hops[i].pick == failedPick && c.hops[i].choices.size() > 1) c.hops[i].advance();
+                logm(QString("«%1»: не удалось подключиться, выбран сервер %2.").arg(c.name, c.hops[i].domain));
+            }
+        }
+        auto now2 = std::chrono::steady_clock::now();
+        c.last_announce = now2;
+        // Backoff 5 → 15 → 60 с после каждой неудачи. У готовой цепочки это
+        // лишь ограничивает ранние повторы: следующее плановое объявление всё
+        // равно не раньше reannounce, а узел зря не дёргаем.
+        static const int kBackoffSec[] = {5, 15, 60};
+        if (c.fail_streak < 3) c.fail_streak++;
+        c.next_try = now2 + std::chrono::seconds(kBackoffSec[c.fail_streak - 1]);
+        markPhase(c, old_ready ? Face::Stale : Face::Off, old_ready ? "меняет цепочку" : "ошибка подключения");
+        c.status = old_ready ? "держу прежнюю: " + why : why;
+        logm(QString("«%1» не подключилась: %2").arg(c.name, why));
+        return false;
+    };
     if (rotate) {
         c.sig = QString::fromStdString(sig);
         set_id(c, true);
@@ -861,12 +1005,12 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
             srv = &s;
             break;
         }
-        if (!srv) { markPhase(c, old_ready ? Face::Stale : Face::Off, old_ready ? "меняет цепочку" : "ошибка подключения"); c.status = "Сервер звена не добавлен"; return false; }
+        if (!srv) return fail("Сервер звена не добавлен");
         uint8_t sec[32];
-        if (!mpx::decode_key(srv->key.toStdString(), sec)) { markPhase(c, old_ready ? Face::Stale : Face::Off, old_ready ? "меняет цепочку" : "ошибка подключения"); c.status = "Ключ сервера не подошёл"; return false; }
+        if (!mpx::decode_key(srv->key.toStdString(), sec)) return fail("Ключ сервера не подошёл");
         QString domain = hop.domain;
         if (domain.isEmpty() && !srv->domains.isEmpty()) domain = srv->domains.first();
-        if (domain.isEmpty()) { markPhase(c, old_ready ? Face::Stale : Face::Off, old_ready ? "меняет цепочку" : "ошибка подключения"); c.status = "Не выбран адрес сервера"; return false; }
+        if (domain.isEmpty()) return fail("Не выбран адрес сервера");
         if (index == 0) {
             first = *srv;
             first_domain = domain;
@@ -927,37 +1071,14 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
     mpx::Bytes req;
     mpx::append_frame(req, f);
     pad_random(req, c.live, face);
-    auto fail = [&](const QString& why) {
-        if (rotate) {
-            c.live = old_live;
-            c.id_hex = old_hex;
-            c.sig = old_sig;
-            c.live_ok = old_ok;
-            c.session = old_session;
-            c.ready = old_ready;
-        }
-        for (size_t i = 0; i < old_picks.size() && i < c.hops.size(); i++) {
-            c.hops[i].pick = old_picks[i];
-            c.hops[i].sync();
-            if (!old_ready && c.hops[i].choices.size() > 1) {
-                c.hops[i].advance();
-                logm(QString("«%1»: не удалось подключиться, выбран сервер %2.").arg(c.name, c.hops[i].domain));
-            }
-        }
-        markPhase(c, old_ready ? Face::Stale : Face::Off, old_ready ? "меняет цепочку" : "ошибка подключения");
-        c.status = old_ready ? "держу прежнюю: " + why : why;
-        logm(QString("«%1» не подключилась: %2").arg(c.name, why));
-        {
-            std::lock_guard<std::mutex> g(S->mu);
-            S->fast_retry = true;
-        }
-        return false;
-    };
     // --- транспорт --------------------------------------------------------
     // v2: объявление и данные — потоки одного общего соединения цепочки.
     // v1 (сервер 0.4.x, ack без v/mux): прежний одиночный POST на соединение.
     QString mux_key = muxKeyFor(c.live, first, first_domain);
     std::shared_ptr<mpx::H2Mux> pool;
+    // Штатное переобъявление идёт по уже открытому соединению, а не поднимает
+    // новое: иначе каждое объявление рвало живые потоки и провоцировало шторм.
+    if (c.proto == 2) pool = muxGet(c.uid, mux_key);
     bool usedPool = false;
     std::string why;
     QString firstPeerIp;
@@ -984,7 +1105,22 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
         return true;
     };
 
-    auto dropPool = [&]() {
+    auto dropLocalPool = [&]() {
+        if (!pool) return;
+        // Зарегистрированный пул не рвём из-за неудачного объявления: им ещё
+        // пользуются потоки. Закроем его ниже, только если сервер окажется v1.
+        bool registered = false;
+        {
+            std::lock_guard<std::mutex> g(g_mux.mu);
+            auto it = g_mux.byUid.find(c.uid);
+            if (it != g_mux.byUid.end() && it->second.mux == pool) registered = true;
+        }
+        if (registered) return;
+        pool->close();
+        pool.reset();
+    };
+
+    auto dropPoolForced = [&]() {
         if (!pool) return;
         muxDropIf(c.uid, pool);
         pool->close();
@@ -1041,7 +1177,7 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
     if (c.proto == 2) {
         announced = announceOverPool(ackf);
         usedPool = announced;
-        if (!announced) dropPool();
+        if (!announced) dropLocalPool();
     }
     if (!announced) {
         if (!announceOverPost(ackf))
@@ -1065,12 +1201,13 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
             bool ok2 = false;
             mpx::J a2 = mpx::J::parse(std::string(poolAck.payload.begin(), poolAck.payload.end()), &ok2);
             if (ok2 && a2.str("error").empty()) c.proto = 2;
-            else { dropPool(); c.proto = 1; }
-        } else { dropPool(); c.proto = 1; }
+            else { dropLocalPool(); c.proto = 1; }
+        } else { dropLocalPool(); c.proto = 1; }
     } else if (muxAck && usedPool) {
         c.proto = 2;
     } else {
-        if (usedPool) dropPool();
+        // Сервер не подтвердил v2 — общее соединение не нужно.
+        dropPoolForced();
         c.proto = 1;
     }
 
@@ -1087,22 +1224,28 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
     logm(QString("«%1» объявлена через %2%3.").arg(c.name, first_domain,
                                                    c.proto == 2 ? " (общее соединение)" : QString()));
     if (rotate) {
+        // Проба новой цепочки: открываем поток, шлём kControl и убеждаемся, что
+        // обмен не развалился. Если не вышло — прежний рабочий путь остаётся,
+        // ротация считается неудачной и уходит в backoff.
         bool probeOk = false;
         bool started = false;
+        QByteArray meta = QString("{\"proto\":\"tcp\",\"target\":\"example.com:443\"}").toUtf8();
+        auto sendControl = [&](const std::function<bool(const mpx::Bytes&)>& send) -> bool {
+            mpx::Bytes ct = mpx::seal(k, c.live.data(), 16, (const uint8_t*)meta.data(), meta.size());
+            mpx::Frame cf;
+            cf.type = mpx::kControl;
+            cf.chain = c.live;
+            cf.payload = ct;
+            mpx::Bytes enc;
+            mpx::append_frame(enc, cf);
+            return send(enc);
+        };
         if (c.proto == 2 && pool && pool->alive()) {
             // Проба — отдельным потоком того же общего соединения.
             int32_t sid = pool->openStream("/api/v1/sync", "application/json");
             if (sid >= 0) {
                 started = true;
-                QByteArray meta = QString("{\"proto\":\"tcp\",\"target\":\"example.com:443\"}").toUtf8();
-                mpx::Bytes ct = mpx::seal(k, c.live.data(), 16, (const uint8_t*)meta.data(), meta.size());
-                mpx::Frame cf;
-                cf.type = mpx::kControl;
-                cf.chain = c.live;
-                cf.payload = ct;
-                mpx::Bytes enc;
-                mpx::append_frame(enc, cf);
-                probeOk = pool->writeStream(sid, enc.data(), enc.size());
+                probeOk = sendControl([&](const mpx::Bytes& enc) { return pool->writeStream(sid, enc.data(), enc.size()); });
                 if (probeOk) {
                     uint8_t pbuf[512];
                     int pn = pool->readStream(sid, pbuf, sizeof(pbuf), 1500);
@@ -1116,18 +1259,12 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
             started = dialServer(probePipe, first, first_domain, insecure) &&
                       probe.open(first_domain.toStdString(), "/api/v1/sync", "application/json");
             if (started) {
-                QByteArray meta = QString("{\"proto\":\"tcp\",\"target\":\"example.com:443\"}").toUtf8();
-                mpx::Bytes ct = mpx::seal(k, c.live.data(), 16, (const uint8_t*)meta.data(), meta.size());
-                mpx::Frame cf;
-                cf.type = mpx::kControl;
-                cf.chain = c.live;
-                cf.payload = ct;
-                mpx::Bytes enc;
-                mpx::append_frame(enc, cf);
-                probeOk = probe.write(enc.data(), enc.size());
-                uint8_t pbuf[512];
-                int pn = probe.read_some(pbuf, sizeof(pbuf), 1500);
-                if (pn < 0) probeOk = false;
+                probeOk = sendControl([&](const mpx::Bytes& enc) { return probe.write(enc.data(), enc.size()); });
+                if (probeOk) {
+                    uint8_t pbuf[512];
+                    int pn = probe.read_some(pbuf, sizeof(pbuf), 1500);
+                    if (pn < 0) probeOk = false;
+                }
             }
         }
         if (started) logm(QString("Проверка «%1» %2.").arg(c.name, probeOk ? "прошла" : "не прошла"));
@@ -1153,10 +1290,20 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
             c.hops[hi].live_for = c.hops[hi].domain;
         }
     }
-    // Пул ставим только после успешной проверки: прежний закроется, его
-    // потоки оборвутся — это ожидаемая плата за смену цепочки.
+    // Пул ставим только после успешной проверки: прежний уходит в отставку,
+    // его начатые потоки доживают, новые идут уже в новый пул.
     if (c.proto == 2 && pool && pool->alive()) muxInstall(c.uid, mux_key, pool);
+    else if (pool) dropPoolForced();
+    // Ротация удалась — снимаем пометку о прошлом неудачном выборе.
+    if (rotate)
+        for (auto& h : c.hops) {
+            h.bad_pick = -1;
+            h.bad_until = {};
+        }
     c.ready = true;
+    c.fail_streak = 0;
+    c.next_try = {};
+    c.last_announce = std::chrono::steady_clock::now();
     if (c.last_advance.time_since_epoch().count() == 0) c.last_advance = std::chrono::steady_clock::now();
     c.applied_gen = c.force_gen;
     markPhase(c, Face::Live, "работает");
@@ -1194,10 +1341,24 @@ void announce_all() {
         S->status = "Соберите цепочку";
         return;
     }
-    bool stuck = false;
+    auto now = std::chrono::steady_clock::now();
     for (auto& c : chains) {
-        if (!c.enabled) continue;
-        if (!c.ready || c.force_gen != c.applied_gen) {
+        if (!c.enabled || c.hops.empty()) continue;
+        bool needRotate = !c.ready || c.force_gen != c.applied_gen;
+        // Пора объявлять? Готовую цепочку — раз в reannounce, неготовую —
+        // когда истёк backoff после прошлой неудачи. Это и убирает шторм:
+        // каждая цепочка объявляется не чаще своего срока.
+        std::chrono::steady_clock::time_point due;
+        if (needRotate) {
+            due = c.next_try.time_since_epoch().count() != 0 ? c.next_try : now;
+        } else {
+            due = c.last_announce.time_since_epoch().count() != 0
+                      ? c.last_announce + std::chrono::seconds(every)
+                      : now;
+            if (c.next_try > due) due = c.next_try;
+        }
+        if (now < due) continue;
+        if (needRotate) {
             std::lock_guard<std::mutex> g(S->mu);
             for (auto& dst : S->chains)
                 if (dst.uid == c.uid) {
@@ -1210,12 +1371,11 @@ void announce_all() {
                     }
                 }
         }
-        if (!announce_chain(c, servers, peer, insecure, bypass, every)) stuck = true;
+        announce_chain(c, servers, peer, insecure, bypass, every);
     }
     std::vector<std::shared_ptr<mpx::H2Mux>> staleMux;
     {
         std::lock_guard<std::mutex> g(S->mu);
-        S->fast_retry = stuck;
         bool any = false, bad = false, deg = false;
         std::vector<int> keep;
         for (auto& src : chains) {
@@ -1235,6 +1395,9 @@ void announce_all() {
                 dst.face_since = src.face_since;
                 dst.applied_gen = src.applied_gen;
                 dst.last_advance = src.last_advance;
+                dst.last_announce = src.last_announce;
+                dst.next_try = src.next_try;
+                dst.fail_streak = src.fail_streak;
                 dst.proto = src.proto;
                 if (dst.force_gen < src.force_gen) dst.force_gen = src.force_gen;
                 dst.status = src.status;
@@ -1257,10 +1420,45 @@ void announce_all() {
             staleMux.push_back(it->second.mux);
             it = g_mux.byUid.erase(it);
         }
+        for (auto it = g_mux.retired.begin(); it != g_mux.retired.end();) {
+            if (std::find(keep.begin(), keep.end(), it->uid) != keep.end()) {
+                ++it;
+                continue;
+            }
+            staleMux.push_back(it->mux);
+            it = g_mux.retired.erase(it);
+        }
     }
     // Закрываем вне S->mu: close() ждёт поток-насос, а он не должен упираться
     // в блокировки состояния приложения.
     for (auto& m : staleMux) m->close();
+    muxPruneRetired();
+}
+
+// Через сколько миллисекунд снова запускать объявление: ближайший срок по
+// цепочкам (интервал переобъявления, backoff после неудачи или «пора впервые»).
+int announceWaitMs(const State& s) {
+    auto now = std::chrono::steady_clock::now();
+    if (!s.enabled) return 60000;
+    int best = 60000;
+    for (const auto& c : s.chains) {
+        if (!c.enabled || c.hops.empty()) continue;
+        std::chrono::steady_clock::time_point due;
+        bool needRotate = !c.ready || c.force_gen != c.applied_gen;
+        if (needRotate) {
+            due = c.next_try.time_since_epoch().count() != 0 ? c.next_try : now;
+        } else {
+            due = c.last_announce.time_since_epoch().count() != 0
+                      ? c.last_announce + std::chrono::seconds(s.reannounce)
+                      : now;
+            if (c.next_try > due) due = c.next_try;
+        }
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(due - now).count();
+        if (ms < best) best = (int)ms;
+    }
+    if (best < 0) best = 0;
+    if (best > 60000) best = 60000;
+    return best;
 }
 
 class AnnThread : public QThread {
@@ -1271,21 +1469,24 @@ class AnnThread : public QThread {
                 S->announce_now = false;
             }
             announce_all();
-            int wait = 60;
+            muxPruneRetired();
+            int waitMs = 60000;
             {
                 std::lock_guard<std::mutex> g(S->mu);
-                wait = S->reannounce;
-                bool pending = S->fast_retry;
-                if (!pending)
-                    for (const auto& c : S->chains)
-                        if (c.enabled && !c.hops.empty() && (!c.ready || c.force_gen != c.applied_gen)) pending = true;
-                if (pending) wait = 3;
+                waitMs = announceWaitMs(*S);
             }
-            if (wait < 3) wait = 3;
-            for (int i = 0; i < wait * 10 && !isInterruptionRequested(); i++) {
+            if (waitMs < 200) waitMs = 200;
+            int slept = 0;
+            while (slept < waitMs && !isInterruptionRequested()) {
                 QThread::msleep(100);
-                std::lock_guard<std::mutex> g(S->mu);
-                if (S->announce_now) break;
+                slept += 100;
+                bool wake = false;
+                {
+                    std::lock_guard<std::mutex> g(S->mu);
+                    wake = S->announce_now;
+                }
+                if (wake) break;
+                if (slept % 5000 == 0) muxPruneRetired();
             }
         }
     }
@@ -1494,11 +1695,9 @@ void noteNetworkChange() {
     if (dns)
         if (auto flush = reinterpret_cast<Flush>(GetProcAddress(dns, "DnsFlushResolverCache"))) flush();
 #endif
-    {
-        std::lock_guard<std::mutex> g(S->mu);
-        S->announce_now = true;
-        S->fast_retry = true;
-    }
+    // Смена сети — редкое событие: сразу переобъявляем, но по общим правилам
+    // (интервалы и backoff цепочек сохраняются).
+    announceSoon();
     logm("Сеть изменилась, восстанавливаю соединения.");
 }
 
@@ -3152,7 +3351,20 @@ public:
         }
         if (method == "POST" && route == "/v1/connect") {
             bool on = !QString::fromUtf8(body).contains("false");
-            { std::lock_guard<std::mutex> g(S->mu); S->enabled = on; S->announce_now = on; if (on) S->fast_retry = true; if (!on) S->status = "Выключено"; }
+            {
+                std::lock_guard<std::mutex> g(S->mu);
+                S->enabled = on;
+                S->announce_now = on;
+                if (on) {
+                    // Включение — повод объявить сразу, не дожидаясь интервала.
+                    for (auto& c : S->chains) {
+                        c.last_announce = {};
+                        c.next_try = {};
+                    }
+                } else {
+                    S->status = "Выключено";
+                }
+            }
 #ifdef _WIN32
             bool captured = true;
             if (on) {
@@ -3244,7 +3456,7 @@ std::atomic<uint64_t> trafficDown{0};
 // объявить заново.
 int runMuxFlow(QTcpSocket* local, const std::shared_ptr<mpx::H2Mux>& pool,
                const std::array<uint8_t, 16>& chain, const mpx::Bytes& sess,
-               const QString& target, const QByteArray& pending) {
+               const QString& target, const QByteArray& pending, int uid) {
     int32_t sid = pool->openStream("/api/v1/sync", "application/json");
     if (sid < 0) return 0;
     uint8_t key[32];
@@ -3316,9 +3528,9 @@ int runMuxFlow(QTcpSocket* local, const std::shared_ptr<mpx::H2Mux>& pool,
     }
     pool->closeStream(sid);
     if (result == -1) {
-        std::lock_guard<std::mutex> g(S->mu);
-        S->fast_retry = true;
-        S->announce_now = true;
+        // Переобъявление — с ограничением частоты: потоков много, и каждый
+        // не должен дёргать объявление сам по себе.
+        chainNeedsReannounce(uid, chain);
     }
     return result;
 }
@@ -3406,7 +3618,7 @@ public:
         bool insecure = true;
         bool found = false;
         bool muxProto = false;
-        for (int i = 0; i < 80 && !found; i++) {
+        for (int i = 0; i < 40 && !found; i++) {
             {
                 std::lock_guard<std::mutex> g(S->mu);
                 peer = S->peer;
@@ -3431,7 +3643,10 @@ public:
             if (!found) QThread::msleep(100);
         }
         if (!found) {
-            local->write("HTTP/1.1 502 Chain down\r\nContent-Length: 0\r\n\r\n");
+            // Понятный отказ вместо молчаливого обрыва: досылаем ответ и только
+            // потом закрываем локальный сокет.
+            local->write("HTTP/1.1 502 Chain down\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            local->waitForBytesWritten(1000);
             local->disconnectFromHost();
             logm(target + " пока не открывается: цепочка не готова.");
             return;
@@ -3442,12 +3657,10 @@ public:
             if (!pool) {
                 // Общее соединение ещё не готово или умерло. Локальный прокси
                 // не держим в ожидании: идём прежним одиночным POST и просим
-                // объявить цепочку заново, чтобы пул появился.
-                std::lock_guard<std::mutex> g(S->mu);
-                S->fast_retry = true;
-                S->announce_now = true;
+                // объявить цепочку заново (не чаще раза в секунду).
+                chainNeedsReannounce(wantUid, chain);
             } else {
-                int rc = runMuxFlow(local, pool, chain, sess, target, pending);
+                int rc = runMuxFlow(local, pool, chain, sess, target, pending, wantUid);
                 if (rc == 1) {
                     local->disconnectFromHost();
                     logm("Соединение с " + target + " закрыто.");
@@ -4432,8 +4645,12 @@ public:
                 S->status = "Выключено";
                 for (auto& c : S->chains) markPhase(c, Face::Off, "не подключена");
             } else {
-                for (auto& c : S->chains)
+                for (auto& c : S->chains) {
                     if (!c.ready) markPhase(c, Face::Init, "ожидает инициализации");
+                    // Включили — объявляем сразу, интервалы сбрасываем.
+                    c.last_announce = {};
+                    c.next_try = {};
+                }
             }
         }
         if (actPower) actPower->setText(on ? "Отключить" : "Подключить");
@@ -5322,6 +5539,9 @@ public:
             if (!c->hops.empty()) {
                 ok = true;
                 c->force_gen++;
+                // Пользователь попросил сразу — не ждём интервал и backoff.
+                c->last_announce = {};
+                c->next_try = {};
                 S->announce_now = true;
                 if (S->enabled && c->ready) markPhase(*c, Face::Stale, "меняет цепочку");
                 else if (S->enabled) markPhase(*c, Face::Init, "ожидает инициализации");
@@ -6025,6 +6245,8 @@ public:
                     ChainCfg* c = chainBy(uid);
                     if (!c || c->profile == p) return;
                     c->profile = p;
+                    c->last_announce = {};
+                    c->next_try = {};
                     S->announce_now = true;  // переобъявить с новым профилем
                 }
                 save_state();

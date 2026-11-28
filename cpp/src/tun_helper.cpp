@@ -1,0 +1,3875 @@
+﻿// Фундамент TUN-режима Windows-клиента «Лазейки».
+//
+// Один exe — myproxy-tun.exe — с несколькими режимами:
+//   --install   установка службы (через UAC: ShellExecuteExW + runas),
+//               копирование exe и wintun.dll в %ProgramFiles%\Lazeyka,
+//               регистрация деинсталляции в HKLM\...\Uninstall;
+//   --uninstall откат сети, удаление службы, файлов и данных;
+//   --service   точка входа Windows-службы LazeykaTun (SCM);
+//   --status    состояние службы/адаптера без прав администратора;
+//   --start / --stop-service — управление службой (UAC);
+//   --restore   аварийный откат сети из снимка (UAC);
+//   --selftest  проверка протокола pipe на живом экземпляре службы;
+//   --selftest-internal — проверка чистой логики без прав/службы.
+//
+// Схема работы службы:
+//   * служба auto-start, при старте сначала проверяет «грязный флаг»
+//     %ProgramData%\Lazeyka\tun-dirty.flag и, если он есть, восстанавливает
+//     сеть из снимка до всего остального;
+//   * затем поднимает named pipe \\.\pipe\lazeyka-tun и ждёт START;
+//   * по START (со списком IPv4 серверов цепочки):
+//       1. находит физический маршрут по умолчанию (LUID/GUID/шлюз),
+//       2. снимает исходные DNS и проверяет конфликты маршрутов (read-only),
+//       3. пишет снимок %ProgramData%\Lazeyka\tun-backup.json (атомарно,
+//          со сбросом на диск) и «грязный флаг» — только потом изменения,
+//       4. создаёт TUN-адаптер Wintun, ставит 10.77.0.2/32, MTU 1280,
+//       5. добавляет /32 до IP серверов через физический шлюз (без петли),
+//       6. добавляет 0.0.0.0/1 и 128.0.0.0/1 через TUN,
+//       7. ставит DNS 10.77.0.1 на физический адаптер (прежние — в снимке),
+//       8. добавляет ::/1 и 8000::/1 через TUN (блокировка утечки IPv6;
+//          полный kill-switch — TODO, см. ниже);
+//       9. отдаёт клиенту STATUS и начинает транспорт IP-пакетов;
+//   * по STOP/разрыву pipe/остановке службы: EndSession, удаление своих
+//     маршрутов, восстановление DNS, удаление адаптера, снятие флага;
+//   * при падении процесса флаг остаётся, следующий старт службы (или
+//     --status с правами, или --install/--uninstall) откатывает сеть.
+//
+// Чего здесь сознательно НЕТ: TCP/IP-стека (будет отдельным этапом), полного
+// kill-switch через WFP (TODO: сейчас только маршруты + блокировка IPv6),
+// IPv6-транспорта пакетов. Сеть на этом этапе не «работает через цепочку» —
+// проверяется только безопасное включение/выключение и транспорт пакетов.
+//
+// Безопасность: не трогаем чужие адаптеры/службы/правила, не делаем
+// winsock reset, не пишем постоянных настроек без снимка. Все добавленные
+// маршруты — в active store (при перезагрузке исчезают), удаляются точно по
+// списку из снимка; изменение DNS — только на найденном физическом адаптере
+// и только через снимок. Удаление «осиротевшего» TUN-адаптера — через
+// SetupAPI DIF_REMOVE строго для устройства SWD\WINTUN\{наш GUID}.
+//
+// MinGW/GCC не поддерживает MS SEH (__try/__except), поэтому здесь нет
+// исключений в логике: все ошибки — коды возврата, а верхние точки входа
+// обёрнуты в try/catch на случай std::bad_alloc.
+
+#include "tun_helper.hpp"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
+#include <aclapi.h>
+#include <sddl.h>
+#include <shlobj.h>
+#include <shellapi.h>
+#include <setupapi.h>
+#include <cfgmgr32.h>
+#include <strsafe.h>
+#include <wintun.h>
+
+#include <algorithm>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
+#include <string>
+#include <vector>
+
+#include "json.hpp"
+
+namespace lazeyka_tun {
+namespace {
+
+// ===========================================================================
+//  Константы
+// ===========================================================================
+
+const wchar_t* const kDirtyFileName = L"tun-dirty.flag";
+const wchar_t* const kBackupFileName = L"tun-backup.json";
+const wchar_t* const kStateFileName = L"tun-state.json";
+const wchar_t* const kLogFileName = L"tun-helper.log";
+
+const wchar_t* const kRegUninstallKey =
+    L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\LazeykaTun";
+
+const wchar_t* const kTcpipInterfacesKey =
+    L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\";
+
+// GUID TUN-адаптера фиксирован, чтобы сетевой профиль Windows (NLA) не
+// создавался заново при каждом включении.
+const GUID kTunAdapterGuid = {0x7e1f3c9a, 0x2b4d, 0x4e6f,
+                              {0x8a, 0x90, 0x1c, 0x2d, 0x3e, 0x4f, 0x5a, 0x6b}};
+// GUID класса «Сетевые адаптеры» (GUID_DEVCLASS_NET), литералом, чтобы не
+// тянуть devguid.h и его DEFINE_GUID.
+const GUID kNetClassGuid = {0x4d36e972, 0x325, 0x11ce,
+                            {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
+
+const wchar_t* const kFirewallRulePrefix = L"LazeykaTun-";
+
+// ===========================================================================
+//  Мелкие утилиты
+// ===========================================================================
+
+std::wstring WFormat(const wchar_t* fmt, ...) {
+    wchar_t buf[4096];
+    va_list ap;
+    va_start(ap, fmt);
+    HRESULT hr = StringCchVPrintfW(buf, ARRAYSIZE(buf), fmt, ap);
+    va_end(ap);
+    if (FAILED(hr)) buf[ARRAYSIZE(buf) - 1] = 0;
+    return std::wstring(buf);
+}
+
+std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(),
+                                (int)s.size(), nullptr, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring out((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int)s.size(),
+                        &out[0], n);
+    return out;
+}
+
+std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0,
+                                nullptr, nullptr);
+    if (n <= 0) return std::string();
+    std::string out((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &out[0], n, nullptr,
+                        nullptr);
+    return out;
+}
+
+std::wstring OemToWide(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_OEMCP, 0, s.data(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring out((size_t)n, L'\0');
+    MultiByteToWideChar(CP_OEMCP, 0, s.data(), (int)s.size(), &out[0], n);
+    return out;
+}
+
+std::wstring WinErrText(DWORD code) {
+    wchar_t buf[512] = {0};
+    DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM |
+                                 FORMAT_MESSAGE_IGNORE_INSERTS |
+                                 FORMAT_MESSAGE_MAX_WIDTH_MASK,
+                             nullptr, code,
+                             MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), buf,
+                             ARRAYSIZE(buf), nullptr);
+    if (!n) return WFormat(L"код %lu", (unsigned long)code);
+    std::wstring s(buf);
+    while (!s.empty() && (s.back() == L'\r' || s.back() == L'\n' || s.back() == L' '))
+        s.pop_back();
+    return WFormat(L"%ls (код %lu)", s.c_str(), (unsigned long)code);
+}
+
+bool ContainsNoCase(const std::wstring& hay, const wchar_t* needle) {
+    if (hay.empty() || !needle || !*needle) return false;
+    std::wstring h = hay, n = needle;
+    std::transform(h.begin(), h.end(), h.begin(), towlower);
+    std::transform(n.begin(), n.end(), n.begin(), towlower);
+    return h.find(n) != std::wstring::npos;
+}
+
+std::wstring GuidToString(const GUID& g) {
+    wchar_t buf[64] = {0};
+    if (StringFromGUID2(g, buf, ARRAYSIZE(buf)) <= 0) return std::wstring();
+    return std::wstring(buf);
+}
+
+bool GuidFromString(const std::wstring& s, GUID* out) {
+    if (s.empty() || !out) return false;
+    return SUCCEEDED(CLSIDFromString(s.c_str(), out));
+}
+
+std::wstring IsoNow() {
+    SYSTEMTIME st;
+    GetSystemTime(&st);
+    return WFormat(L"%04u-%02u-%02uT%02u:%02u:%02uZ", st.wYear, st.wMonth,
+                   st.wDay, st.wHour, st.wMinute, st.wSecond);
+}
+
+bool FileExists(const std::wstring& path) {
+    if (path.empty()) return false;
+    DWORD a = GetFileAttributesW(path.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+bool DirExists(const std::wstring& path) {
+    if (path.empty()) return false;
+    DWORD a = GetFileAttributesW(path.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+// ===========================================================================
+//  Логирование
+// ===========================================================================
+
+CRITICAL_SECTION g_log_cs;
+bool g_log_ready = false;
+HANDLE g_log_file = INVALID_HANDLE_VALUE;
+bool g_log_console = false;
+
+void LogV(const wchar_t* level, const wchar_t* fmt, va_list ap) {
+    wchar_t msg[2048];
+    HRESULT hr = StringCchVPrintfW(msg, ARRAYSIZE(msg), fmt, ap);
+    if (FAILED(hr)) msg[ARRAYSIZE(msg) - 1] = 0;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    std::wstring line = WFormat(
+        L"%04u-%02u-%02u %02u:%02u:%02u.%03u [%ls] %ls\r\n", st.wYear, st.wMonth,
+        st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, level, msg);
+    OutputDebugStringW(line.c_str());
+    if (g_log_console) {
+        HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+        DWORD written = 0;
+        if (h && h != INVALID_HANDLE_VALUE)
+            WriteConsoleW(h, line.c_str(), (DWORD)line.size(), &written, nullptr);
+    } else {
+        // Перенаправленный stderr (диагностические режимы): пишем UTF-8.
+        HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+        if (h && h != INVALID_HANDLE_VALUE && h != INVALID_HANDLE_VALUE) {
+            std::string utf8 = WideToUtf8(line);
+            DWORD written = 0;
+            WriteFile(h, utf8.data(), (DWORD)utf8.size(), &written, nullptr);
+        }
+    }
+    if (g_log_ready && g_log_file != INVALID_HANDLE_VALUE) {
+        EnterCriticalSection(&g_log_cs);
+        DWORD written = 0;
+        WriteFile(g_log_file, line.c_str(),
+                  (DWORD)(line.size() * sizeof(wchar_t)), &written, nullptr);
+        LeaveCriticalSection(&g_log_cs);
+    }
+}
+
+void LogInfo(const wchar_t* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    LogV(L"INFO", fmt, ap);
+    va_end(ap);
+}
+
+void LogWarn(const wchar_t* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    LogV(L"WARN", fmt, ap);
+    va_end(ap);
+}
+
+void LogErr(const wchar_t* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    LogV(L"ERR ", fmt, ap);
+    va_end(ap);
+}
+
+// ===========================================================================
+//  Пути
+// ===========================================================================
+
+std::wstring KnownFolder(REFKNOWNFOLDERID id) {
+    PWSTR p = nullptr;
+    std::wstring out;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, nullptr, &p)) && p) {
+        out = p;
+        CoTaskMemFree(p);
+    }
+    return out;
+}
+
+std::wstring ExePath() {
+    wchar_t buf[32768];
+    DWORD n = GetModuleFileNameW(nullptr, buf, ARRAYSIZE(buf));
+    if (n == 0 || n >= ARRAYSIZE(buf)) return std::wstring();
+    return std::wstring(buf, n);
+}
+
+std::wstring ExeDir() {
+    std::wstring p = ExePath();
+    size_t pos = p.find_last_of(L'\\');
+    return pos == std::wstring::npos ? std::wstring() : p.substr(0, pos);
+}
+
+std::wstring DataDir() {
+    std::wstring root = KnownFolder(FOLDERID_ProgramData);
+    if (root.empty()) root = L"C:\\ProgramData";
+    return root + L"\\" + kAppDataDirName;
+}
+
+std::wstring InstallDir() {
+    std::wstring root = KnownFolder(FOLDERID_ProgramFiles);
+    if (root.empty()) root = L"C:\\Program Files";
+    return root + L"\\" + kInstallDirName;
+}
+
+std::wstring BackupPath() { return DataDir() + L"\\" + kBackupFileName; }
+std::wstring DirtyPath() { return DataDir() + L"\\" + kDirtyFileName; }
+std::wstring StatePath() { return DataDir() + L"\\" + kStateFileName; }
+std::wstring LogPath() { return DataDir() + L"\\" + kLogFileName; }
+
+void LogInit() {
+    if (g_log_ready) return;
+    InitializeCriticalSection(&g_log_cs);
+    g_log_ready = true;
+    std::wstring dir = DataDir();
+    CreateDirectoryW(dir.c_str(), nullptr);  // может не быть прав — не страшно
+    std::wstring path = dir + L"\\" + kLogFileName;
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad) &&
+        fad.nFileSizeHigh == 0 && fad.nFileSizeLow > 2u * 1024u * 1024u) {
+        std::wstring old = path + L".1";
+        MoveFileExW(path.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+    g_log_file = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD mode = 0;
+    HANDLE hErr = GetStdHandle(STD_ERROR_HANDLE);
+    g_log_console = hErr && hErr != INVALID_HANDLE_VALUE &&
+                    GetConsoleMode(hErr, &mode) != FALSE;
+}
+
+void LogShutdown() {
+    if (!g_log_ready) return;
+    EnterCriticalSection(&g_log_cs);
+    if (g_log_file != INVALID_HANDLE_VALUE) {
+        FlushFileBuffers(g_log_file);
+        CloseHandle(g_log_file);
+        g_log_file = INVALID_HANDLE_VALUE;
+    }
+    LeaveCriticalSection(&g_log_cs);
+    DeleteCriticalSection(&g_log_cs);
+    g_log_ready = false;
+}
+
+// Логирование только в консоль/отладчик — для диагностических режимов,
+// которые не должны создавать файлы в %ProgramData% (например, когда служба
+// запущена вручную без прав администратора).
+void LogInitConsoleOnly() {
+    if (g_log_ready) return;
+    InitializeCriticalSection(&g_log_cs);
+    g_log_ready = true;
+    DWORD mode = 0;
+    HANDLE hErr = GetStdHandle(STD_ERROR_HANDLE);
+    g_log_console = hErr && hErr != INVALID_HANDLE_VALUE &&
+                    GetConsoleMode(hErr, &mode) != FALSE;
+}
+
+// ===========================================================================
+//  Вывод в консоль (UTF-16 в консоль, UTF-8 в перенаправленный поток)
+// ===========================================================================
+
+void PrintTo(HANDLE h, const std::wstring& text) {
+    if (!h || h == INVALID_HANDLE_VALUE) return;
+    DWORD mode = 0;
+    if (GetConsoleMode(h, &mode)) {
+        DWORD written = 0;
+        WriteConsoleW(h, text.c_str(), (DWORD)text.size(), &written, nullptr);
+        WriteConsoleW(h, L"\r\n", 2, &written, nullptr);
+    } else {
+        std::string utf8 = WideToUtf8(text) + "\n";
+        DWORD written = 0;
+        WriteFile(h, utf8.data(), (DWORD)utf8.size(), &written, nullptr);
+    }
+}
+
+void PrintLine(const std::wstring& s) { PrintTo(GetStdHandle(STD_OUTPUT_HANDLE), s); }
+void PrintErrorLine(const std::wstring& s) { PrintTo(GetStdHandle(STD_ERROR_HANDLE), s); }
+
+// ===========================================================================
+//  Права, UAC, ACL каталогов
+// ===========================================================================
+
+bool IsElevated() {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
+    TOKEN_ELEVATION el{};
+    DWORD sz = sizeof(el);
+    bool res = GetTokenInformation(tok, TokenElevation, &el, sizeof(el), &sz) &&
+               el.TokenIsElevated != 0;
+    CloseHandle(tok);
+    return res;
+}
+
+int RelaunchElevated(const std::wstring& args, bool wait);
+
+bool EnsureDirectoryAcl(const std::wstring& path, bool usersRead,
+                        std::wstring* err) {
+    if (!CreateDirectoryW(path.c_str(), nullptr)) {
+        DWORD e = GetLastError();
+        if (e != ERROR_ALREADY_EXISTS) {
+            if (err) *err = L"не удалось создать каталог " + path + L": " + WinErrText(e);
+            return false;
+        }
+    }
+    const wchar_t* sddl = usersRead
+        ? L"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
+        : L"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl, SDDL_REVISION_1, &sd, nullptr)) {
+        if (err) *err = L"не удалось построить ACL для " + path;
+        return false;
+    }
+    BOOL present = FALSE;
+    PACL dacl = nullptr;
+    BOOL defaulted = FALSE;
+    bool ok = false;
+    if (GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) && present) {
+        DWORD rc = SetNamedSecurityInfoW(
+            const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, dacl, nullptr);
+        ok = rc == ERROR_SUCCESS;
+        if (!ok && err)
+            *err = L"не удалось выставить ACL на " + path + L": " + WinErrText(rc);
+    } else if (err) {
+        *err = L"не удалось прочитать ACL для " + path;
+    }
+    LocalFree(sd);
+    return ok;
+}
+
+// ===========================================================================
+//  Запуск процессов (netsh и т. п.)
+// ===========================================================================
+
+struct CmdResult {
+    bool started = false;
+    DWORD exit_code = (DWORD)-1;
+    std::string out;
+};
+
+HANDLE OpenNulInput() {
+    return CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       nullptr, OPEN_EXISTING, 0, nullptr);
+}
+
+bool RunProcessCapture(const std::wstring& cmdline, CmdResult* res) {
+    if (res) *res = CmdResult{};
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE rd = INVALID_HANDLE_VALUE, wr = INVALID_HANDLE_VALUE;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return false;
+    if (!SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0)) {
+        CloseHandle(rd);
+        CloseHandle(wr);
+        return false;
+    }
+    HANDLE nul = OpenNulInput();
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = wr;
+    si.hStdError = wr;
+    si.hStdInput = nul;
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> cmd(cmdline.begin(), cmdline.end());
+    cmd.push_back(0);
+    BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE,
+                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(wr);
+    if (nul && nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!ok) {
+        CloseHandle(rd);
+        return false;
+    }
+    std::string out;
+    char buf[4096];
+    DWORD n = 0;
+    while (ReadFile(rd, buf, sizeof(buf), &n, nullptr) && n > 0) {
+        if (out.size() < 65536) out.append(buf, n);
+    }
+    CloseHandle(rd);
+    WaitForSingleObject(pi.hProcess, 120000);
+    DWORD ec = (DWORD)-1;
+    GetExitCodeProcess(pi.hProcess, &ec);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (res) {
+        res->started = true;
+        res->exit_code = ec;
+        res->out = out;
+    }
+    return true;
+}
+
+bool RunNetsh(const std::wstring& args, CmdResult* res) {
+    wchar_t sys[MAX_PATH] = {0};
+    UINT n = GetSystemDirectoryW(sys, ARRAYSIZE(sys));
+    if (n == 0 || n >= ARRAYSIZE(sys)) {
+        if (res) *res = CmdResult{};
+        return false;
+    }
+    std::wstring cmdline = L"\"" + std::wstring(sys) + L"\\netsh.exe\" " + args;
+    return RunProcessCapture(cmdline, res);
+}
+
+std::wstring CmdOutShort(const CmdResult& r, size_t maxLen = 400) {
+    std::wstring s = OemToWide(r.out);
+    while (!s.empty() && (s.back() == L'\r' || s.back() == L'\n')) s.pop_back();
+    std::replace(s.begin(), s.end(), L'\r', L' ');
+    std::replace(s.begin(), s.end(), L'\n', L' ');
+    if (s.size() > maxLen) s = s.substr(0, maxLen) + L"...";
+    return s;
+}
+
+// ===========================================================================
+//  IP-адреса, строки
+// ===========================================================================
+
+bool ParseIpv4(const std::wstring& text, uint32_t* outBe) {
+    if (!outBe || text.empty()) return false;
+    IN_ADDR a{};
+    if (InetPtonW(AF_INET, text.c_str(), &a) != 1) return false;
+    *outBe = a.S_un.S_addr;
+    return true;
+}
+
+std::wstring FormatIpv4(uint32_t be) {
+    IN_ADDR a{};
+    a.S_un.S_addr = be;
+    wchar_t buf[32] = {0};
+    if (!InetNtopW(AF_INET, &a, buf, ARRAYSIZE(buf))) return std::wstring();
+    return std::wstring(buf);
+}
+
+bool MakeSockaddr(const std::wstring& text, SOCKADDR_INET* out) {
+    if (!out) return false;
+    std::memset(out, 0, sizeof(*out));
+    IN_ADDR a4{};
+    if (InetPtonW(AF_INET, text.c_str(), &a4) == 1) {
+        out->si_family = AF_INET;
+        out->Ipv4.sin_family = AF_INET;
+        out->Ipv4.sin_addr = a4;
+        return true;
+    }
+    IN6_ADDR a6{};
+    if (InetPtonW(AF_INET6, text.c_str(), &a6) == 1) {
+        out->si_family = AF_INET6;
+        out->Ipv6.sin6_family = AF_INET6;
+        out->Ipv6.sin6_addr = a6;
+        return true;
+    }
+    return false;
+}
+
+std::wstring SockaddrToString(const SOCKADDR_INET& sa) {
+    wchar_t buf[64] = {0};
+    if (sa.si_family == AF_INET) {
+        InetNtopW(AF_INET, const_cast<IN_ADDR*>(&sa.Ipv4.sin_addr), buf,
+                  ARRAYSIZE(buf));
+    } else if (sa.si_family == AF_INET6) {
+        InetNtopW(AF_INET6, const_cast<IN6_ADDR*>(&sa.Ipv6.sin6_addr), buf,
+                  ARRAYSIZE(buf));
+    }
+    return std::wstring(buf);
+}
+
+bool PrefixEqual(const SOCKADDR_INET& a, const SOCKADDR_INET& b) {
+    if (a.si_family != b.si_family) return false;
+    if (a.si_family == AF_INET)
+        return a.Ipv4.sin_addr.S_un.S_addr == b.Ipv4.sin_addr.S_un.S_addr;
+    if (a.si_family == AF_INET6)
+        return std::memcmp(&a.Ipv6.sin6_addr, &b.Ipv6.sin6_addr,
+                           sizeof(IN6_ADDR)) == 0;
+    return false;
+}
+
+SOCKADDR_INET ZeroSockaddr(ADDRESS_FAMILY family) {
+    SOCKADDR_INET sa{};
+    sa.si_family = family;
+    if (family == AF_INET)
+        sa.Ipv4.sin_family = AF_INET;
+    else if (family == AF_INET6)
+        sa.Ipv6.sin6_family = AF_INET6;
+    return sa;
+}
+
+std::vector<std::wstring> SplitIpList(const std::wstring& text) {
+    std::vector<std::wstring> out;
+    std::wstring cur;
+    for (wchar_t c : text) {
+        if (c == L',' || c == L';' || c == L' ' || c == L'\t' || c == L'\r' ||
+            c == L'\n') {
+            if (!cur.empty()) out.push_back(cur);
+            cur.clear();
+        } else {
+            cur.push_back(c);
+        }
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+std::wstring Join(const std::vector<std::wstring>& v, const wchar_t* sep) {
+    std::wstring out;
+    for (size_t i = 0; i < v.size(); i++) {
+        if (i) out += sep;
+        out += v[i];
+    }
+    return out;
+}
+
+std::string JoinUtf8(const std::vector<std::wstring>& v, const wchar_t* sep) {
+    return WideToUtf8(Join(v, sep));
+}
+
+// ===========================================================================
+//  Адаптеры (GetIfTable2)
+// ===========================================================================
+
+struct AdapterInfo {
+    bool present = false;
+    std::wstring alias;
+    std::wstring description;
+    NET_LUID luid{};
+    NET_IFINDEX index = 0;
+    GUID guid{};
+    bool has_guid = false;
+    bool wintun = false;
+};
+
+void FillAdapterInfoFromRow(const MIB_IF_ROW2& row, AdapterInfo* out) {
+    out->present = true;
+    out->alias = row.Alias;
+    out->description = row.Description;
+    out->luid = row.InterfaceLuid;
+    out->index = row.InterfaceIndex;
+    if (ConvertInterfaceLuidToGuid(&row.InterfaceLuid, &out->guid) == NO_ERROR)
+        out->has_guid = true;
+    out->wintun = ContainsNoCase(out->description, L"wintun");
+}
+
+bool ListAdapters(std::vector<AdapterInfo>* out) {
+    out->clear();
+    PMIB_IF_TABLE2 table = nullptr;
+    if (GetIfTable2(&table) != NO_ERROR || !table) return false;
+    for (ULONG i = 0; i < table->NumEntries; i++) {
+        AdapterInfo ai;
+        FillAdapterInfoFromRow(table->Table[i], &ai);
+        out->push_back(ai);
+    }
+    FreeMibTable(table);
+    return true;
+}
+
+bool FindAdapterByAlias(const std::wstring& alias, AdapterInfo* out) {
+    if (alias.empty()) return false;
+    std::vector<AdapterInfo> list;
+    if (!ListAdapters(&list)) return false;
+    for (const auto& ai : list) {
+        if (_wcsicmp(ai.alias.c_str(), alias.c_str()) == 0) {
+            *out = ai;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool FindAdapterByLuid(const NET_LUID& luid, AdapterInfo* out) {
+    std::vector<AdapterInfo> list;
+    if (!ListAdapters(&list)) return false;
+    for (const auto& ai : list) {
+        if (ai.luid.Value == luid.Value) {
+            *out = ai;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool FindAdapterByGuid(const GUID& guid, AdapterInfo* out) {
+    std::vector<AdapterInfo> list;
+    if (!ListAdapters(&list)) return false;
+    for (const auto& ai : list) {
+        if (ai.has_guid && IsEqualGUID(ai.guid, guid)) {
+            *out = ai;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool AdapterAliasExists(const std::wstring& alias) {
+    AdapterInfo ai;
+    return FindAdapterByAlias(alias, &ai);
+}
+
+// Наши имена TUN-адаптера: "Ethernet N" для N из [2..99]. Нужно, чтобы
+// находить осиротевший адаптер и не путать его с физическими адаптерами
+// (у тех другой DESCRIPTION, проверяется отдельно через .wintun).
+bool IsOurTunAliasName(const std::wstring& alias) {
+    if (alias.size() <= wcslen(kTunAliasPrefix)) return false;
+    if (_wcsnicmp(alias.c_str(), kTunAliasPrefix, wcslen(kTunAliasPrefix)) != 0)
+        return false;
+    const wchar_t* digits = alias.c_str() + wcslen(kTunAliasPrefix);
+    if (!*digits) return false;
+    for (const wchar_t* d = digits; *d; d++)
+        if (*d < L'0' || *d > L'9') return false;
+    int n = _wtoi(digits);
+    return n >= kTunAliasFirst && n <= kTunAliasLast;
+}
+
+std::wstring ChooseFreeTunAlias() {
+    for (int n = kTunAliasFirst; n <= kTunAliasLast; n++) {
+        std::wstring alias = std::wstring(kTunAliasPrefix) + std::to_wstring(n);
+        if (!AdapterAliasExists(alias)) return alias;
+    }
+    return std::wstring();
+}
+
+bool IsWintunAdapterLuid(const NET_LUID& luid) {
+    AdapterInfo ai;
+    if (!FindAdapterByLuid(luid, &ai)) return false;
+    return ai.wintun;
+}
+
+// ===========================================================================
+//  Маршруты (IP Helper, active store)
+// ===========================================================================
+
+bool FindRoute(const SOCKADDR_INET& dest, int prefixLen,
+               const NET_LUID* onlyLuid, MIB_IPFORWARD_ROW2* found) {
+    if (!found) return false;
+    PMIB_IPFORWARD_TABLE2 table = nullptr;
+    DWORD rc = GetIpForwardTable2(dest.si_family, &table);
+    if (rc != NO_ERROR || !table) return false;
+    bool ok = false;
+    for (ULONG i = 0; i < table->NumEntries; i++) {
+        const MIB_IPFORWARD_ROW2& row = table->Table[i];
+        if (row.DestinationPrefix.PrefixLength != (UINT8)prefixLen) continue;
+        if (!PrefixEqual(row.DestinationPrefix.Prefix, dest)) continue;
+        if (onlyLuid && row.InterfaceLuid.Value != onlyLuid->Value) continue;
+        *found = row;
+        ok = true;
+        break;
+    }
+    FreeMibTable(table);
+    return ok;
+}
+
+bool AddRoute(const NET_LUID& luid, const SOCKADDR_INET& dest, int prefixLen,
+              const SOCKADDR_INET& nextHop, std::wstring* err) {
+    NET_IFINDEX ifIndex = 0;
+    if (ConvertInterfaceLuidToIndex(&luid, &ifIndex) != NO_ERROR) {
+        if (err) *err = L"не удалось получить индекс интерфейса для маршрута";
+        return false;
+    }
+    MIB_IPFORWARD_ROW2 row{};
+    InitializeIpForwardEntry(&row);
+    row.InterfaceLuid = luid;
+    row.InterfaceIndex = ifIndex;
+    row.DestinationPrefix.Prefix = dest;
+    row.DestinationPrefix.PrefixLength = (UINT8)prefixLen;
+    row.NextHop = nextHop;
+    row.Metric = 0;
+    row.Protocol = (NL_ROUTE_PROTOCOL)MIB_IPPROTO_NETMGMT;
+    row.ValidLifetime = 0xFFFFFFFF;
+    row.PreferredLifetime = 0xFFFFFFFF;
+    DWORD rc = CreateIpForwardEntry2(&row);
+    if (rc == NO_ERROR || rc == ERROR_OBJECT_ALREADY_EXISTS) return true;
+    if (err) {
+        *err = WFormat(L"не удалось добавить маршрут %ls/%d: %ls",
+                       SockaddrToString(dest).c_str(), prefixLen,
+                       WinErrText(rc).c_str());
+    }
+    return false;
+}
+
+bool DeleteRoute(const NET_LUID& luid, const SOCKADDR_INET& dest, int prefixLen,
+                 std::wstring* err) {
+    PMIB_IPFORWARD_TABLE2 table = nullptr;
+    DWORD rc = GetIpForwardTable2(dest.si_family, &table);
+    if (rc != NO_ERROR || !table) {
+        if (err) *err = L"не удалось прочитать таблицу маршрутов: " + WinErrText(rc);
+        return false;
+    }
+    bool ok = true;
+    for (ULONG i = 0; i < table->NumEntries; i++) {
+        MIB_IPFORWARD_ROW2 row = table->Table[i];
+        if (row.InterfaceLuid.Value != luid.Value) continue;
+        if (row.DestinationPrefix.PrefixLength != (UINT8)prefixLen) continue;
+        if (!PrefixEqual(row.DestinationPrefix.Prefix, dest)) continue;
+        DWORD dr = DeleteIpForwardEntry2(&row);
+        if (dr != NO_ERROR && dr != ERROR_NOT_FOUND) {
+            if (err) {
+                *err = WFormat(L"не удалось удалить маршрут %ls/%d: %ls",
+                               SockaddrToString(dest).c_str(), prefixLen,
+                               WinErrText(dr).c_str());
+            }
+            ok = false;
+        }
+        break;
+    }
+    FreeMibTable(table);
+    return ok;
+}
+
+// ===========================================================================
+//  Физический маршрут по умолчанию
+// ===========================================================================
+
+struct PhysicalLink {
+    bool found = false;
+    NET_LUID luid{};
+    NET_IFINDEX index = 0;
+    GUID guid{};
+    bool has_guid = false;
+    std::wstring alias;
+    uint32_t next_hop_be = 0;  // 0 = on-link
+    bool next_hop_onlink = true;
+};
+
+bool FindPhysicalDefaultRoute(PhysicalLink* out, std::wstring* err) {
+    *out = PhysicalLink{};
+    PMIB_IPFORWARD_TABLE2 table = nullptr;
+    DWORD rc = GetIpForwardTable2(AF_INET, &table);
+    if (rc != NO_ERROR || !table) {
+        if (err) *err = L"не удалось прочитать таблицу маршрутов: " + WinErrText(rc);
+        return false;
+    }
+    ULONG bestMetric = 0xFFFFFFFF;
+    MIB_IPFORWARD_ROW2 best{};
+    bool have = false;
+    for (ULONG i = 0; i < table->NumEntries; i++) {
+        const MIB_IPFORWARD_ROW2& row = table->Table[i];
+        if (row.DestinationPrefix.PrefixLength != 0) continue;
+        if (row.Loopback) continue;
+        if (row.InterfaceLuid.Value == 0) continue;
+        if (IsWintunAdapterLuid(row.InterfaceLuid)) continue;
+        AdapterInfo ai;
+        if (!FindAdapterByLuid(row.InterfaceLuid, &ai)) continue;
+        if (ai.index == 0) continue;
+        MIB_IPINTERFACE_ROW ir{};
+        InitializeIpInterfaceEntry(&ir);
+        ir.InterfaceLuid = row.InterfaceLuid;
+        ir.Family = AF_INET;
+        ULONG ifMetric = 0;
+        if (GetIpInterfaceEntry(&ir) == NO_ERROR) ifMetric = ir.Metric;
+        ULONG eff = row.Metric + ifMetric;
+        if (!have || eff < bestMetric) {
+            bestMetric = eff;
+            best = row;
+            have = true;
+        }
+    }
+    FreeMibTable(table);
+    if (!have) {
+        if (err) *err = L"нет IPv4-маршрута по умолчанию: некуда направлять трафик";
+        return false;
+    }
+    out->found = true;
+    out->luid = best.InterfaceLuid;
+    out->index = best.InterfaceIndex;
+    out->next_hop_be = best.NextHop.Ipv4.sin_addr.S_un.S_addr;
+    out->next_hop_onlink = out->next_hop_be == 0;
+    if (ConvertInterfaceLuidToGuid(&out->luid, &out->guid) == NO_ERROR)
+        out->has_guid = true;
+    AdapterInfo ai;
+    if (FindAdapterByLuid(out->luid, &ai)) out->alias = ai.alias;
+    return true;
+}
+
+// ===========================================================================
+//  DNS: снимок и восстановление
+// ===========================================================================
+
+struct DnsSnapshot {
+    std::wstring guid;   // "{GUID}" адаптера
+    std::wstring alias;
+    bool was_dhcp = true;
+    std::vector<std::wstring> servers;
+};
+
+std::wstring StripBraces(const std::wstring& s) {
+    if (s.size() >= 2 && s.front() == L'{' && s.back() == L'}')
+        return s.substr(1, s.size() - 2);
+    return s;
+}
+
+bool OpenDnsKey(const std::wstring& guid, REGSAM access, HKEY* h) {
+    std::wstring path = std::wstring(kTcpipInterfacesKey) + guid;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, access, h) ==
+        ERROR_SUCCESS)
+        return true;
+    path = std::wstring(kTcpipInterfacesKey) + StripBraces(guid);
+    return RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, access, h) ==
+           ERROR_SUCCESS;
+}
+
+std::wstring RegReadString(HKEY h, const wchar_t* name) {
+    DWORD type = 0, size = 0;
+    if (RegQueryValueExW(h, name, nullptr, &type, nullptr, &size) != ERROR_SUCCESS ||
+        (type != REG_SZ && type != REG_EXPAND_SZ) || size == 0)
+        return std::wstring();
+    std::vector<wchar_t> buf(size / sizeof(wchar_t) + 2, 0);
+    if (RegQueryValueExW(h, name, nullptr, &type, (LPBYTE)buf.data(), &size) !=
+        ERROR_SUCCESS)
+        return std::wstring();
+    return std::wstring(buf.data());
+}
+
+std::wstring JoinDnsServers(const std::vector<std::wstring>& v) {
+    std::wstring out;
+    for (size_t i = 0; i < v.size(); i++) {
+        if (i) out += L",";
+        out += v[i];
+    }
+    return out;
+}
+
+bool SnapshotDns(const GUID& guid, const std::wstring& alias, DnsSnapshot* out,
+                 std::wstring* err) {
+    *out = DnsSnapshot{};
+    out->guid = GuidToString(guid);
+    out->alias = alias;
+    HKEY key = nullptr;
+    if (!OpenDnsKey(out->guid, KEY_READ, &key)) {
+        // Ключа нет — считаем, что DNS выдаётся DHCP (поведение по умолчанию).
+        out->was_dhcp = true;
+        LogWarn(L"dns: не найден ключ интерфейса %ls, считаю DNS DHCP",
+                out->guid.c_str());
+        return true;
+    }
+    std::wstring nameServer = RegReadString(key, L"NameServer");
+    std::wstring dhcpNameServer = RegReadString(key, L"DhcpNameServer");
+    RegCloseKey(key);
+    if (!nameServer.empty()) {
+        out->was_dhcp = false;
+        out->servers = SplitIpList(nameServer);
+        LogInfo(L"dns: исходные серверы %ls", nameServer.c_str());
+    } else {
+        out->was_dhcp = true;
+        LogInfo(L"dns: исходный режим DHCP (DhcpNameServer=\"%ls\")",
+                dhcpNameServer.c_str());
+    }
+    (void)err;
+    return true;
+}
+
+bool SetDnsToTun(const std::wstring& alias, std::wstring* err) {
+    if (alias.empty()) {
+        if (err) *err = L"не известен физический адаптер для DNS";
+        return false;
+    }
+    std::wstring args = L"interface ipv4 set dnsservers name=\"" + alias +
+                        L"\" source=static address=" + kDnsIp +
+                        L" register=primary validate=no";
+    CmdResult r;
+    if (!RunNetsh(args, &r) || r.exit_code != 0) {
+        if (err) {
+            *err = WFormat(L"netsh не смог выставить DNS на \"%ls\": %ls",
+                           alias.c_str(),
+                           r.started ? CmdOutShort(r).c_str() : L"процесс не запущен");
+        }
+        return false;
+    }
+    return true;
+}
+
+bool RestoreDnsRegistry(const DnsSnapshot& dns, std::wstring* err) {
+    HKEY key = nullptr;
+    if (!OpenDnsKey(dns.guid, KEY_READ | KEY_SET_VALUE | KEY_QUERY_VALUE, &key)) {
+        if (err) *err = L"не удалось открыть ключ DNS " + dns.guid;
+        return false;
+    }
+    bool ok = true;
+    if (dns.was_dhcp || dns.servers.empty()) {
+        DWORD rc = RegDeleteValueW(key, L"NameServer");
+        ok = (rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND);
+        if (!ok && err)
+            *err = L"не удалось сбросить NameServer: " + WinErrText(rc);
+    } else {
+        std::wstring joined = JoinDnsServers(dns.servers);
+        DWORD rc = RegSetValueExW(
+            key, L"NameServer", 0, REG_SZ, (const BYTE*)joined.c_str(),
+            (DWORD)((joined.size() + 1) * sizeof(wchar_t)));
+        ok = rc == ERROR_SUCCESS;
+        if (!ok && err)
+            *err = L"не удалось записать NameServer: " + WinErrText(rc);
+    }
+    RegCloseKey(key);
+    return ok;
+}
+
+bool RestoreDns(const DnsSnapshot& dns, const std::wstring& fallbackAlias,
+                std::wstring* err) {
+    std::wstring alias = dns.alias.empty() ? fallbackAlias : dns.alias;
+    bool netshOk = false;
+    if (!alias.empty()) {
+        if (dns.was_dhcp || dns.servers.empty()) {
+            CmdResult r;
+            netshOk = RunNetsh(L"interface ipv4 set dnsservers name=\"" + alias +
+                                   L"\" source=dhcp",
+                               &r) &&
+                      r.exit_code == 0;
+        } else {
+            CmdResult r;
+            netshOk = RunNetsh(L"interface ipv4 set dnsservers name=\"" + alias +
+                                   L"\" source=static address=" + dns.servers[0] +
+                                   L" register=primary validate=no",
+                               &r) &&
+                      r.exit_code == 0;
+            if (netshOk) {
+                for (size_t i = 1; i < dns.servers.size(); i++) {
+                    CmdResult a;
+                    std::wstring args =
+                        L"interface ipv4 add dnsservers name=\"" + alias +
+                        L"\" address=" + dns.servers[i] +
+                        WFormat(L" index=%u validate=no", (unsigned)(i + 1));
+                    if (!RunNetsh(args, &a) || a.exit_code != 0) {
+                        netshOk = false;
+                        LogWarn(L"dns: не удалось вернуть сервер %ls",
+                                dns.servers[i].c_str());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (netshOk) {
+        LogInfo(L"dns: восстановлен через netsh (alias=\"%ls\", dhcp=%d)",
+                alias.c_str(), (int)(dns.was_dhcp || dns.servers.empty()));
+        return true;
+    }
+    LogWarn(L"dns: netsh не сработал, восстанавливаю через реестр (guid=%ls)",
+            dns.guid.c_str());
+    std::wstring rerr;
+    if (!RestoreDnsRegistry(dns, &rerr)) {
+        if (err) *err = rerr;
+        return false;
+    }
+    return true;
+}
+
+// ===========================================================================
+//  Снимок сети (tun-backup.json)
+// ===========================================================================
+
+struct RoutePlan {
+    bool ipv6 = false;
+    std::wstring dest;
+    int prefix = 0;
+    bool via_tun = false;
+};
+
+struct Backup {
+    int version = 1;
+    std::wstring created;
+    std::wstring adapter_alias;
+    std::wstring adapter_guid;
+    std::wstring physical_guid;
+    std::wstring physical_alias;
+    std::wstring physical_next_hop;
+    std::vector<std::wstring> server_ips;
+    DnsSnapshot dns;
+    bool dns_changed = false;
+    std::vector<RoutePlan> routes;
+};
+
+mpx::J JStr(const std::string& s) { return mpx::jstr(s); }
+mpx::J JNum(int64_t n) { return mpx::jnum(n); }
+mpx::J JBool(bool b) { return mpx::jbool(b); }
+mpx::J JArr() {
+    mpx::J j;
+    j.type = mpx::J::ARR;
+    return j;
+}
+mpx::J JObj() {
+    mpx::J j;
+    j.type = mpx::J::OBJ;
+    return j;
+}
+void JAdd(mpx::J& o, const char* k, const mpx::J& v) {
+    o.o.push_back({std::string(k), v});
+}
+
+bool WriteFileAtomic(const std::wstring& path, const void* data, size_t len,
+                     std::wstring* err) {
+    std::wstring tmp = path + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (err)
+            *err = L"не удалось открыть " + tmp + L": " + WinErrText(GetLastError());
+        return false;
+    }
+    bool ok = true;
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    size_t left = len;
+    while (left > 0) {
+        DWORD chunk = (DWORD)std::min<size_t>(left, 1u << 20);
+        DWORD written = 0;
+        if (!WriteFile(h, p, chunk, &written, nullptr) || written == 0) {
+            ok = false;
+            break;
+        }
+        p += written;
+        left -= written;
+    }
+    if (ok) ok = FlushFileBuffers(h) != FALSE;
+    CloseHandle(h);
+    if (!ok) {
+        DeleteFileW(tmp.c_str());
+        if (err) *err = L"не удалось записать " + path;
+        return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DWORD e = GetLastError();
+        DeleteFileW(tmp.c_str());
+        if (err) *err = L"не удалось переименовать " + path + L": " + WinErrText(e);
+        return false;
+    }
+    return true;
+}
+
+bool WriteTextFileAtomic(const std::wstring& path, const std::string& utf8,
+                         std::wstring* err) {
+    return WriteFileAtomic(path, utf8.data(), utf8.size(), err);
+}
+
+bool ReadFileUtf8(const std::wstring& path, std::string* out,
+                  std::wstring* err) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (err)
+            *err = L"не удалось открыть " + path + L": " + WinErrText(GetLastError());
+        return false;
+    }
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(h, &size) || size.QuadPart > (LONGLONG)(4 << 20)) {
+        CloseHandle(h);
+        if (err) *err = L"файл слишком велик или недоступен: " + path;
+        return false;
+    }
+    std::string data((size_t)size.QuadPart, '\0');
+    DWORD total = 0;
+    while (total < data.size()) {
+        DWORD n = 0;
+        if (!ReadFile(h, &data[total], (DWORD)(data.size() - total), &n, nullptr) ||
+            n == 0)
+            break;
+        total += n;
+    }
+    CloseHandle(h);
+    data.resize(total);
+    *out = std::move(data);
+    return true;
+}
+
+std::string BackupToJsonText(const Backup& b) {
+    mpx::J adapter = JObj();
+    JAdd(adapter, "alias", JStr(WideToUtf8(b.adapter_alias)));
+    JAdd(adapter, "guid", JStr(WideToUtf8(b.adapter_guid)));
+
+    mpx::J physical = JObj();
+    JAdd(physical, "guid", JStr(WideToUtf8(b.physical_guid)));
+    JAdd(physical, "alias", JStr(WideToUtf8(b.physical_alias)));
+    JAdd(physical, "next_hop", JStr(WideToUtf8(b.physical_next_hop)));
+
+    mpx::J ips = JArr();
+    for (const auto& ip : b.server_ips) ips.a.push_back(JStr(WideToUtf8(ip)));
+
+    mpx::J dns = JObj();
+    JAdd(dns, "changed", JBool(b.dns_changed));
+    JAdd(dns, "guid", JStr(WideToUtf8(b.dns.guid)));
+    JAdd(dns, "alias", JStr(WideToUtf8(b.dns.alias)));
+    JAdd(dns, "was_dhcp", JBool(b.dns.was_dhcp));
+    mpx::J dnsServers = JArr();
+    for (const auto& s : b.dns.servers) dnsServers.a.push_back(JStr(WideToUtf8(s)));
+    JAdd(dns, "servers", dnsServers);
+
+    mpx::J routes = JArr();
+    for (const auto& r : b.routes) {
+        mpx::J it = JObj();
+        JAdd(it, "ipv6", JBool(r.ipv6));
+        JAdd(it, "dest", JStr(WideToUtf8(r.dest)));
+        JAdd(it, "prefix", JNum(r.prefix));
+        JAdd(it, "via_tun", JBool(r.via_tun));
+        routes.a.push_back(it);
+    }
+
+    mpx::J root = JObj();
+    JAdd(root, "version", JNum(b.version));
+    JAdd(root, "created", JStr(WideToUtf8(b.created)));
+    JAdd(root, "adapter", adapter);
+    JAdd(root, "physical", physical);
+    JAdd(root, "server_ips", ips);
+    JAdd(root, "dns", dns);
+    JAdd(root, "routes", routes);
+    return root.dump();
+}
+
+bool BackupFromJsonText(const std::string& text, Backup* b, std::wstring* err) {
+    bool ok = false;
+    mpx::J root = mpx::J::parse(text, &ok);
+    if (!ok || root.type != mpx::J::OBJ) {
+        if (err) *err = L"снимок сети повреждён (не JSON-объект)";
+        return false;
+    }
+    *b = Backup{};
+    b->version = (int)root.num("version", 1);
+    b->created = Utf8ToWide(root.str("created"));
+    if (const mpx::J* adapter = root.get("adapter")) {
+        b->adapter_alias = Utf8ToWide(adapter->str("alias"));
+        b->adapter_guid = Utf8ToWide(adapter->str("guid"));
+    }
+    if (const mpx::J* physical = root.get("physical")) {
+        b->physical_guid = Utf8ToWide(physical->str("guid"));
+        b->physical_alias = Utf8ToWide(physical->str("alias"));
+        b->physical_next_hop = Utf8ToWide(physical->str("next_hop"));
+    }
+    if (const mpx::J* ips = root.get("server_ips")) {
+        for (const auto& v : ips->a) b->server_ips.push_back(Utf8ToWide(v.s));
+    }
+    if (const mpx::J* dns = root.get("dns")) {
+        b->dns_changed = dns->flag("changed", false);
+        b->dns.guid = Utf8ToWide(dns->str("guid"));
+        b->dns.alias = Utf8ToWide(dns->str("alias"));
+        b->dns.was_dhcp = dns->flag("was_dhcp", true);
+        if (const mpx::J* servers = dns->get("servers")) {
+            for (const auto& v : servers->a)
+                b->dns.servers.push_back(Utf8ToWide(v.s));
+        }
+    }
+    if (const mpx::J* routes = root.get("routes")) {
+        for (const auto& v : routes->a) {
+            RoutePlan p;
+            p.ipv6 = v.flag("ipv6", false);
+            p.dest = Utf8ToWide(v.str("dest"));
+            p.prefix = (int)v.num("prefix", 0);
+            p.via_tun = v.flag("via_tun", false);
+            b->routes.push_back(p);
+        }
+    }
+    if (b->adapter_alias.empty() || b->physical_guid.empty()) {
+        if (err) *err = L"снимок сети неполный";
+        return false;
+    }
+    return true;
+}
+
+bool WriteBackupFile(const Backup& b, std::wstring* err) {
+    return WriteTextFileAtomic(BackupPath(), BackupToJsonText(b), err);
+}
+
+bool ReadBackupFile(Backup* b, std::wstring* err) {
+    std::string text;
+    if (!ReadFileUtf8(BackupPath(), &text, err)) return false;
+    return BackupFromJsonText(text, b, err);
+}
+
+bool WriteDirtyFlag() {
+    std::string text = "lazeyka-tun-dirty v1\nbackup=" +
+                       WideToUtf8(BackupPath()) + "\ncreated=" +
+                       WideToUtf8(IsoNow()) + "\n";
+    std::wstring err;
+    return WriteTextFileAtomic(DirtyPath(), text, &err);
+}
+
+bool DirtyFlagExists() { return FileExists(DirtyPath()); }
+void DeleteDirtyFlag() { DeleteFileW(DirtyPath().c_str()); }
+void DeleteBackupFile() { DeleteFileW(BackupPath().c_str()); }
+
+bool WriteStateFile(bool active, const std::wstring& adapter,
+                    const std::vector<std::wstring>& serverIps,
+                    const std::wstring& since, DWORD clientPid) {
+    mpx::J root = JObj();
+    JAdd(root, "version", JNum(1));
+    JAdd(root, "active", JBool(active));
+    JAdd(root, "adapter", JStr(WideToUtf8(adapter)));
+    JAdd(root, "since", JStr(WideToUtf8(since)));
+    JAdd(root, "client_pid", JNum((int64_t)clientPid));
+    mpx::J ips = JArr();
+    for (const auto& ip : serverIps) ips.a.push_back(JStr(WideToUtf8(ip)));
+    JAdd(root, "server_ips", ips);
+    std::wstring err;
+    return WriteTextFileAtomic(StatePath(), root.dump(), &err);
+}
+
+// ===========================================================================
+//  Удаление «осиротевшего» TUN-адаптера (SWD\WINTUN\{GUID}) через SetupAPI
+// ===========================================================================
+
+bool RemoveWintunDevice(const GUID& adapterGuid) {
+    if (!adapterGuid.Data1 && !adapterGuid.Data2 && !adapterGuid.Data3) return false;
+    std::wstring expected =
+        L"SWD\\WINTUN\\" + GuidToString(adapterGuid);  // регистр не важен
+    HDEVINFO set = SetupDiGetClassDevsW(&kNetClassGuid, nullptr, nullptr,
+                                        DIGCF_PRESENT);
+    if (set == INVALID_HANDLE_VALUE) {
+        LogWarn(L"adapter: SetupDiGetClassDevs: %ls",
+                WinErrText(GetLastError()).c_str());
+        return false;
+    }
+    bool removed = false;
+    SP_DEVINFO_DATA dev{};
+    dev.cbSize = sizeof(dev);
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(set, i, &dev); i++) {
+        wchar_t instanceId[512] = {0};
+        if (!SetupDiGetDeviceInstanceIdW(set, &dev, instanceId,
+                                         ARRAYSIZE(instanceId), nullptr))
+            continue;
+        if (_wcsicmp(instanceId, expected.c_str()) != 0) continue;
+        SP_REMOVEDEVICE_PARAMS rp{};
+        rp.ClassInstallHeader.cbSize = sizeof(SP_CLASSINSTALL_HEADER);
+        rp.ClassInstallHeader.InstallFunction = DIF_REMOVE;
+        rp.Scope = DI_REMOVEDEVICE_GLOBAL;
+        rp.HwProfile = 0;
+        if (SetupDiSetClassInstallParamsW(
+                set, &dev, &rp.ClassInstallHeader, sizeof(rp)) &&
+            SetupDiCallClassInstaller(DIF_REMOVE, set, &dev)) {
+            LogInfo(L"adapter: устройство %ls удалено", instanceId);
+            removed = true;
+        } else {
+            LogWarn(L"adapter: не удалось удалить %ls: %ls", instanceId,
+                    WinErrText(GetLastError()).c_str());
+        }
+        break;
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return removed;
+}
+
+// ===========================================================================
+//  Wintun (динамическая загрузка)
+// ===========================================================================
+
+void CALLBACK WintunLogger(WINTUN_LOGGER_LEVEL level, DWORD64 ts,
+                           LPCWSTR message) {
+    (void)ts;
+    if (!message) return;
+    if (level == WINTUN_LOG_ERR)
+        LogErr(L"wintun: %ls", message);
+    else if (level == WINTUN_LOG_WARN)
+        LogWarn(L"wintun: %ls", message);
+    else
+        LogInfo(L"wintun: %ls", message);
+}
+
+struct WintunApi {
+    HMODULE module = nullptr;
+    WINTUN_CREATE_ADAPTER_FUNC* CreateAdapter = nullptr;
+    WINTUN_OPEN_ADAPTER_FUNC* OpenAdapter = nullptr;
+    WINTUN_CLOSE_ADAPTER_FUNC* CloseAdapter = nullptr;
+    WINTUN_GET_ADAPTER_LUID_FUNC* GetAdapterLuid = nullptr;
+    WINTUN_START_SESSION_FUNC* StartSession = nullptr;
+    WINTUN_END_SESSION_FUNC* EndSession = nullptr;
+    WINTUN_GET_READ_WAIT_EVENT_FUNC* GetReadWaitEvent = nullptr;
+    WINTUN_RECEIVE_PACKET_FUNC* ReceivePacket = nullptr;
+    WINTUN_RELEASE_RECEIVE_PACKET_FUNC* ReleaseReceivePacket = nullptr;
+    WINTUN_ALLOCATE_SEND_PACKET_FUNC* AllocateSendPacket = nullptr;
+    WINTUN_SEND_PACKET_FUNC* SendPacket = nullptr;
+    WINTUN_SET_LOGGER_FUNC* SetLogger = nullptr;
+    WINTUN_GET_RUNNING_DRIVER_VERSION_FUNC* GetRunningDriverVersion = nullptr;
+
+    bool Load(const std::wstring& dir, std::wstring* err) {
+        std::wstring path = dir + L"\\wintun.dll";
+        if (!FileExists(path)) {
+            if (err) *err = L"не найден wintun.dll рядом с myproxy-tun.exe (" + dir + L")";
+            return false;
+        }
+        module = LoadLibraryExW(path.c_str(), nullptr,
+                                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+                                    LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!module) module = LoadLibraryW(path.c_str());
+        if (!module) {
+            if (err)
+                *err = L"не удалось загрузить wintun.dll: " +
+                       WinErrText(GetLastError());
+            return false;
+        }
+        bool ok = true;
+        auto get = [&](const char* name) -> FARPROC {
+            FARPROC p = GetProcAddress(module, name);
+            if (!p) {
+                if (err) *err = WFormat(L"в wintun.dll нет функции %hs", name);
+                ok = false;
+            }
+            return p;
+        };
+        CreateAdapter = (WINTUN_CREATE_ADAPTER_FUNC*)get("WintunCreateAdapter");
+        OpenAdapter = (WINTUN_OPEN_ADAPTER_FUNC*)get("WintunOpenAdapter");
+        CloseAdapter = (WINTUN_CLOSE_ADAPTER_FUNC*)get("WintunCloseAdapter");
+        GetAdapterLuid =
+            (WINTUN_GET_ADAPTER_LUID_FUNC*)get("WintunGetAdapterLUID");
+        StartSession = (WINTUN_START_SESSION_FUNC*)get("WintunStartSession");
+        EndSession = (WINTUN_END_SESSION_FUNC*)get("WintunEndSession");
+        GetReadWaitEvent =
+            (WINTUN_GET_READ_WAIT_EVENT_FUNC*)get("WintunGetReadWaitEvent");
+        ReceivePacket = (WINTUN_RECEIVE_PACKET_FUNC*)get("WintunReceivePacket");
+        ReleaseReceivePacket = (WINTUN_RELEASE_RECEIVE_PACKET_FUNC*)get(
+            "WintunReleaseReceivePacket");
+        AllocateSendPacket = (WINTUN_ALLOCATE_SEND_PACKET_FUNC*)get(
+            "WintunAllocateSendPacket");
+        SendPacket = (WINTUN_SEND_PACKET_FUNC*)get("WintunSendPacket");
+        SetLogger = (WINTUN_SET_LOGGER_FUNC*)get("WintunSetLogger");
+        GetRunningDriverVersion = (WINTUN_GET_RUNNING_DRIVER_VERSION_FUNC*)get(
+            "WintunGetRunningDriverVersion");
+        if (!ok) {
+            Unload();
+            return false;
+        }
+        if (SetLogger) SetLogger(WintunLogger);
+        if (GetRunningDriverVersion) {
+            DWORD v = GetRunningDriverVersion();
+            if (v) {
+                LogInfo(L"wintun: версия драйвера %lu.%lu", (unsigned long)(v >> 16),
+                        (unsigned long)(v & 0xFFFF));
+            } else {
+                LogInfo(L"wintun: драйвер ещё не загружен (это нормально до первого адаптера)");
+            }
+        }
+        LogInfo(L"wintun: загружен из %ls", path.c_str());
+        return true;
+    }
+
+    void Unload() {
+        if (module) {
+            FreeLibrary(module);
+            module = nullptr;
+        }
+        CreateAdapter = nullptr;
+        OpenAdapter = nullptr;
+        CloseAdapter = nullptr;
+        GetAdapterLuid = nullptr;
+        StartSession = nullptr;
+        EndSession = nullptr;
+        GetReadWaitEvent = nullptr;
+        ReceivePacket = nullptr;
+        ReleaseReceivePacket = nullptr;
+        AllocateSendPacket = nullptr;
+        SendPacket = nullptr;
+        SetLogger = nullptr;
+        GetRunningDriverVersion = nullptr;
+    }
+};
+
+std::wstring FindSourceWintunDll() {
+    std::wstring exeDir = ExeDir();
+    const wchar_t* rel[] = {
+        L"\\wintun.dll",
+        L"\\..\\third_party\\wintun\\amd64\\wintun.dll",
+        L"\\third_party\\wintun\\amd64\\wintun.dll",
+    };
+    for (const wchar_t* r : rel) {
+        std::wstring p = exeDir + r;
+        if (FileExists(p)) return p;
+    }
+    return std::wstring();
+}
+
+// ===========================================================================
+//  Кадры named pipe
+// ===========================================================================
+
+bool WriteAllHandle(HANDLE h, const void* data, size_t len) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    size_t left = len;
+    while (left > 0) {
+        DWORD chunk = (DWORD)std::min<size_t>(left, 1u << 20);
+        DWORD written = 0;
+        if (!WriteFile(h, p, chunk, &written, nullptr) || written == 0)
+            return false;
+        p += written;
+        left -= written;
+    }
+    return true;
+}
+
+bool ReadExact(HANDLE h, void* data, size_t len) {
+    uint8_t* p = static_cast<uint8_t*>(data);
+    size_t left = len;
+    while (left > 0) {
+        DWORD chunk = (DWORD)std::min<size_t>(left, 1u << 20);
+        DWORD got = 0;
+        if (!ReadFile(h, p, chunk, &got, nullptr) || got == 0) return false;
+        p += got;
+        left -= got;
+    }
+    return true;
+}
+
+bool SendFrame(HANDLE h, CRITICAL_SECTION* cs, uint8_t type,
+               const void* payload, size_t len) {
+    if (!h || h == INVALID_HANDLE_VALUE) return false;
+    if (len > kMaxFramePayload) return false;
+    std::vector<uint8_t> frame(kFrameHeaderSize + len);
+    frame[0] = type;
+    frame[1] = (uint8_t)(len & 0xFF);
+    frame[2] = (uint8_t)((len >> 8) & 0xFF);
+    frame[3] = (uint8_t)((len >> 16) & 0xFF);
+    frame[4] = (uint8_t)((len >> 24) & 0xFF);
+    if (len && payload) std::memcpy(frame.data() + kFrameHeaderSize, payload, len);
+    bool ok;
+    if (cs) EnterCriticalSection(cs);
+    ok = WriteAllHandle(h, frame.data(), frame.size());
+    if (cs) LeaveCriticalSection(cs);
+    return ok;
+}
+
+bool ReadFrameBlocking(HANDLE h, uint8_t* type, std::vector<uint8_t>* payload) {
+    uint8_t header[kFrameHeaderSize] = {0};
+    if (!ReadExact(h, header, sizeof(header))) return false;
+    uint32_t len = (uint32_t)header[1] | ((uint32_t)header[2] << 8) |
+                   ((uint32_t)header[3] << 16) | ((uint32_t)header[4] << 24);
+    if (len > kMaxFramePayload) return false;
+    payload->assign(len, 0);
+    if (len && !ReadExact(h, payload->data(), len)) return false;
+    *type = header[0];
+    return true;
+}
+
+bool ReadFrameTimeout(HANDLE h, uint32_t timeoutMs, uint8_t* type,
+                      std::vector<uint8_t>* payload) {
+    if (!h || h == INVALID_HANDLE_VALUE) return false;
+    ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    for (;;) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr)) return false;
+        if (avail > 0) return ReadFrameBlocking(h, type, payload);
+        if (GetTickCount64() >= deadline) return false;
+        Sleep(2);
+    }
+}
+
+bool SendStatusFrame(HANDLE pipe, CRITICAL_SECTION* cs, uint8_t code,
+                     const std::wstring& text) {
+    std::string utf8 = WideToUtf8(text);
+    std::vector<uint8_t> payload;
+    payload.reserve(1 + utf8.size());
+    payload.push_back(code);
+    payload.insert(payload.end(), utf8.begin(), utf8.end());
+    return SendFrame(pipe, cs, kFrameStatus, payload.data(), payload.size());
+}
+
+// Отправить STATUS и дождаться, пока клиент прочитает его, прежде чем
+// разрывать pipe: DisconnectNamedPipe не гарантирует доставку ещё не
+// прочитанных данных. Вызывается только на путях, где клиент ждёт ответ и
+// сам закрывает соединение (клиент обязан читать), поэтому блокировка
+// ограничена поведением клиента.
+void SendStatusAndFlush(HANDLE pipe, CRITICAL_SECTION* cs, uint8_t code,
+                        const std::wstring& text) {
+    if (!SendStatusFrame(pipe, cs, code, text)) return;
+    FlushFileBuffers(pipe);
+}
+
+bool ParseStatusFrame(const std::vector<uint8_t>& payload, uint8_t* code,
+                      std::wstring* text) {
+    if (payload.empty()) return false;
+    *code = payload[0];
+    *text = Utf8ToWide(std::string(payload.begin() + 1, payload.end()));
+    return true;
+}
+
+std::vector<uint8_t> BuildStartPayload(const std::vector<uint32_t>& ipsBe) {
+    std::vector<uint8_t> out;
+    out.reserve(2 + 4 * ipsBe.size());
+    uint16_t n = (uint16_t)std::min<size_t>(ipsBe.size(), kMaxServerIps);
+    out.push_back((uint8_t)(n & 0xFF));
+    out.push_back((uint8_t)(n >> 8));
+    for (uint16_t i = 0; i < n; i++) {
+        uint32_t ip = ipsBe[i];
+        out.push_back((uint8_t)(ip & 0xFF));
+        out.push_back((uint8_t)((ip >> 8) & 0xFF));
+        out.push_back((uint8_t)((ip >> 16) & 0xFF));
+        out.push_back((uint8_t)((ip >> 24) & 0xFF));
+    }
+    return out;
+}
+
+bool ParseStartPayload(const std::vector<uint8_t>& payload,
+                       std::vector<uint32_t>* ipsBe) {
+    ipsBe->clear();
+    if (payload.size() < 2) return false;
+    uint16_t n = (uint16_t)(payload[0] | ((uint16_t)payload[1] << 8));
+    if (n == 0 || n > kMaxServerIps) return false;
+    if (payload.size() != (size_t)(2 + 4 * n)) return false;
+    for (uint16_t i = 0; i < n; i++) {
+        const uint8_t* p = payload.data() + 2 + 4 * i;
+        uint32_t ip = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                      ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+        ipsBe->push_back(ip);
+    }
+    return true;
+}
+
+// ===========================================================================
+//  Сетевое включение/откат
+// ===========================================================================
+
+bool ConfigureTunAddress(const AdapterInfo& tun, std::wstring* err) {
+    uint32_t ipBe = 0;
+    if (!ParseIpv4(kTunIp, &ipBe)) {
+        if (err) *err = L"внутренняя ошибка: не разобран адрес TUN";
+        return false;
+    }
+    MIB_UNICASTIPADDRESS_ROW row{};
+    InitializeUnicastIpAddressEntry(&row);
+    row.InterfaceLuid = tun.luid;
+    row.InterfaceIndex = tun.index;
+    row.Address.Ipv4.sin_family = AF_INET;
+    row.Address.Ipv4.sin_addr.S_un.S_addr = ipBe;
+    row.OnLinkPrefixLength = (UINT8)kTunPrefixLength;
+    row.DadState = IpDadStatePreferred;
+    row.PrefixOrigin = IpPrefixOriginManual;
+    row.SuffixOrigin = IpSuffixOriginManual;
+    row.ValidLifetime = 0xFFFFFFFF;
+    row.PreferredLifetime = 0xFFFFFFFF;
+    DWORD rc = CreateUnicastIpAddressEntry(&row);
+    if (rc != NO_ERROR && rc != ERROR_OBJECT_ALREADY_EXISTS) {
+        // Запасной путь: netsh (на случай, если IP Helper не принял
+        // параметры свежесозданного адаптера).
+        LogWarn(L"adapter: CreateUnicastIpAddressEntry: %ls — пробую netsh",
+                WinErrText(rc).c_str());
+        CmdResult r;
+        std::wstring args = L"interface ipv4 set address name=\"" + tun.alias +
+                            L"\" static address=" + kTunIp +
+                            L"/32 gateway=none";
+        if (!RunNetsh(args, &r) || r.exit_code != 0) {
+            if (err) {
+                *err = WFormat(L"не удалось назначить %ls/32 на TUN: %ls",
+                               kTunIp, WinErrText(rc).c_str());
+            }
+            return false;
+        }
+    }
+    // MTU для IPv4 и IPv6.
+    for (ADDRESS_FAMILY fam : {(ADDRESS_FAMILY)AF_INET,
+                               (ADDRESS_FAMILY)AF_INET6}) {
+        MIB_IPINTERFACE_ROW ir{};
+        InitializeIpInterfaceEntry(&ir);
+        ir.InterfaceLuid = tun.luid;
+        ir.Family = fam;
+        DWORD gr = GetIpInterfaceEntry(&ir);
+        if (gr != NO_ERROR) continue;
+        ir.NlMtu = kTunMtu;
+        ir.SitePrefixLength = 0;
+        DWORD sr = SetIpInterfaceEntry(&ir);
+        if (sr != NO_ERROR && fam == AF_INET) {
+            CmdResult r;
+            std::wstring args = L"interface ipv4 set subinterface name=\"" +
+                                tun.alias + L"\" mtu=" +
+                                std::to_wstring(kTunMtu) + L" store=active";
+            if (!RunNetsh(args, &r) || r.exit_code != 0) {
+                if (err)
+                    *err = L"не удалось выставить MTU 1280: " +
+                           WinErrText(sr);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool CreateTunAdapter(WintunApi* api, std::wstring* usedAlias,
+                      WINTUN_ADAPTER_HANDLE* outAdapter, NET_LUID* outLuid,
+                      std::wstring* err) {
+    for (int n = kTunAliasFirst; n <= kTunAliasLast; n++) {
+        std::wstring alias = std::wstring(kTunAliasPrefix) + std::to_wstring(n);
+        if (AdapterAliasExists(alias)) continue;
+        WINTUN_ADAPTER_HANDLE ad =
+            api->CreateAdapter(alias.c_str(), kTunnelType, &kTunAdapterGuid);
+        if (!ad) {
+            DWORD e = GetLastError();
+            LogWarn(L"adapter: WintunCreateAdapter(\"%ls\") не удался: %ls",
+                    alias.c_str(), WinErrText(e).c_str());
+            if (e == ERROR_ALREADY_EXISTS) {
+                // Осиротевший адаптер с нашим GUID — убираем и пробуем ещё раз.
+                LogWarn(L"adapter: удаляю осиротевшее устройство SWD\\WINTUN и пробую снова");
+                RemoveWintunDevice(kTunAdapterGuid);
+                Sleep(300);
+                ad = api->CreateAdapter(alias.c_str(), kTunnelType, &kTunAdapterGuid);
+                if (!ad) {
+                    e = GetLastError();
+                    LogWarn(L"adapter: повторная попытка не удалась: %ls",
+                            WinErrText(e).c_str());
+                    continue;
+                }
+            } else {
+                if (e == ERROR_ACCESS_DENIED) {
+                    if (err)
+                        *err = L"нет прав на создание TUN-адаптера (служба должна "
+                               L"работать от SYSTEM)";
+                    return false;
+                }
+                continue;
+            }
+        }
+        *outAdapter = ad;
+        api->GetAdapterLuid(ad, outLuid);
+        *usedAlias = alias;
+        LogInfo(L"adapter: создан \"%ls\" (LUID=%I64u)", alias.c_str(),
+                (unsigned long long)outLuid->Value);
+        return true;
+    }
+    if (err) *err = L"не удалось создать TUN-адаптер: нет свободного имени";
+    return false;
+}
+
+bool AddPlannedRoute(const RoutePlan& plan, const NET_LUID& tunLuid,
+                     const NET_LUID& physLuid, uint32_t physNextHopBe,
+                     std::wstring* err) {
+    SOCKADDR_INET dest;
+    if (!MakeSockaddr(plan.dest, &dest)) {
+        if (err) *err = L"плохой префикс в снимке: " + plan.dest;
+        return false;
+    }
+    SOCKADDR_INET nextHop = ZeroSockaddr(dest.si_family);
+    NET_LUID target = plan.via_tun ? tunLuid : physLuid;
+    if (!plan.via_tun && dest.si_family == AF_INET) {
+        nextHop.Ipv4.sin_addr.S_un.S_addr = physNextHopBe;
+    }
+    return AddRoute(target, dest, plan.prefix, nextHop, err);
+}
+
+bool ApplyNetwork(const Backup& b, const NET_LUID& tunLuid,
+                  const NET_LUID& physLuid, const PhysicalLink& phys,
+                  std::wstring* err) {
+    for (const auto& plan : b.routes) {
+        if (!AddPlannedRoute(plan, tunLuid, physLuid, phys.next_hop_be, err)) {
+            return false;
+        }
+        LogInfo(L"route: добавлен %ls/%d (%ls)", plan.dest.c_str(), plan.prefix,
+                plan.via_tun ? L"TUN" : L"физический");
+    }
+    if (b.dns_changed && !SetDnsToTun(phys.alias, err)) return false;
+    LogInfo(L"dns: выставлен %ls на \"%ls\"", kDnsIp, phys.alias.c_str());
+    return true;
+}
+
+bool RemoveWintunDeviceByAlias(const std::wstring& alias) {
+    AdapterInfo ai;
+    if (!FindAdapterByAlias(alias, &ai)) return false;
+    if (!ai.has_guid) return false;
+    return RemoveWintunDevice(ai.guid);
+}
+
+bool RollbackNetwork(const Backup& b, std::wstring* err) {
+    bool ok = true;
+    std::wstring detail;
+    AdapterInfo phys;
+    AdapterInfo tun;
+    bool physFound = !b.physical_guid.empty() &&
+                     GuidFromString(b.physical_guid, &phys.guid) &&
+                     FindAdapterByGuid(phys.guid, &phys);
+    bool tunFound = !b.adapter_alias.empty() &&
+                    FindAdapterByAlias(b.adapter_alias, &tun);
+    // 1. Свои маршруты — точно по списку, до удаления адаптера.
+    for (const auto& plan : b.routes) {
+        SOCKADDR_INET dest;
+        if (!MakeSockaddr(plan.dest, &dest)) continue;
+        std::wstring e;
+        if (plan.via_tun) {
+            if (tunFound && !DeleteRoute(tun.luid, dest, plan.prefix, &e)) {
+                ok = false;
+                detail += e + L"; ";
+            }
+        } else {
+            if (physFound && !DeleteRoute(phys.luid, dest, plan.prefix, &e)) {
+                ok = false;
+                detail += e + L"; ";
+            }
+        }
+    }
+    // 2. DNS.
+    if (b.dns_changed) {
+        std::wstring e;
+        if (!RestoreDns(b.dns, b.physical_alias, &e)) {
+            ok = false;
+            detail += e + L"; ";
+        }
+    }
+    // 3. Адаптер: закрытый в этом процессе уже удалён; для осиротевшего —
+    //    DIF_REMOVE по нашему GUID (и по имени, если GUID не совпал).
+    GUID guid{};
+    if (GuidFromString(b.adapter_guid, &guid)) RemoveWintunDevice(guid);
+    if (tunFound) RemoveWintunDevice(tun.guid);
+    // 4. Флаг снимаем только при успехе критичной части; снимок после
+    //    успешного отката больше не нужен (чтобы не переприменять его
+    //    повторно и не затирать DNS, который пользователь поменял позже).
+    if (ok) {
+        DeleteDirtyFlag();
+        DeleteBackupFile();
+        WriteStateFile(false, b.adapter_alias, {}, IsoNow(), 0);
+        LogInfo(L"rollback: сеть восстановлена");
+    } else {
+        if (err) *err = detail;
+        LogErr(L"rollback: не всё восстановлено: %ls", detail.c_str());
+    }
+    return ok;
+}
+
+bool RollbackFromFile(std::wstring* report) {
+    if (!FileExists(BackupPath())) {
+        if (report) *report = L"снимок сети не найден";
+        return false;
+    }
+    Backup b;
+    std::wstring err;
+    if (!ReadBackupFile(&b, &err)) {
+        LogErr(L"rollback: снимок не прочитан: %ls", err.c_str());
+        if (report) *report = err;
+        return false;
+    }
+    std::wstring rerr;
+    bool ok = RollbackNetwork(b, &rerr);
+    if (report) *report = ok ? L"сеть восстановлена из снимка" : rerr;
+    return ok;
+}
+
+// Аварийная очистка, если снимок отсутствует/повреждён. DNS восстановить
+// нечем — честно сообщаем об этом; маршруты и адаптер убираем.
+void EmergencyCleanup() {
+    LogErr(L"cleanup: снимок сети отсутствует или повреждён — аварийная очистка");
+    struct Prefix {
+        const wchar_t* dest;
+        int len;
+    };
+    const Prefix prefixes[] = {
+        {L"0.0.0.0", 1}, {L"128.0.0.0", 1}, {L"::", 1}, {L"8000::", 1}};
+    for (const auto& p : prefixes) {
+        SOCKADDR_INET dest;
+        if (!MakeSockaddr(p.dest, &dest)) continue;
+        PMIB_IPFORWARD_TABLE2 table = nullptr;
+        if (GetIpForwardTable2(dest.si_family, &table) != NO_ERROR || !table)
+            continue;
+        for (ULONG i = 0; i < table->NumEntries; i++) {
+            MIB_IPFORWARD_ROW2 row = table->Table[i];
+            if (row.DestinationPrefix.PrefixLength != (UINT8)p.len) continue;
+            if (!PrefixEqual(row.DestinationPrefix.Prefix, dest)) continue;
+            AdapterInfo ai;
+            if (!FindAdapterByLuid(row.InterfaceLuid, &ai)) continue;
+            if (!ai.wintun) continue;
+            if (DeleteIpForwardEntry2(&row) == NO_ERROR) {
+                LogWarn(L"cleanup: удалён маршрут %ls/%d с \"%ls\"",
+                        p.dest, p.len, ai.alias.c_str());
+            }
+        }
+        FreeMibTable(table);
+    }
+    // Убрать осиротевшие TUN-адаптеры с нашими именами.
+    std::vector<AdapterInfo> adapters;
+    if (ListAdapters(&adapters)) {
+        for (const auto& ai : adapters) {
+            if (!ai.wintun || !IsOurTunAliasName(ai.alias)) continue;
+            if (ai.has_guid) RemoveWintunDevice(ai.guid);
+        }
+    }
+    LogErr(L"cleanup: DNS вернуть нечем — проверьте настройки DNS вручную");
+}
+
+// ===========================================================================
+//  Сессия TUN (внутри pipe-сервера)
+// ===========================================================================
+
+struct Session {
+    HANDLE pipe = nullptr;
+    CRITICAL_SECTION write_cs{};
+    HANDLE session_stop = nullptr;
+    HANDLE reader_thread = nullptr;
+    HANDLE tun_thread = nullptr;
+    HANDLE tun_read_event = nullptr;
+    WintunApi* api = nullptr;
+    WINTUN_ADAPTER_HANDLE tun_adapter = nullptr;
+    WINTUN_SESSION_HANDLE tun_session = nullptr;
+    NET_LUID tun_luid{};
+    std::wstring adapter_alias;
+    Backup backup;
+    bool backup_written = false;
+    std::vector<std::wstring> server_ips_text;
+};
+
+bool StopRequested(HANDLE service_stop) {
+    return service_stop &&
+           WaitForSingleObject(service_stop, 0) == WAIT_OBJECT_0;
+}
+
+bool StartTunSession(WintunApi* api, const std::vector<uint32_t>& serverIpsBe,
+                     Session* ses, std::wstring* err) {
+    // 0. Права: служба должна идти от SYSTEM, иначе даже не начинаем.
+    if (!IsElevated()) {
+        if (err)
+            *err = L"служба запущена без прав администратора — TUN-режим "
+                   L"невозможен (служба должна работать от SYSTEM)";
+        return false;
+    }
+    // 0b. Не начинать поверх невосстановленной сети: иначе перезапишем
+    //     снимок текущим (сломанным) состоянием и потеряем исходный DNS.
+    if (DirtyFlagExists()) {
+        if (err) {
+            *err = L"сеть не восстановлена после предыдущего сбоя: сначала "
+                   L"выполните восстановление (--restore от администратора)";
+        }
+        return false;
+    }
+    // 1. Физический линк.
+    PhysicalLink phys;
+    if (!FindPhysicalDefaultRoute(&phys, err)) return false;
+    LogInfo(L"tun: физический линк \"%ls\", шлюз %ls", phys.alias.c_str(),
+            phys.next_hop_onlink ? L"on-link"
+                                 : FormatIpv4(phys.next_hop_be).c_str());
+    // 2. Снимок DNS (до любых изменений).
+    DnsSnapshot dns;
+    if (!SnapshotDns(phys.guid, phys.alias, &dns, err)) return false;
+    // 3. Имя адаптера.
+    std::wstring alias = ChooseFreeTunAlias();
+    if (alias.empty()) {
+        if (err) *err = L"нет свободного имени для TUN-адаптера (Ethernet 2..9)";
+        return false;
+    }
+    // 4. План маршрутов с проверкой конфликтов (только чтение).
+    Backup b;
+    b.version = 1;
+    b.created = IsoNow();
+    b.adapter_alias = alias;
+    b.adapter_guid = GuidToString(kTunAdapterGuid);
+    b.physical_guid = GuidToString(phys.guid);
+    b.physical_alias = phys.alias;
+    b.physical_next_hop = FormatIpv4(phys.next_hop_be);
+    b.dns = dns;
+    b.dns_changed = true;
+    for (uint32_t ip : serverIpsBe) {
+        RoutePlan plan;
+        plan.dest = FormatIpv4(ip);
+        plan.prefix = 32;
+        plan.via_tun = false;
+        SOCKADDR_INET dest;
+        if (!MakeSockaddr(plan.dest, &dest)) continue;
+        MIB_IPFORWARD_ROW2 existing{};
+        if (FindRoute(dest, 32, nullptr, &existing)) {
+            LogWarn(L"route: /32 до %ls уже есть (\"%ls\") — не трогаю, не добавляю",
+                    plan.dest.c_str(), SockaddrToString(existing.DestinationPrefix.Prefix).c_str());
+            continue;
+        }
+        b.server_ips.push_back(plan.dest);
+        b.routes.push_back(plan);
+    }
+    if (b.server_ips.empty()) {
+        if (err) {
+            *err = L"не удалось проложить /32 ни до одного сервера — возможна петля; "
+                   L"режим не включён";
+        }
+        return false;
+    }
+    struct RouteSplit {
+        const wchar_t* dest;
+        int prefix;
+        bool required;
+    };
+    const RouteSplit splits[] = {
+        {L"0.0.0.0", 1, true}, {L"128.0.0.0", 1, true},
+        {L"::", 1, false}, {L"8000::", 1, false}};
+    for (const auto& s : splits) {
+        SOCKADDR_INET dest;
+        if (!MakeSockaddr(s.dest, &dest)) continue;
+        MIB_IPFORWARD_ROW2 existing{};
+        if (FindRoute(dest, s.prefix, nullptr, &existing)) {
+            if (s.required) {
+                if (err) {
+                    *err = WFormat(L"маршрут %ls/%d уже существует — возможно, "
+                                   L"работает другой VPN; не перетираю",
+                                   s.dest, s.prefix);
+                }
+                return false;
+            }
+            LogWarn(L"route: %ls/%d уже есть — IPv6-блокировка неполная", s.dest,
+                    s.prefix);
+            continue;
+        }
+        RoutePlan plan;
+        plan.ipv6 = dest.si_family == AF_INET6;
+        plan.dest = s.dest;
+        plan.prefix = s.prefix;
+        plan.via_tun = true;
+        b.routes.push_back(plan);
+    }
+    // 5. Снимок + грязный флаг — до изменений.
+    if (!WriteBackupFile(b, err)) return false;
+    if (!WriteDirtyFlag()) {
+        if (err) *err = L"не удалось создать грязный флаг — режим не включён";
+        DeleteBackupFile();
+        return false;
+    }
+    ses->backup = b;
+    ses->backup_written = true;
+    ses->api = api;
+    LogInfo(L"tun: снимок сети сохранён (%ls)", BackupPath().c_str());
+    // 6. Адаптер.
+    WINTUN_ADAPTER_HANDLE adapter = nullptr;
+    NET_LUID luid{};
+    std::wstring usedAlias;
+    if (!CreateTunAdapter(api, &usedAlias, &adapter, &luid, err)) {
+        RollbackNetwork(ses->backup, nullptr);
+        return false;
+    }
+    ses->tun_adapter = adapter;
+    ses->tun_luid = luid;
+    ses->adapter_alias = usedAlias;
+    if (usedAlias != b.adapter_alias) {
+        ses->backup.adapter_alias = usedAlias;
+        WriteBackupFile(ses->backup, nullptr);  // лучшее усилие, до сети
+    }
+    AdapterInfo tunInfo;
+    bool haveTun = false;
+    for (int i = 0; i < 50; i++) {
+        if (FindAdapterByLuid(luid, &tunInfo)) {
+            haveTun = true;
+            break;
+        }
+        Sleep(100);
+    }
+    if (!haveTun) {
+        if (err) *err = L"TUN-адаптер создан, но не появился в системе";
+        api->CloseAdapter(adapter);
+        ses->tun_adapter = nullptr;
+        RollbackNetwork(ses->backup, nullptr);
+        return false;
+    }
+    bool addressOk = false;
+    std::wstring addressErr;
+    for (int attempt = 0; attempt < 10 && !addressOk; attempt++) {
+        addressOk = ConfigureTunAddress(tunInfo, &addressErr);
+        if (!addressOk) Sleep(200);  // адаптер может быть ещё не готов
+    }
+    if (!addressOk) {
+        if (err) *err = addressErr;
+        api->CloseAdapter(adapter);
+        ses->tun_adapter = nullptr;
+        RollbackNetwork(ses->backup, nullptr);
+        return false;
+    }
+    LogInfo(L"tun: адрес %ls/%d, MTU %u", kTunIp, kTunPrefixLength, kTunMtu);
+    // 7. Сессия Wintun.
+    ses->tun_session = api->StartSession(adapter, 0x400000 /* 4 MiB */);
+    if (!ses->tun_session) {
+        if (err)
+            *err = L"не удалось открыть сессию Wintun: " +
+                   WinErrText(GetLastError());
+        api->CloseAdapter(adapter);
+        ses->tun_adapter = nullptr;
+        RollbackNetwork(ses->backup, nullptr);
+        return false;
+    }
+    ses->tun_read_event = api->GetReadWaitEvent(ses->tun_session);
+    if (!ses->tun_read_event) {
+        if (err) *err = L"не удалось получить событие чтения Wintun";
+        api->EndSession(ses->tun_session);
+        ses->tun_session = nullptr;
+        api->CloseAdapter(adapter);
+        ses->tun_adapter = nullptr;
+        RollbackNetwork(ses->backup, nullptr);
+        return false;
+    }
+    // 8. Маршруты + DNS.
+    if (!ApplyNetwork(ses->backup, luid, phys.luid, phys, err)) {
+        api->EndSession(ses->tun_session);
+        ses->tun_session = nullptr;
+        api->CloseAdapter(adapter);
+        ses->tun_adapter = nullptr;
+        RollbackNetwork(ses->backup, nullptr);
+        return false;
+    }
+    ses->server_ips_text.clear();
+    for (uint32_t ip : serverIpsBe) ses->server_ips_text.push_back(FormatIpv4(ip));
+    LogInfo(L"tun: режим включён, серверы: %ls",
+            Join(ses->server_ips_text, L", ").c_str());
+    return true;
+}
+
+void TeardownTunSession(Session* ses) {
+    if (!ses) return;
+    SetEvent(ses->session_stop);
+    if (ses->pipe) DisconnectNamedPipe(ses->pipe);
+    if (ses->reader_thread) {
+        CancelSynchronousIo(ses->reader_thread);
+        // Ждём без таймаута: Session лежит на стеке pipe-потока, и
+        // отпускать поток с указателем на него нельзя (use-after-free).
+        // Если поток завис, службу завершит SCM, а сеть вернёт следующий
+        // старт по «грязному флагу».
+        WaitForSingleObject(ses->reader_thread, INFINITE);
+        CloseHandle(ses->reader_thread);
+        ses->reader_thread = nullptr;
+    }
+    if (ses->tun_thread) {
+        CancelSynchronousIo(ses->tun_thread);
+        WaitForSingleObject(ses->tun_thread, INFINITE);
+        CloseHandle(ses->tun_thread);
+        ses->tun_thread = nullptr;
+    }
+    if (ses->api && ses->tun_session) {
+        ses->api->EndSession(ses->tun_session);
+        ses->tun_session = nullptr;
+    }
+    if (ses->api && ses->tun_adapter) {
+        ses->api->CloseAdapter(ses->tun_adapter);
+        ses->tun_adapter = nullptr;
+    }
+    if (ses->backup_written) {
+        std::wstring rerr;
+        if (!RollbackNetwork(ses->backup, &rerr)) {
+            LogErr(L"tun: откат неполный: %ls", rerr.c_str());
+        }
+        ses->backup_written = false;
+    }
+    if (ses->tun_read_event) ses->tun_read_event = nullptr;
+}
+
+// ===========================================================================
+//  Потоки сессии: pipe -> TUN и TUN -> pipe
+// ===========================================================================
+
+DWORD WINAPI SessionReaderThread(LPVOID param) {
+    Session* ses = static_cast<Session*>(param);
+    LogInfo(L"pipe: поток чтения пакетов запущен");
+    try {
+    for (;;) {
+        uint8_t type = 0;
+        std::vector<uint8_t> payload;
+        if (!ReadFrameBlocking(ses->pipe, &type, &payload)) break;
+        if (type == kFramePacket) {
+            if (payload.size() < 20 || payload.size() > kMaxFramePayload) {
+                LogWarn(L"tun: отброшен пакет недопустимого размера (%lu)",
+                        (unsigned long)payload.size());
+                continue;
+            }
+            BYTE* buf = ses->api->AllocateSendPacket(
+                ses->tun_session, (DWORD)payload.size());
+            if (!buf) {
+                LogWarn(L"tun: SendPacket buffer full, пакет отброшен");
+                continue;
+            }
+            std::memcpy(buf, payload.data(), payload.size());
+            ses->api->SendPacket(ses->tun_session, buf);
+        } else if (type == kFramePing) {
+            SendFrame(ses->pipe, &ses->write_cs, kFramePong, payload.data(),
+                      payload.size());
+        } else if (type == kFrameStop) {
+            SendStatusAndFlush(ses->pipe, &ses->write_cs, 0, L"остановлено");
+            break;
+        } else if (type == kFrameStart) {
+            SendStatusFrame(ses->pipe, &ses->write_cs, 1, L"режим уже включён");
+        } else {
+            LogWarn(L"pipe: неизвестный тип кадра %u", (unsigned)type);
+            break;
+        }
+    }
+    } catch (...) {
+        // Не даём исключению убить службу: считаем сессию аварийной,
+        // supervisor выполнит откат, а «грязный флаг» страхует перезапуск.
+        LogErr(L"pipe: необработанное исключение в потоке чтения пакетов");
+    }
+    SetEvent(ses->session_stop);
+    LogInfo(L"pipe: поток чтения пакетов завершён");
+    return 0;
+}
+
+DWORD WINAPI SessionTunThread(LPVOID param) {
+    Session* ses = static_cast<Session*>(param);
+    LogInfo(L"tun: поток чтения Wintun запущен");
+    HANDLE waits[2] = {ses->session_stop, ses->tun_read_event};
+    try {
+    for (;;) {
+        DWORD size = 0;
+        BYTE* pkt = ses->api->ReceivePacket(ses->tun_session, &size);
+        if (pkt) {
+            if (size > 0 && size <= kMaxFramePayload) {
+                if (!SendFrame(ses->pipe, &ses->write_cs, kFramePacket, pkt,
+                               size)) {
+                    ses->api->ReleaseReceivePacket(ses->tun_session, pkt);
+                    break;
+                }
+            }
+            ses->api->ReleaseReceivePacket(ses->tun_session, pkt);
+            continue;
+        }
+        DWORD e = GetLastError();
+        if (e == ERROR_NO_MORE_ITEMS) {
+            DWORD w = WaitForMultipleObjects(2, waits, FALSE, 1000);
+            if (w == WAIT_OBJECT_0) break;
+            continue;
+        }
+        if (e == ERROR_HANDLE_EOF) {
+            LogInfo(L"tun: адаптер завершает работу");
+            break;
+        }
+        LogWarn(L"tun: WintunReceivePacket: %ls", WinErrText(e).c_str());
+        break;
+    }
+    } catch (...) {
+        LogErr(L"tun: необработанное исключение в потоке чтения Wintun");
+    }
+    SetEvent(ses->session_stop);
+    LogInfo(L"tun: поток чтения Wintun завершён");
+    return 0;
+}
+
+// ===========================================================================
+//  Pipe-сервер службы
+// ===========================================================================
+
+struct Runtime {
+    HANDLE stop_event = nullptr;
+    HANDLE pipe_thread = nullptr;
+    DWORD pipe_thread_id = 0;
+    CRITICAL_SECTION cs{};
+    bool cs_ready = false;
+};
+
+Runtime g_rt;
+
+HANDLE CreatePipeInstance() {
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    // SYSTEM и администраторы — полный доступ, обычные пользователи — чтение
+    // и запись (им нужно управлять режимом из GUI).
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)", SDDL_REVISION_1, &sd,
+            nullptr)) {
+        sa.lpSecurityDescriptor = sd;
+    }
+    HANDLE h = CreateNamedPipeW(
+        kPipeName, PIPE_ACCESS_DUPLEX,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT |
+            PIPE_REJECT_REMOTE_CLIENTS,
+        1, 256 * 1024, 256 * 1024, 0, &sa);
+    if (sd) LocalFree(sd);
+    return h;
+}
+
+DWORD WINAPI PipeServerThread(LPVOID /*param*/) {
+    LogInfo(L"pipe: сервер запущен");
+    try {
+    while (!StopRequested(g_rt.stop_event)) {
+        HANDLE pipe = CreatePipeInstance();
+        if (pipe == INVALID_HANDLE_VALUE) {
+            DWORD e = GetLastError();
+            LogErr(L"pipe: CreateNamedPipe: %ls", WinErrText(e).c_str());
+            Sleep(1000);
+            continue;
+        }
+        bool connected = false;
+        for (;;) {
+            BOOL ok = ConnectNamedPipe(pipe, nullptr);
+            DWORD e = GetLastError();
+            if (ok || e == ERROR_PIPE_CONNECTED) {
+                connected = true;
+                break;
+            }
+            if (e == ERROR_OPERATION_ABORTED || e == ERROR_INVALID_HANDLE ||
+                StopRequested(g_rt.stop_event)) {
+                break;
+            }
+            LogWarn(L"pipe: ConnectNamedPipe: %ls", WinErrText(e).c_str());
+            break;
+        }
+        if (!connected) {
+            CloseHandle(pipe);
+            if (StopRequested(g_rt.stop_event)) break;
+            Sleep(200);
+            continue;
+        }
+        LogInfo(L"pipe: клиент подключился");
+        // Командная фаза: ждём START, отвечаем на PING, STOP до старта.
+        std::vector<uint32_t> serverIps;
+        bool gotStart = false;
+        bool fatal = false;
+        while (!StopRequested(g_rt.stop_event)) {
+            uint8_t type = 0;
+            std::vector<uint8_t> payload;
+            if (!ReadFrameBlocking(pipe, &type, &payload)) {
+                fatal = true;
+                break;
+            }
+            if (type == kFramePing) {
+                SendFrame(pipe, nullptr, kFramePong, payload.data(),
+                          (unsigned long)payload.size());
+            } else if (type == kFrameStart) {
+                if (!ParseStartPayload(payload, &serverIps)) {
+                    SendStatusFrame(pipe, nullptr, 1,
+                                    L"START: некорректный список IP серверов");
+                    continue;
+                }
+                gotStart = true;
+                break;
+            } else if (type == kFrameStop) {
+                SendStatusAndFlush(pipe, nullptr, 0, L"остановлено");
+                fatal = true;
+                break;
+            } else if (type == kFramePacket) {
+                LogWarn(L"pipe: пакет до START — отброшен");
+            } else {
+                LogWarn(L"pipe: неизвестный тип кадра %u в командной фазе",
+                        (unsigned)type);
+                SendStatusFrame(pipe, nullptr, 1, L"неизвестный тип кадра");
+            }
+        }
+        if (!gotStart || fatal || StopRequested(g_rt.stop_event)) {
+            DisconnectNamedPipe(pipe);
+            CloseHandle(pipe);
+            continue;
+        }
+        // Запуск TUN и транспорт.
+        Session ses;
+        ses.pipe = pipe;
+        ses.session_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        InitializeCriticalSection(&ses.write_cs);
+        WintunApi api;
+        std::wstring err;
+        bool started = false;
+        if (!api.Load(ExeDir(), &err)) {
+            SendStatusAndFlush(pipe, nullptr, 1, L"wintun: " + err);
+            LogErr(L"tun: %ls", err.c_str());
+        } else {
+            started = StartTunSession(&api, serverIps, &ses, &err);
+            if (!started) {
+                SendStatusAndFlush(pipe, nullptr, 1, err);
+                LogErr(L"tun: включение не удалось: %ls", err.c_str());
+            }
+        }
+        if (!started) {
+            api.Unload();
+            DeleteCriticalSection(&ses.write_cs);
+            CloseHandle(ses.session_stop);
+            DisconnectNamedPipe(pipe);
+            CloseHandle(pipe);
+            continue;
+        }
+        SendStatusFrame(pipe, nullptr, 0, L"режим включён");
+        DWORD clientPid = 0;
+        GetNamedPipeClientProcessId(pipe, &clientPid);
+        std::wstring since = ses.backup.created;
+        WriteStateFile(true, ses.adapter_alias, ses.server_ips_text, since,
+                       clientPid);
+        ses.reader_thread =
+            CreateThread(nullptr, 0, SessionReaderThread, &ses, 0, nullptr);
+        ses.tun_thread =
+            CreateThread(nullptr, 0, SessionTunThread, &ses, 0, nullptr);
+        if (!ses.reader_thread || !ses.tun_thread) {
+            LogErr(L"tun: не удалось создать рабочие потоки");
+            SetEvent(ses.session_stop);
+        }
+        // Наблюдение: ждём остановку службы или конца сессии.
+        HANDLE waits[2] = {g_rt.stop_event, ses.session_stop};
+        WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+        LogInfo(L"tun: выключение режима");
+        TeardownTunSession(&ses);
+        api.Unload();
+        DeleteCriticalSection(&ses.write_cs);
+        CloseHandle(ses.session_stop);
+        DisconnectNamedPipe(pipe);
+        CloseHandle(pipe);
+        LogInfo(L"pipe: клиент отключён, режим выключен");
+    }
+    } catch (...) {
+        // Без pipe-сервера служба бесполезна: просим SCM остановить её,
+        // следующий старт сначала восстановит сеть по «грязному флагу».
+        LogErr(L"pipe: необработанное исключение в pipe-сервере");
+        if (g_rt.stop_event) SetEvent(g_rt.stop_event);
+    }
+    LogInfo(L"pipe: сервер остановлен");
+    return 0;
+}
+
+// ===========================================================================
+//  Служба Windows
+// ===========================================================================
+
+SERVICE_STATUS_HANDLE g_ss_handle = nullptr;
+SERVICE_STATUS g_ss{};
+
+std::wstring ServiceStateText(DWORD state) {
+    switch (state) {
+    case SERVICE_STOPPED: return L"остановлена";
+    case SERVICE_START_PENDING: return L"запускается";
+    case SERVICE_STOP_PENDING: return L"останавливается";
+    case SERVICE_RUNNING: return L"работает";
+    case SERVICE_CONTINUE_PENDING: return L"продолжается";
+    case SERVICE_PAUSE_PENDING: return L"приостанавливается";
+    case SERVICE_PAUSED: return L"приостановлена";
+    default: return WFormat(L"неизвестное состояние %lu", (unsigned long)state);
+    }
+}
+
+DWORD WINAPI ServiceCtrlHandler(DWORD ctrl, DWORD eventType, LPVOID eventData,
+                               LPVOID context) {
+    (void)eventType;
+    (void)eventData;
+    (void)context;
+    switch (ctrl) {
+    case SERVICE_CONTROL_STOP:
+    case SERVICE_CONTROL_SHUTDOWN:
+    case SERVICE_CONTROL_PRESHUTDOWN:
+        if (g_ss.dwCurrentState == SERVICE_RUNNING) {
+            g_ss.dwCurrentState = SERVICE_STOP_PENDING;
+            g_ss.dwWaitHint = 45000;
+            g_ss.dwCheckPoint = 1;
+            SetServiceStatus(g_ss_handle, &g_ss);
+        }
+        if (g_rt.stop_event) SetEvent(g_rt.stop_event);
+        return NO_ERROR;
+    case SERVICE_CONTROL_INTERROGATE:
+        return NO_ERROR;
+    default:
+        return ERROR_CALL_NOT_IMPLEMENTED;
+    }
+}
+
+void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
+    g_ss_handle = RegisterServiceCtrlHandlerExW(kServiceName, ServiceCtrlHandler,
+                                                nullptr);
+    if (!g_ss_handle) return;
+    std::memset(&g_ss, 0, sizeof(g_ss));
+    g_ss.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    g_ss.dwCurrentState = SERVICE_START_PENDING;
+    g_ss.dwWaitHint = 60000;
+    g_ss.dwCheckPoint = 1;
+    SetServiceStatus(g_ss_handle, &g_ss);
+
+    std::wstring dirErr;
+    EnsureDirectoryAcl(DataDir(), true, &dirErr);
+    LogInit();
+    LogInfo(L"служба: старт (версия %ls)", kHelperVersion);
+
+    g_rt.stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    InitializeCriticalSection(&g_rt.cs);
+    g_rt.cs_ready = true;
+
+    // 1. Сначала — восстановление после падения/перезагрузки. Несколько
+    //    попыток: на старте системы сеть/сетевые службы могут быть ещё не
+    //    готовы, а оставлять чужой DNS/маршруты нельзя.
+    if (DirtyFlagExists()) {
+        LogWarn(L"служба: найден грязный флаг — восстанавливаю сеть из снимка");
+        std::wstring report;
+        bool restored = false;
+        for (int attempt = 1; attempt <= 3 && !restored; attempt++) {
+            restored = RollbackFromFile(&report);
+            if (restored) {
+                LogInfo(L"служба: сеть восстановлена (попытка %d)", attempt);
+            } else {
+                LogErr(L"служба: попытка %d восстановления не удалась: %ls",
+                       attempt, report.c_str());
+                if (attempt < 3) Sleep(2000);
+            }
+        }
+        if (!restored) {
+            LogErr(L"служба: ВНИМАНИЕ: сеть не восстановлена, TUN-режим будет "
+                   L"отклонять START до успешного отката");
+        }
+    } else if (FileExists(BackupPath())) {
+        LogWarn(L"служба: снимок без грязного флага (сеть не менялась) — удаляю");
+        DeleteBackupFile();
+    } else if (FileExists(StatePath())) {
+        // После аварии state мог остаться active=true — сбрасываем.
+        WriteStateFile(false, std::wstring(), {}, IsoNow(), 0);
+    }
+
+    g_ss.dwCurrentState = SERVICE_RUNNING;
+    g_ss.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN |
+                              SERVICE_ACCEPT_PRESHUTDOWN;
+    g_ss.dwCheckPoint = 0;
+    g_ss.dwWaitHint = 0;
+    SetServiceStatus(g_ss_handle, &g_ss);
+
+    // 2. Pipe-сервер.
+    g_rt.pipe_thread =
+        CreateThread(nullptr, 0, PipeServerThread, nullptr, CREATE_SUSPENDED, nullptr);
+    if (!g_rt.pipe_thread) {
+        LogErr(L"служба: не удалось создать поток pipe-сервера: %ls",
+               WinErrText(GetLastError()).c_str());
+        SetEvent(g_rt.stop_event);
+    } else {
+        g_rt.pipe_thread_id = GetThreadId(g_rt.pipe_thread);
+        ResumeThread(g_rt.pipe_thread);
+    }
+
+    WaitForSingleObject(g_rt.stop_event, INFINITE);
+    LogInfo(L"служба: остановка по запросу SCM");
+    g_ss.dwCurrentState = SERVICE_STOP_PENDING;
+    g_ss.dwWaitHint = 45000;
+    g_ss.dwCheckPoint = 2;
+    SetServiceStatus(g_ss_handle, &g_ss);
+
+    if (g_rt.pipe_thread) {
+        CancelSynchronousIo(g_rt.pipe_thread);
+        DWORD w = WaitForSingleObject(g_rt.pipe_thread, 60000);
+        if (w != WAIT_OBJECT_0)
+            LogErr(L"служба: pipe-сервер не завершился за 60 секунд");
+        CloseHandle(g_rt.pipe_thread);
+        g_rt.pipe_thread = nullptr;
+    }
+    if (g_rt.cs_ready) {
+        DeleteCriticalSection(&g_rt.cs);
+        g_rt.cs_ready = false;
+    }
+    CloseHandle(g_rt.stop_event);
+    g_rt.stop_event = nullptr;
+
+    LogInfo(L"служба: остановлена");
+    LogShutdown();
+    g_ss.dwCurrentState = SERVICE_STOPPED;
+    g_ss.dwCheckPoint = 0;
+    g_ss.dwWaitHint = 0;
+    SetServiceStatus(g_ss_handle, &g_ss);
+}
+
+int RunService() {
+    SERVICE_TABLE_ENTRYW table[] = {
+        {const_cast<LPWSTR>(kServiceName), ServiceMain},
+        {nullptr, nullptr},
+    };
+    if (!StartServiceCtrlDispatcherW(table)) {
+        DWORD e = GetLastError();
+        if (e == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT) {
+            PrintErrorLine(L"myproxy-tun: режим --service запускается только "
+                           L"диспетчером служб (SCM).");
+            PrintLine(L"Для установки и запуска используйте --install.");
+        } else {
+            PrintErrorLine(L"myproxy-tun: StartServiceCtrlDispatcher: " +
+                           WinErrText(e));
+        }
+        return kExitError;
+    }
+    return kExitOk;
+}
+
+// ===========================================================================
+//  Управление службой (SCM)
+// ===========================================================================
+
+SC_HANDLE OpenSvcManager(DWORD access) {
+    return OpenSCManagerW(nullptr, nullptr, access);
+}
+
+struct ServiceQuery {
+    bool installed = false;
+    bool access_denied = false;
+    DWORD state = 0;
+};
+
+ServiceQuery QueryServiceState() {
+    ServiceQuery q;
+    SC_HANDLE scm = OpenSvcManager(SC_MANAGER_CONNECT);
+    if (!scm) return q;
+    SC_HANDLE svc = OpenServiceW(scm, kServiceName, SERVICE_QUERY_STATUS);
+    if (!svc) {
+        DWORD e = GetLastError();
+        if (e == ERROR_ACCESS_DENIED) {
+            q.installed = true;
+            q.access_denied = true;
+        }
+        CloseServiceHandle(scm);
+        return q;
+    }
+    q.installed = true;
+    SERVICE_STATUS_PROCESS ssp{};
+    DWORD need = 0;
+    if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, (LPBYTE)&ssp,
+                             sizeof(ssp), &need))
+        q.state = ssp.dwCurrentState;
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return q;
+}
+
+bool WaitServiceState(DWORD want, DWORD timeoutMs, std::wstring* err) {
+    ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    for (;;) {
+        ServiceQuery q = QueryServiceState();
+        if (q.state == want) return true;
+        if (GetTickCount64() >= deadline) {
+            if (err)
+                *err = WFormat(L"служба не перешла в состояние \"%ls\" за %u мс",
+                               ServiceStateText(want).c_str(), timeoutMs);
+            return false;
+        }
+        Sleep(200);
+    }
+}
+
+bool ServiceExists() {
+    SC_HANDLE scm = OpenSvcManager(SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    SC_HANDLE svc = OpenServiceW(scm, kServiceName, SERVICE_QUERY_STATUS);
+    bool exists = svc != nullptr;
+    if (svc) CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return exists;
+}
+
+bool StopServiceAndWait(DWORD timeoutMs, std::wstring* err) {
+    SC_HANDLE scm = OpenSvcManager(SC_MANAGER_CONNECT);
+    if (!scm) {
+        if (err) *err = L"OpenSCManager: " + WinErrText(GetLastError());
+        return false;
+    }
+    SC_HANDLE svc = OpenServiceW(scm, kServiceName,
+                                 SERVICE_STOP | SERVICE_QUERY_STATUS);
+    if (!svc) {
+        DWORD e = GetLastError();
+        CloseServiceHandle(scm);
+        if (e == ERROR_SERVICE_DOES_NOT_EXIST) return true;
+        if (err) *err = L"OpenService(stop): " + WinErrText(e);
+        return false;
+    }
+    SERVICE_STATUS st{};
+    if (!ControlService(svc, SERVICE_CONTROL_STOP, &st)) {
+        DWORD e = GetLastError();
+        if (e != ERROR_SERVICE_NOT_ACTIVE) {
+            if (err) *err = L"ControlService(STOP): " + WinErrText(e);
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            return false;
+        }
+    }
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    if (err) err->clear();
+    std::wstring werr;
+    if (!WaitServiceState(SERVICE_STOPPED, timeoutMs, &werr)) {
+        if (err) *err = werr;
+        return false;
+    }
+    return true;
+}
+
+bool StartServiceAndWait(DWORD timeoutMs, std::wstring* err) {
+    SC_HANDLE scm = OpenSvcManager(SC_MANAGER_CONNECT);
+    if (!scm) {
+        if (err) *err = L"OpenSCManager: " + WinErrText(GetLastError());
+        return false;
+    }
+    SC_HANDLE svc = OpenServiceW(scm, kServiceName,
+                                 SERVICE_START | SERVICE_QUERY_STATUS);
+    if (!svc) {
+        if (err) *err = L"OpenService(start): " + WinErrText(GetLastError());
+        CloseServiceHandle(scm);
+        return false;
+    }
+    if (!StartServiceW(svc, 0, nullptr)) {
+        DWORD e = GetLastError();
+        if (e != ERROR_SERVICE_ALREADY_RUNNING) {
+            if (err) *err = L"StartService: " + WinErrText(e);
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            return false;
+        }
+    }
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    std::wstring werr;
+    if (!WaitServiceState(SERVICE_RUNNING, timeoutMs, &werr)) {
+        if (err) *err = werr;
+        return false;
+    }
+    return true;
+}
+
+// ===========================================================================
+//  Установка / удаление
+// ===========================================================================
+
+int RelaunchElevated(const std::wstring& args, bool wait) {
+    std::wstring exe = ExePath();
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = L"runas";
+    sei.lpFile = exe.c_str();
+    sei.lpParameters = args.c_str();
+    sei.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&sei)) {
+        DWORD e = GetLastError();
+        if (e == ERROR_CANCELLED) return kExitCancelled;
+        PrintErrorLine(L"не удалось запустить с правами администратора: " +
+                       WinErrText(e));
+        return kExitError;
+    }
+    if (!wait) {
+        if (sei.hProcess) CloseHandle(sei.hProcess);
+        return kExitOk;
+    }
+    WaitForSingleObject(sei.hProcess, 600000);
+    DWORD ec = (DWORD)-1;
+    GetExitCodeProcess(sei.hProcess, &ec);
+    CloseHandle(sei.hProcess);
+    return (int)ec;
+}
+
+bool CopyFileReplace(const std::wstring& src, const std::wstring& dst,
+                     std::wstring* err) {
+    if (!CopyFileW(src.c_str(), dst.c_str(), FALSE)) {
+        if (err)
+            *err = L"не удалось скопировать " + src + L" -> " + dst + L": " +
+                   WinErrText(GetLastError());
+        return false;
+    }
+    return true;
+}
+
+bool InstallFiles(std::wstring* err) {
+    std::wstring srcExe = ExePath();
+    std::wstring dstExe = InstallDir() + L"\\" + kHelperExeName;
+    if (_wcsicmp(srcExe.c_str(), dstExe.c_str()) != 0) {
+        if (!CopyFileReplace(srcExe, dstExe, err)) return false;
+    }
+    std::wstring srcDll = FindSourceWintunDll();
+    if (srcDll.empty()) {
+        if (err)
+            *err = L"не найден wintun.dll (ожидался рядом с myproxy-tun.exe "
+                   L"или в cpp\\third_party\\wintun\\amd64)";
+        return false;
+    }
+    if (!CopyFileReplace(srcDll, InstallDir() + L"\\wintun.dll", err))
+        return false;
+    // Лицензия Wintun — кладём рядом для соблюдения условий распространения.
+    std::wstring srcLic = ExeDir() + L"\\..\\third_party\\wintun\\LICENSE.txt";
+    if (FileExists(srcLic))
+        CopyFileW(srcLic.c_str(), (InstallDir() + L"\\wintun-LICENSE.txt").c_str(),
+                  FALSE);
+    return true;
+}
+
+bool ServiceCreateOrUpdate(std::wstring* err) {
+    SC_HANDLE scm = OpenSvcManager(SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT);
+    if (!scm) {
+        if (err) *err = L"OpenSCManager(CREATE): " + WinErrText(GetLastError());
+        return false;
+    }
+    std::wstring bin = L"\"" + InstallDir() + L"\\" + kHelperExeName + L"\" --service";
+    const DWORD rights = SERVICE_CHANGE_CONFIG | SERVICE_QUERY_CONFIG |
+                         SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP |
+                         SERVICE_QUERY_STATUS;
+    SC_HANDLE svc = OpenServiceW(scm, kServiceName, rights);
+    bool ok = true;
+    if (svc) {
+        if (!ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, SERVICE_AUTO_START,
+                                  SERVICE_NO_CHANGE, bin.c_str(), nullptr,
+                                  nullptr, nullptr, nullptr, nullptr, nullptr)) {
+            if (err) *err = L"ChangeServiceConfig: " + WinErrText(GetLastError());
+            ok = false;
+        }
+    } else {
+        DWORD e = GetLastError();
+        if (e != ERROR_SERVICE_DOES_NOT_EXIST) {
+            if (err) *err = L"OpenService: " + WinErrText(e);
+            CloseServiceHandle(scm);
+            return false;
+        }
+        svc = CreateServiceW(
+            scm, kServiceName, kServiceDisplayName, rights,
+            SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+            bin.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr);
+        if (!svc) {
+            if (err) *err = L"CreateService: " + WinErrText(GetLastError());
+            CloseServiceHandle(scm);
+            return false;
+        }
+        LogInfo(L"install: служба %ls создана", kServiceName);
+    }
+    if (ok) {
+        SERVICE_DESCRIPTIONW desc{};
+        desc.lpDescription = const_cast<LPWSTR>(
+            L"Служба TUN-режима «Лазейки»: создаёт TUN-адаптер Wintun, "
+            L"настраивает сеть и гарантированно откатывает её при остановке.");
+        if (!ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc)) {
+            LogWarn(L"install: не удалось задать описание службы: %ls",
+                    WinErrText(GetLastError()).c_str());
+        }
+        SC_ACTION actions[3] = {{SC_ACTION_RESTART, 5000},
+                                {SC_ACTION_RESTART, 15000},
+                                {SC_ACTION_RESTART, 60000}};
+        SERVICE_FAILURE_ACTIONSW fa{};
+        fa.dwResetPeriod = 86400;
+        fa.cActions = 3;
+        fa.lpsaActions = actions;
+        if (!ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS, &fa)) {
+            LogWarn(L"install: не удалось задать восстановление после падений: %ls",
+                    WinErrText(GetLastError()).c_str());
+        }
+        SERVICE_FAILURE_ACTIONS_FLAG flag{};
+        flag.fFailureActionsOnNonCrashFailures = TRUE;
+        ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &flag);
+        SERVICE_PRESHUTDOWN_INFO psi{};
+        psi.dwPreshutdownTimeout = 60000;
+        if (!ChangeServiceConfig2W(svc, SERVICE_CONFIG_PRESHUTDOWN_INFO, &psi)) {
+            LogWarn(L"install: pre-shutdown не задан: %ls",
+                    WinErrText(GetLastError()).c_str());
+        }
+    }
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return ok;
+}
+
+bool WriteUninstallRegistry(std::wstring* err) {
+    HKEY key = nullptr;
+    DWORD disp = 0;
+    LSTATUS st = RegCreateKeyExW(HKEY_LOCAL_MACHINE, kRegUninstallKey, 0, nullptr,
+                                 0, KEY_WRITE | KEY_WOW64_64KEY, nullptr, &key,
+                                 &disp);
+    if (st != ERROR_SUCCESS) {
+        if (err) *err = L"RegCreateKeyEx(Uninstall): " + WinErrText(st);
+        return false;
+    }
+    std::wstring exe = InstallDir() + L"\\" + kHelperExeName;
+    auto setStr = [&](const wchar_t* name, const std::wstring& value) {
+        RegSetValueExW(key, name, 0, REG_SZ, (const BYTE*)value.c_str(),
+                       (DWORD)((value.size() + 1) * sizeof(wchar_t)));
+    };
+    setStr(L"DisplayName", L"Лазейка — служба TUN-режима");
+    setStr(L"DisplayVersion", kHelperVersion);
+    setStr(L"Publisher", L"Лазейка");
+    setStr(L"InstallLocation", InstallDir());
+    setStr(L"DisplayIcon", exe);
+    setStr(L"UninstallString", L"\"" + exe + L"\" --uninstall");
+    setStr(L"QuietUninstallString", L"\"" + exe + L"\" --uninstall --quiet");
+    DWORD one = 1;
+    RegSetValueExW(key, L"NoModify", 0, REG_DWORD, (const BYTE*)&one, sizeof(one));
+    RegSetValueExW(key, L"NoRepair", 0, REG_DWORD, (const BYTE*)&one, sizeof(one));
+    RegCloseKey(key);
+    return true;
+}
+
+void DeleteUninstallRegistry() {
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, kRegUninstallKey);
+}
+
+bool DeleteServiceIfExists(std::wstring* err) {
+    SC_HANDLE scm = OpenSvcManager(SC_MANAGER_CONNECT);
+    if (!scm) {
+        if (err) *err = L"OpenSCManager: " + WinErrText(GetLastError());
+        return false;
+    }
+    SC_HANDLE svc = OpenServiceW(scm, kServiceName, DELETE | SERVICE_QUERY_STATUS);
+    if (!svc) {
+        DWORD e = GetLastError();
+        CloseServiceHandle(scm);
+        if (e == ERROR_SERVICE_DOES_NOT_EXIST) return true;
+        if (err) *err = L"OpenService(DELETE): " + WinErrText(e);
+        return false;
+    }
+    bool ok = true;
+    if (!DeleteService(svc)) {
+        DWORD e = GetLastError();
+        if (e != ERROR_SERVICE_MARKED_FOR_DELETE) {
+            if (err) *err = L"DeleteService: " + WinErrText(e);
+            ok = false;
+        }
+    }
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    if (ok) LogInfo(L"uninstall: служба %ls удалена", kServiceName);
+    return ok;
+}
+
+bool DeleteInstallFiles(std::wstring* err) {
+    std::wstring dir = InstallDir();
+    DeleteFileW((dir + L"\\wintun.dll").c_str());
+    DeleteFileW((dir + L"\\wintun-LICENSE.txt").c_str());
+    std::wstring exe = dir + L"\\" + kHelperExeName;
+    if (!DeleteFileW(exe.c_str()) && FileExists(exe)) {
+        // exe запущен из этого каталога — удалим после перезагрузки.
+        if (!MoveFileExW(exe.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT)) {
+            if (err)
+                *err = L"не удалось удалить " + exe + L" (и запланировать): " +
+                       WinErrText(GetLastError());
+            return false;
+        }
+        LogWarn(L"uninstall: файл %ls будет удалён после перезагрузки", exe.c_str());
+    }
+    if (!RemoveDirectoryW(dir.c_str())) {
+        DWORD e = GetLastError();
+        if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) {
+            MoveFileExW(dir.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+            LogWarn(L"uninstall: каталог %ls будет удалён после перезагрузки",
+                    dir.c_str());
+        }
+    }
+    return true;
+}
+
+bool DeleteDataFiles() {
+    DeleteFileW(DirtyPath().c_str());
+    DeleteFileW(BackupPath().c_str());
+    DeleteFileW(StatePath().c_str());
+    std::wstring dir = DataDir();
+    bool logDeleted = DeleteFileW(LogPath().c_str()) != FALSE;
+    if (!logDeleted && FileExists(LogPath()))
+        MoveFileExW(LogPath().c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    if (!RemoveDirectoryW(dir.c_str()) &&
+        (GetLastError() != ERROR_FILE_NOT_FOUND &&
+         GetLastError() != ERROR_PATH_NOT_FOUND)) {
+        MoveFileExW(dir.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        LogWarn(L"uninstall: каталог данных будет удалён после перезагрузки");
+    }
+    return true;
+}
+
+// ===========================================================================
+//  Статус
+// ===========================================================================
+
+void ReadStateFile(bool* active, std::wstring* adapter, std::wstring* since,
+                   std::vector<std::wstring>* ips, DWORD* clientPid) {
+    *active = false;
+    adapter->clear();
+    since->clear();
+    ips->clear();
+    if (clientPid) *clientPid = 0;
+    std::string text;
+    if (!FileExists(StatePath()) || !ReadFileUtf8(StatePath(), &text, nullptr))
+        return;
+    bool ok = false;
+    mpx::J j = mpx::J::parse(text, &ok);
+    if (!ok || j.type != mpx::J::OBJ) return;
+    *active = j.flag("active", false);
+    *adapter = Utf8ToWide(j.str("adapter"));
+    *since = Utf8ToWide(j.str("since"));
+    if (clientPid) *clientPid = (DWORD)j.num("client_pid", 0);
+    if (const mpx::J* arr = j.get("server_ips")) {
+        for (const auto& v : arr->a) ips->push_back(Utf8ToWide(v.s));
+    }
+}
+
+bool QueryStatusInternal(Status* out) {
+    if (!out) return false;
+    *out = Status{};
+    out->admin = IsElevated();
+    ServiceQuery q = QueryServiceState();
+    out->installed = q.installed;
+    out->access_denied = q.access_denied;
+    out->service_state = q.state;
+    out->running = q.state == SERVICE_RUNNING;
+    out->stop_pending = q.state == SERVICE_STOP_PENDING;
+    out->service_state_text = q.access_denied
+                                  ? L"нет прав прочитать состояние"
+                                  : (q.installed ? ServiceStateText(q.state)
+                                                 : L"не установлена");
+    out->dirty = DirtyFlagExists();
+    out->backup_present = FileExists(BackupPath());
+    bool active = false;
+    std::wstring adapter, since;
+    std::vector<std::wstring> ips;
+    DWORD clientPid = 0;
+    ReadStateFile(&active, &adapter, &since, &ips, &clientPid);
+    out->tunnel_active = active && out->running && !out->dirty;
+    out->since = since;
+    if (!ips.empty()) out->server_ips = Join(ips, L", ");
+    // Имя адаптера: из состояния, иначе из снимка, иначе ищем Wintun-адаптер.
+    std::wstring alias = adapter;
+    if (alias.empty() && out->backup_present) {
+        Backup b;
+        if (ReadBackupFile(&b, nullptr)) alias = b.adapter_alias;
+    }
+    AdapterInfo ai;
+    if (!alias.empty() && FindAdapterByAlias(alias, &ai)) {
+        out->tun_adapter_present = true;
+        out->tun_adapter_name = ai.alias;
+    } else {
+        std::vector<AdapterInfo> list;
+        if (ListAdapters(&list)) {
+            for (const auto& a : list) {
+                if (!a.wintun || !IsOurTunAliasName(a.alias)) continue;
+                out->tun_adapter_present = true;
+                out->tun_adapter_name = a.alias;
+                break;
+            }
+        }
+    }
+    if (out->dirty) {
+        out->message = L"найден грязный флаг: сеть могла остаться перенаправлена";
+    } else if (!out->installed) {
+        out->message = L"служба не установлена";
+    } else if (!out->running) {
+        out->message = L"служба остановлена";
+    } else if (out->tunnel_active) {
+        out->message = L"TUN-режим включён";
+    } else {
+        out->message = L"служба готова, TUN-режим выключен";
+    }
+    return true;
+}
+
+int CmdStatus(bool json) {
+    Status st;
+    QueryStatus(&st);
+    if (st.dirty && st.admin) {
+        std::wstring report;
+        bool ok = RollbackFromFile(&report);
+        PrintLine(L"--- аварийное восстановление сети ---");
+        PrintLine(ok ? L"сеть восстановлена из снимка: " + report
+                     : L"восстановить не удалось: " + report);
+        QueryStatus(&st);
+    }
+    if (json) {
+        mpx::J root = JObj();
+        JAdd(root, "installed", JBool(st.installed));
+        JAdd(root, "running", JBool(st.running));
+        JAdd(root, "dirty", JBool(st.dirty));
+        JAdd(root, "backup_present", JBool(st.backup_present));
+        JAdd(root, "tun_adapter_present", JBool(st.tun_adapter_present));
+        JAdd(root, "tunnel_active", JBool(st.tunnel_active));
+        JAdd(root, "admin", JBool(st.admin));
+        JAdd(root, "service_state", JNum((int64_t)st.service_state));
+        JAdd(root, "service_state_text", JStr(WideToUtf8(st.service_state_text)));
+        JAdd(root, "tun_adapter_name", JStr(WideToUtf8(st.tun_adapter_name)));
+        JAdd(root, "server_ips", JStr(WideToUtf8(st.server_ips)));
+        JAdd(root, "since", JStr(WideToUtf8(st.since)));
+        JAdd(root, "message", JStr(WideToUtf8(st.message)));
+        PrintLine(Utf8ToWide(root.dump()));
+    } else {
+        PrintLine(L"Служба LazeykaTun: " +
+                  (st.installed
+                       ? st.service_state_text
+                       : std::wstring(L"не установлена")));
+        PrintLine(L"TUN-адаптер:       " +
+                  (st.tun_adapter_present
+                       ? st.tun_adapter_name + L" (" + std::wstring(kTunIp) + L"/32)"
+                       : std::wstring(L"нет")));
+        PrintLine(L"Режим TUN:         " +
+                  (st.tunnel_active
+                       ? std::wstring(L"ВКЛЮЧЁН") +
+                             (st.server_ips.empty() ? L"" : L", серверы: " + st.server_ips)
+                       : std::wstring(L"выключен")));
+        PrintLine(L"Снимок сети:       " +
+                  (st.backup_present ? std::wstring(L"есть") : std::wstring(L"нет")));
+        PrintLine(L"Грязный флаг:      " +
+                  (st.dirty ? std::wstring(L"ЕСТЬ — нужно восстановление сети")
+                            : std::wstring(L"нет")));
+        if (!st.message.empty()) PrintLine(L"Состояние:         " + st.message);
+        if (st.dirty && !st.admin) {
+            PrintLine(L"Подсказка: запустите \"myproxy-tun.exe --restore\" от "
+                      L"администратора (UAC), чтобы вернуть сеть.");
+        }
+    }
+    if (!st.installed) return kExitNotInstalled;
+    if (st.dirty) return kExitNeedsRecovery;
+    if (!st.running) return kExitServiceStopped;
+    return kExitOk;
+}
+
+// ===========================================================================
+//  Команды установки и восстановления
+// ===========================================================================
+
+bool RecoveryIfNeeded(const wchar_t* stage) {
+    if (!DirtyFlagExists()) {
+        // Снимок без грязного флага означает: либо изменения не успели
+        // начаться, либо откат уже прошёл. Переприменять его нельзя —
+        // удаляем, чтобы не затереть настройки, изменённые после отката.
+        if (FileExists(BackupPath())) {
+            LogInfo(L"%ls: снимок без грязного флага — удаляю как устаревший",
+                    stage);
+            DeleteBackupFile();
+        }
+        return true;
+    }
+    LogWarn(L"%ls: откатываю сеть по снимку", stage);
+    std::wstring report;
+    bool ok = RollbackFromFile(&report);
+    if (ok) LogInfo(L"%ls: %ls", stage, report.c_str());
+    else LogErr(L"%ls: откат не удался: %ls", stage, report.c_str());
+    return ok;
+}
+
+int CmdInstall(bool quiet) {
+    if (!IsElevated())
+        return RelaunchElevated(quiet ? L"--install --quiet" : L"--install", true);
+    std::wstring dirErr;
+    EnsureDirectoryAcl(DataDir(), true, &dirErr);
+    LogInit();
+    LogInfo(L"install: начало");
+    std::wstring err;
+    if (!EnsureDirectoryAcl(InstallDir(), true, &err)) {
+        PrintErrorLine(L"Установка не удалась: " + err);
+        LogErr(L"install: %ls", err.c_str());
+        LogShutdown();
+        return kExitError;
+    }
+    if (ServiceExists()) {
+        LogInfo(L"install: останавливаю существующую службу");
+        std::wstring serr;
+        if (!StopServiceAndWait(60000, &serr)) {
+            PrintErrorLine(L"Установка не удалась: не удалось остановить службу: " +
+                           serr);
+            LogErr(L"install: stop service: %ls", serr.c_str());
+            LogShutdown();
+            return kExitError;
+        }
+    }
+    if (!RecoveryIfNeeded(L"install")) {
+        PrintErrorLine(L"Установка не удалась: сеть не удалось вернуть из снимка. "
+                       L"Запустите myproxy-tun.exe --restore и проверьте сеть.");
+        LogShutdown();
+        return kExitError;
+    }
+    if (!InstallFiles(&err)) {
+        PrintErrorLine(L"Установка не удалась: " + err);
+        LogErr(L"install: %ls", err.c_str());
+        LogShutdown();
+        return kExitError;
+    }
+    if (!ServiceCreateOrUpdate(&err)) {
+        PrintErrorLine(L"Установка не удалась: " + err);
+        LogErr(L"install: %ls", err.c_str());
+        LogShutdown();
+        return kExitError;
+    }
+    WriteUninstallRegistry(&err);
+    std::wstring serr;
+    if (!StartServiceAndWait(30000, &serr))
+        LogWarn(L"install: служба не запустилась сразу: %ls", serr.c_str());
+    LogInfo(L"install: готово");
+    if (!quiet) {
+        PrintLine(L"Служба LazeykaTun установлена.");
+        PrintLine(L"Файлы: " + InstallDir());
+        PrintLine(L"Запуск TUN-режима — по команде клиента через pipe " +
+                  std::wstring(kPipeName) + L".");
+        if (!serr.empty()) PrintLine(L"Внимание: " + serr);
+    }
+    LogShutdown();
+    return kExitOk;
+}
+
+int CmdUninstall(bool quiet) {
+    if (!IsElevated())
+        return RelaunchElevated(quiet ? L"--uninstall --quiet" : L"--uninstall",
+                                true);
+    LogInit();
+    LogInfo(L"uninstall: начало");
+    std::wstring err;
+    if (ServiceExists()) {
+        std::wstring serr;
+        if (!StopServiceAndWait(60000, &serr)) {
+            PrintErrorLine(L"Удаление не удалось: служба не остановилась: " + serr);
+            LogErr(L"uninstall: stop: %ls", serr.c_str());
+            LogShutdown();
+            return kExitError;
+        }
+    }
+    // Откатываем сеть, даже если служба уже не работает.
+    RecoveryIfNeeded(L"uninstall");
+    if (DirtyFlagExists()) {
+        PrintErrorLine(L"Внимание: грязный флаг остался — сеть могла остаться "
+                       L"изменённой. Проверьте маршруты и DNS вручную.");
+    }
+    if (!DeleteServiceIfExists(&err)) {
+        PrintErrorLine(L"Удаление службы не удалось: " + err);
+        LogErr(L"uninstall: %ls", err.c_str());
+        LogShutdown();
+        return kExitError;
+    }
+    DeleteUninstallRegistry();
+    DeleteInstallFiles(&err);
+    LogInfo(L"uninstall: готово");
+    LogShutdown();
+    DeleteDataFiles();
+    if (!quiet) {
+        PrintLine(L"Служба LazeykaTun удалена, сеть восстановлена.");
+        if (!err.empty()) PrintLine(L"Внимание: " + err);
+    }
+    return kExitOk;
+}
+
+int CmdStartService() {
+    if (!IsElevated()) return RelaunchElevated(L"--start", true);
+    LogInit();
+    std::wstring err;
+    int rc = kExitError;
+    if (!ServiceExists()) {
+        PrintErrorLine(L"Служба LazeykaTun не установлена. Запустите --install.");
+        rc = kExitNotInstalled;
+    } else if (StartServiceAndWait(30000, &err)) {
+        PrintLine(L"Служба LazeykaTun запущена.");
+        rc = kExitOk;
+    } else {
+        PrintErrorLine(L"Не удалось запустить службу: " + err);
+    }
+    LogShutdown();
+    return rc;
+}
+
+int CmdStopService() {
+    if (!IsElevated()) return RelaunchElevated(L"--stop-service", true);
+    LogInit();
+    std::wstring err;
+    int rc = kExitError;
+    if (!ServiceExists()) {
+        PrintErrorLine(L"Служба LazeykaTun не установлена.");
+        rc = kExitNotInstalled;
+    } else if (StopServiceAndWait(90000, &err)) {
+        PrintLine(L"Служба LazeykaTun остановлена, сеть восстановлена.");
+        rc = kExitOk;
+    } else {
+        PrintErrorLine(L"Не удалось остановить службу: " + err);
+    }
+    LogShutdown();
+    return rc;
+}
+
+int CmdRestore() {
+    if (!IsElevated()) return RelaunchElevated(L"--restore", true);
+    LogInit();
+    LogInfo(L"restore: начало");
+    if (ServiceExists()) {
+        std::wstring serr;
+        StopServiceAndWait(60000, &serr);
+    }
+    bool needed = DirtyFlagExists() || FileExists(BackupPath());
+    int rc = kExitOk;
+    if (!needed) {
+        PrintLine(L"Восстанавливать нечего: снимок сети отсутствует.");
+    } else {
+        std::wstring report;
+        if (RollbackFromFile(&report)) {
+            PrintLine(L"Сеть восстановлена: " + report);
+        } else {
+            PrintErrorLine(L"Восстановить не удалось: " + report);
+            EmergencyCleanup();
+            PrintErrorLine(L"Выполнена аварийная очистка маршрутов/адаптера. "
+                           L"Проверьте DNS вручную.");
+            rc = kExitNeedsRecovery;
+        }
+    }
+    LogShutdown();
+    return rc;
+}
+
+// ===========================================================================
+//  Самопроверки
+// ===========================================================================
+
+int CmdSelftestInternal() {
+    int fails = 0;
+    auto check = [&](bool ok, const char* name) {
+        PrintLine(std::wstring(ok ? L"[ OK ] " : L"[FAIL] ") + Utf8ToWide(name));
+        if (!ok) fails++;
+    };
+
+    // Пути.
+    PrintLine(L"ProgramFiles: " + InstallDir());
+    PrintLine(L"ProgramData:  " + DataDir());
+    check(!InstallDir().empty() && !DataDir().empty(), "пути каталогов");
+
+    // UTF-8 roundtrip.
+    std::wstring ru = L"Проверка сети \"Ethernet 2\" — Лазейка";
+    check(Utf8ToWide(WideToUtf8(ru)) == ru, "UTF-8 roundtrip");
+
+    // IPv4.
+    uint32_t ip = 0;
+    check(ParseIpv4(L"185.164.163.90", &ip) && FormatIpv4(ip) == L"185.164.163.90",
+          "IPv4 parse/format");
+    check(!ParseIpv4(L"300.1.1.1", &ip), "IPv4 отклоняет мусор");
+
+    // START payload.
+    std::vector<uint32_t> ips = {ip};
+    std::vector<uint32_t> back;
+    check(ParseStartPayload(BuildStartPayload(ips), &back) && back == ips,
+          "START payload roundtrip");
+
+    // Кадры через анонимный pipe.
+    bool framingOk = true;
+    {
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+        HANDLE rd = INVALID_HANDLE_VALUE, wr = INVALID_HANDLE_VALUE;
+        if (CreatePipe(&rd, &wr, &sa, 256 * 1024)) {
+            std::vector<uint8_t> pkt(1400);
+            for (size_t i = 0; i < pkt.size(); i++) pkt[i] = (uint8_t)(i * 7);
+            uint8_t type = 0;
+            std::vector<uint8_t> payload;
+            framingOk = SendFrame(wr, nullptr, kFramePacket, pkt.data(),
+                                  pkt.size()) &&
+                        ReadFrameBlocking(rd, &type, &payload) &&
+                        type == kFramePacket && payload == pkt;
+            // Максимальный кадр.
+            std::vector<uint8_t> big(kMaxFramePayload);
+            for (size_t i = 0; i < big.size(); i++) big[i] = (uint8_t)(i * 13);
+            framingOk = framingOk &&
+                        SendFrame(wr, nullptr, kFramePacket, big.data(),
+                                  big.size()) &&
+                        ReadFrameBlocking(rd, &type, &payload) &&
+                        type == kFramePacket && payload == big;
+            CloseHandle(rd);
+            CloseHandle(wr);
+        } else {
+            framingOk = false;
+        }
+    }
+    check(framingOk, "кадры pipe (обычный и максимальный)");
+
+    // Снимок: JSON roundtrip.
+    Backup b;
+    b.created = IsoNow();
+    b.adapter_alias = L"Ethernet 2";
+    b.adapter_guid = GuidToString(kTunAdapterGuid);
+    b.physical_guid = GuidToString(kTunAdapterGuid);
+    b.physical_alias = L"Ethernet";
+    b.physical_next_hop = L"192.168.1.1";
+    b.server_ips = {L"185.164.163.90"};
+    b.dns.guid = GuidToString(kTunAdapterGuid);
+    b.dns.alias = L"Ethernet";
+    b.dns.was_dhcp = false;
+    b.dns.servers = {L"8.8.8.8", L"1.1.1.1"};
+    b.dns_changed = true;
+    b.routes.push_back({false, L"0.0.0.0", 1, true});
+    b.routes.push_back({false, L"185.164.163.90", 32, false});
+    Backup parsed;
+    bool backupOk = BackupFromJsonText(BackupToJsonText(b), &parsed, nullptr);
+    backupOk = backupOk && parsed.adapter_alias == b.adapter_alias &&
+               parsed.physical_next_hop == b.physical_next_hop &&
+               parsed.server_ips == b.server_ips &&
+               parsed.dns.servers == b.dns.servers &&
+               parsed.routes.size() == b.routes.size() &&
+               parsed.routes[1].dest == b.routes[1].dest;
+    check(backupOk, "снимок сети JSON roundtrip");
+
+    // Read-only осмотр системы.
+    PhysicalLink phys;
+    std::wstring perr;
+    bool physOk = FindPhysicalDefaultRoute(&phys, &perr);
+    PrintLine(physOk ? L"физический линк: \"" + phys.alias + L"\", шлюз " +
+                           (phys.next_hop_onlink ? std::wstring(L"on-link")
+                                                 : FormatIpv4(phys.next_hop_be))
+                     : L"физический линк не найден: " + perr);
+    check(physOk, "поиск физического маршрута по умолчанию");
+
+    if (physOk) {
+        DnsSnapshot dns;
+        bool dnsOk = SnapshotDns(phys.guid, phys.alias, &dns, nullptr);
+        PrintLine(L"DNS: " + (dnsOk
+                                 ? (dns.was_dhcp ? std::wstring(L"DHCP")
+                                                 : Join(dns.servers, L", "))
+                                 : std::wstring(L"не прочитан")));
+        check(dnsOk, "снимок DNS (только чтение)");
+    }
+
+    std::vector<AdapterInfo> adapters;
+    bool listOk = ListAdapters(&adapters);
+    PrintLine(WFormat(L"адаптеров в системе: %lu", (unsigned long)adapters.size()));
+    check(listOk, "перечисление адаптеров");
+
+    std::wstring alias = ChooseFreeTunAlias();
+    PrintLine(L"свободное имя для TUN: " + (alias.empty() ? L"нет" : alias));
+    check(!alias.empty(), "выбор имени TUN-адаптера");
+
+    // Wintun DLL (без создания адаптера).
+    WintunApi api;
+    std::wstring werr;
+    bool wOk = api.Load(ExeDir(), &werr);
+    if (!wOk) PrintLine(L"wintun: " + werr);
+    check(wOk, "загрузка wintun.dll и всех функций");
+    api.Unload();
+
+    // Кадры STATUS.
+    uint8_t code = 0;
+    std::wstring text;
+    check(ParseStatusFrame({0, 'o', 'k'}, &code, &text) && code == 0 &&
+              text == L"ok",
+          "STATUS payload");
+
+    PrintLine(fails == 0 ? L"ВСЕ ПРОВЕРКИ ПРОЙДЕНЫ"
+                         : WFormat(L"ПРОВАЛЕНО ПРОВЕРОК: %d", fails));
+    return fails == 0 ? kExitOk : kExitError;
+}
+
+int CmdSelftest(const std::vector<std::wstring>& ips) {
+    Client client;
+    if (!client.connect(5000)) {
+        PrintErrorLine(L"selftest: служба не отвечает: " + client.last_error());
+        return kExitError;
+    }
+    std::wstring err;
+    if (!client.ping(&err)) {
+        PrintErrorLine(L"selftest: PING не прошёл: " + err);
+        return kExitError;
+    }
+    PrintLine(L"selftest: PING ок");
+    std::vector<std::wstring> servers = ips;
+    if (servers.empty()) servers.push_back(L"1.1.1.1");
+    if (!client.start(servers, &err)) {
+        PrintErrorLine(L"selftest: START не прошёл: " + err);
+        return kExitError;
+    }
+    PrintLine(L"selftest: START ок, ждём 2 секунды");
+    Sleep(2000);
+    std::vector<uint8_t> packet;
+    while (client.receive_packet(&packet, 200)) {
+        PrintLine(WFormat(L"selftest: получен пакет %lu байт", (unsigned long)packet.size()));
+    }
+    if (!client.stop(&err)) {
+        PrintErrorLine(L"selftest: STOP не прошёл: " + err);
+        return kExitError;
+    }
+    PrintLine(L"selftest: STOP ок, сеть должна была вернуться");
+    client.close();
+    return kExitOk;
+}
+
+// Диагностический режим: поднять pipe-сервер в этом процессе, без SCM и без
+// установки. Нужен, чтобы проверять протокол/клиент без прав администратора:
+// TUN-режим в этом режиме честно откажет (нет прав), но PING/STOP и откат
+// ошибок проверяются по-настоящему. Аргумент — сколько секунд работать.
+int CmdPipeConsole(int seconds) {
+    LogInitConsoleOnly();
+    g_rt.stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    InitializeCriticalSection(&g_rt.cs);
+    g_rt.cs_ready = true;
+    g_rt.pipe_thread =
+        CreateThread(nullptr, 0, PipeServerThread, nullptr, 0, nullptr);
+    if (!g_rt.pipe_thread) {
+        PrintErrorLine(L"pipe-console: не удалось создать поток: " +
+                       WinErrText(GetLastError()));
+        return kExitError;
+    }
+    PrintLine(WFormat(L"pipe-console: сервер запущен (\"%ls\"), работаю %d сек",
+                      kPipeName, seconds));
+    DWORD waitMs = seconds > 0 ? (DWORD)seconds * 1000u : 30000u;
+    WaitForSingleObject(g_rt.stop_event, waitMs);
+    SetEvent(g_rt.stop_event);
+    CancelSynchronousIo(g_rt.pipe_thread);
+    DWORD w = WaitForSingleObject(g_rt.pipe_thread, 30000);
+    if (w != WAIT_OBJECT_0)
+        PrintErrorLine(L"pipe-console: сервер не завершился за 30 секунд");
+    CloseHandle(g_rt.pipe_thread);
+    g_rt.pipe_thread = nullptr;
+    DeleteCriticalSection(&g_rt.cs);
+    g_rt.cs_ready = false;
+    CloseHandle(g_rt.stop_event);
+    g_rt.stop_event = nullptr;
+    LogShutdown();
+    PrintLine(L"pipe-console: остановлен");
+    return kExitOk;
+}
+
+// ===========================================================================
+//  CLI
+// ===========================================================================
+
+void PrintHelp() {
+    PrintLine(L"«Лазейка» — служба TUN-режима Windows (фундамент). Версия " +
+              std::wstring(kHelperVersion));
+    PrintLine(L"");
+    PrintLine(L"Режимы:");
+    PrintLine(L"  --install [--quiet]     установить службу (UAC): файлы в " +
+              InstallDir());
+    PrintLine(L"  --uninstall [--quiet]   остановить службу, вернуть сеть, удалить файлы");
+    PrintLine(L"  --status [--json]       состояние службы/адаптера без прав (JSON для GUI)");
+    PrintLine(L"  --start                 запустить службу (UAC)");
+    PrintLine(L"  --stop-service          остановить службу, сеть вернётся (UAC)");
+    PrintLine(L"  --restore               аварийно вернуть сеть из снимка (UAC)");
+    PrintLine(L"  --service               точка входа службы (вызывает SCM)");
+    PrintLine(L"  --selftest [IP...]      проверить pipe и включение/выключение режима");
+    PrintLine(L"  --selftest-internal     проверить логику без прав и без службы");
+    PrintLine(L"  --pipe-console [сек]    диагностика: pipe-сервер без службы (без прав)");
+    PrintLine(L"  --version               версия");
+    PrintLine(L"");
+    PrintLine(L"Коды возврата --status: 0 — всё хорошо, 2 — не установлена,");
+    PrintLine(L"3 — остановлена, 4 — нужен откат сети (грязный флаг), 5 — отменено UAC.");
+}
+
+int Dispatch(const std::vector<std::wstring>& args) {
+    std::wstring mode;
+    bool json = false;
+    bool quiet = false;
+    std::vector<std::wstring> extra;
+    for (size_t i = 1; i < args.size(); i++) {
+        const std::wstring& a = args[i];
+        if (a == L"--json") {
+            json = true;
+        } else if (a == L"--quiet") {
+            quiet = true;
+        } else if (a == L"--elevated") {
+            // служебный флаг дочернего процесса, игнорируем
+        } else if (mode.empty()) {
+            mode = a;
+        } else {
+            extra.push_back(a);
+        }
+    }
+    if (mode.empty() || mode == L"--help" || mode == L"-h" || mode == L"/?") {
+        PrintHelp();
+        return kExitOk;
+    }
+    if (mode == L"--version") {
+        PrintLine(L"myproxy-tun " + std::wstring(kHelperVersion) + L" (Wintun)");
+        return kExitOk;
+    }
+    if (mode == L"--service") return RunService();
+    if (mode == L"--install") return CmdInstall(quiet);
+    if (mode == L"--uninstall") return CmdUninstall(quiet);
+    if (mode == L"--status") return CmdStatus(json);
+    if (mode == L"--start") return CmdStartService();
+    if (mode == L"--stop-service") return CmdStopService();
+    if (mode == L"--restore") return CmdRestore();
+    if (mode == L"--selftest-internal") return CmdSelftestInternal();
+    if (mode == L"--selftest") return CmdSelftest(extra);
+    if (mode == L"--pipe-console") {
+        int seconds = 30;
+        if (!extra.empty()) {
+            wchar_t* end = nullptr;
+            unsigned long v = wcstoul(extra[0].c_str(), &end, 10);
+            if (end && *end == 0 && v > 0 && v <= 3600) seconds = (int)v;
+        }
+        return CmdPipeConsole(seconds);
+    }
+    PrintErrorLine(L"Неизвестный режим: " + mode);
+    PrintHelp();
+    return kExitError;
+}
+
+}  // namespace
+
+// ===========================================================================
+//  Публичный клиентский API (namespace lazeyka_tun)
+// ===========================================================================
+
+struct Client::Impl {
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    CRITICAL_SECTION cs{};
+    std::wstring last_error;
+    Impl() { InitializeCriticalSection(&cs); }
+    ~Impl() { DeleteCriticalSection(&cs); }
+};
+
+Client::Client() : impl_(new Impl()) {}
+
+Client::~Client() {
+    close();
+    delete impl_;
+}
+
+void Client::close() {
+    if (!impl_) return;
+    EnterCriticalSection(&impl_->cs);
+    if (impl_->pipe != INVALID_HANDLE_VALUE) {
+        CloseHandle(impl_->pipe);
+        impl_->pipe = INVALID_HANDLE_VALUE;
+    }
+    LeaveCriticalSection(&impl_->cs);
+}
+
+bool Client::is_connected() const {
+    return impl_ && impl_->pipe != INVALID_HANDLE_VALUE;
+}
+
+void Client::set_error(const std::wstring& text) { impl_->last_error = text; }
+
+bool Client::connect(int timeout_ms) {
+    close();
+    ULONGLONG deadline = GetTickCount64() + (timeout_ms > 0 ? timeout_ms : 0);
+    for (;;) {
+        HANDLE h = CreateFileW(kPipeName, GENERIC_READ | GENERIC_WRITE, 0,
+                               nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            DWORD mode = PIPE_READMODE_BYTE;
+            SetNamedPipeHandleState(h, &mode, nullptr, nullptr);
+            impl_->pipe = h;
+            impl_->last_error.clear();
+            return true;
+        }
+        DWORD e = GetLastError();
+        if (e != ERROR_PIPE_BUSY) {
+            set_error(e == ERROR_FILE_NOT_FOUND
+                          ? L"служба LazeykaTun не запущена (pipe не найден)"
+                          : L"не удалось открыть pipe: " + WinErrText(e));
+            return false;
+        }
+        ULONGLONG now = GetTickCount64();
+        DWORD remain = now < deadline ? (DWORD)(deadline - now) : 0;
+        if (!WaitNamedPipeW(kPipeName, remain)) {
+            set_error(L"служба занята другим клиентом или не отвечает");
+            return false;
+        }
+        if (GetTickCount64() > deadline) {
+            set_error(L"таймаут подключения к службе");
+            return false;
+        }
+    }
+}
+
+bool Client::ping(std::wstring* error, int timeout_ms) {
+    if (!is_connected()) {
+        if (error) *error = L"нет подключения к службе";
+        return false;
+    }
+    uint8_t nonce[8];
+    uint64_t t = GetTickCount64();
+    std::memcpy(nonce, &t, sizeof(t));
+    EnterCriticalSection(&impl_->cs);
+    bool sent = SendFrame(impl_->pipe, nullptr, kFramePing, nonce, sizeof(nonce));
+    LeaveCriticalSection(&impl_->cs);
+    if (!sent) {
+        if (error) *error = L"не удалось отправить PING";
+        return false;
+    }
+    ULONGLONG deadline = GetTickCount64() + (timeout_ms > 0 ? timeout_ms : 5000);
+    for (;;) {
+        ULONGLONG now = GetTickCount64();
+        DWORD remain = now < deadline ? (DWORD)(deadline - now) : 0;
+        if (!remain && now >= deadline) {
+            if (error) *error = L"служба не ответила на PING";
+            return false;
+        }
+        uint8_t type = 0;
+        std::vector<uint8_t> payload;
+        if (!ReadFrameTimeout(impl_->pipe, remain, &type, &payload)) {
+            if (error) *error = L"служба закрыла соединение (PING)";
+            return false;
+        }
+        if (type == kFramePong) return true;
+        if (type == kFramePing) {
+            EnterCriticalSection(&impl_->cs);
+            SendFrame(impl_->pipe, nullptr, kFramePong, payload.data(),
+                      payload.size());
+            LeaveCriticalSection(&impl_->cs);
+        }
+    }
+}
+
+bool Client::start(const std::vector<std::wstring>& server_ipv4,
+                   std::wstring* error, int timeout_ms) {
+    if (!is_connected()) {
+        if (error) *error = L"нет подключения к службе";
+        return false;
+    }
+    std::vector<uint32_t> ips;
+    for (const auto& s : server_ipv4) {
+        uint32_t ip = 0;
+        if (!ParseIpv4(s, &ip)) {
+            if (error) *error = L"некорректный IPv4-адрес сервера: " + s;
+            return false;
+        }
+        ips.push_back(ip);
+    }
+    if (ips.empty() || ips.size() > kMaxServerIps) {
+        if (error) *error = L"нужен список из 1..32 IPv4 адресов серверов";
+        return false;
+    }
+    std::vector<uint8_t> payload = BuildStartPayload(ips);
+    EnterCriticalSection(&impl_->cs);
+    bool sent = SendFrame(impl_->pipe, nullptr, kFrameStart, payload.data(),
+                          (unsigned long)payload.size());
+    LeaveCriticalSection(&impl_->cs);
+    if (!sent) {
+        if (error) *error = L"не удалось отправить START";
+        return false;
+    }
+    ULONGLONG deadline = GetTickCount64() + (timeout_ms > 0 ? timeout_ms : 120000);
+    for (;;) {
+        ULONGLONG now = GetTickCount64();
+        DWORD remain = now < deadline ? (DWORD)(deadline - now) : 0;
+        if (!remain && now >= deadline) {
+            if (error) *error = L"таймаут ожидания ответа службы на START";
+            return false;
+        }
+        uint8_t type = 0;
+        std::vector<uint8_t> resp;
+        if (!ReadFrameTimeout(impl_->pipe, remain, &type, &resp)) {
+            if (error) *error = L"служба закрыла соединение при START";
+            return false;
+        }
+        if (type == kFrameStatus) {
+            uint8_t code = 1;
+            std::wstring text;
+            ParseStatusFrame(resp, &code, &text);
+            if (code != 0) {
+                if (error) *error = text.empty() ? L"служба отказала в START" : text;
+                return false;
+            }
+            impl_->last_error.clear();
+            return true;
+        }
+        if (type == kFramePing) {
+            EnterCriticalSection(&impl_->cs);
+            SendFrame(impl_->pipe, nullptr, kFramePong, resp.data(), resp.size());
+            LeaveCriticalSection(&impl_->cs);
+        }
+        if (type == kFramePacket) continue;
+    }
+}
+
+bool Client::stop(std::wstring* error, int timeout_ms) {
+    if (!is_connected()) {
+        if (error) *error = L"нет подключения к службе";
+        return false;
+    }
+    EnterCriticalSection(&impl_->cs);
+    bool sent = SendFrame(impl_->pipe, nullptr, kFrameStop, nullptr, 0);
+    LeaveCriticalSection(&impl_->cs);
+    if (!sent) {
+        if (error) *error = L"не удалось отправить STOP";
+        return false;
+    }
+    ULONGLONG deadline = GetTickCount64() + (timeout_ms > 0 ? timeout_ms : 15000);
+    for (;;) {
+        ULONGLONG now = GetTickCount64();
+        DWORD remain = now < deadline ? (DWORD)(deadline - now) : 0;
+        if (!remain && now >= deadline) {
+            // Служба могла уже закрыть pipe — считаем, что остановлено.
+            return true;
+        }
+        uint8_t type = 0;
+        std::vector<uint8_t> resp;
+        if (!ReadFrameTimeout(impl_->pipe, remain, &type, &resp)) return true;
+        if (type == kFrameStatus) {
+            uint8_t code = 1;
+            std::wstring text;
+            ParseStatusFrame(resp, &code, &text);
+            if (code != 0) {
+                if (error) *error = text.empty() ? L"служба отказала в STOP" : text;
+                return false;
+            }
+            return true;
+        }
+        if (type == kFramePing) {
+            EnterCriticalSection(&impl_->cs);
+            SendFrame(impl_->pipe, nullptr, kFramePong, resp.data(), resp.size());
+            LeaveCriticalSection(&impl_->cs);
+        }
+    }
+}
+
+bool Client::send_packet(const void* data, size_t len) {
+    if (!is_connected()) return false;
+    if (!data || len < 20 || len > kMaxFramePayload) return false;
+    EnterCriticalSection(&impl_->cs);
+    bool ok = SendFrame(impl_->pipe, nullptr, kFramePacket, data, len);
+    LeaveCriticalSection(&impl_->cs);
+    return ok;
+}
+
+bool Client::receive_packet(std::vector<uint8_t>* out, int timeout_ms) {
+    if (!is_connected() || !out) return false;
+    ULONGLONG deadline =
+        GetTickCount64() + (timeout_ms > 0 ? (ULONGLONG)timeout_ms : 0);
+    for (;;) {
+        ULONGLONG now = GetTickCount64();
+        DWORD remain = now < deadline ? (DWORD)(deadline - now) : 0;
+        if (!remain && now >= deadline) {
+            impl_->last_error = L"таймаут ожидания пакета";
+            return false;
+        }
+        uint8_t type = 0;
+        std::vector<uint8_t> payload;
+        if (!ReadFrameTimeout(impl_->pipe, remain, &type, &payload)) {
+            impl_->last_error = L"соединение со службой разорвано";
+            return false;
+        }
+        if (type == kFramePacket) {
+            *out = std::move(payload);
+            return true;
+        }
+        if (type == kFramePing) {
+            EnterCriticalSection(&impl_->cs);
+            SendFrame(impl_->pipe, nullptr, kFramePong, payload.data(),
+                      payload.size());
+            LeaveCriticalSection(&impl_->cs);
+        } else if (type == kFrameStatus) {
+            uint8_t code = 1;
+            std::wstring text;
+            ParseStatusFrame(payload, &code, &text);
+            impl_->last_error = text;
+        }
+    }
+}
+
+const std::wstring& Client::last_error() const { return impl_->last_error; }
+
+// ===========================================================================
+//  Публичные функции установки/службы (вызываются из myproxy.exe)
+// ===========================================================================
+
+bool QueryStatus(Status* out) { return QueryStatusInternal(out); }
+
+bool InstallHelper(std::wstring* error) {
+    int rc = RelaunchElevated(L"--install", true);
+    if (rc == kExitOk) return true;
+    if (error) *error = (rc == kExitCancelled) ? L"установка отменена пользователем"
+                                               : L"установка завершилась с ошибкой";
+    return false;
+}
+
+bool UninstallHelper(std::wstring* error) {
+    int rc = RelaunchElevated(L"--uninstall", true);
+    if (rc == kExitOk) return true;
+    if (error) *error = (rc == kExitCancelled) ? L"удаление отменено пользователем"
+                                               : L"удаление завершилось с ошибкой";
+    return false;
+}
+
+bool StartHelperService(std::wstring* error) {
+    if (StartServiceAndWait(30000, nullptr)) return true;
+    int rc = RelaunchElevated(L"--start", true);
+    if (rc == kExitOk) return true;
+    if (error)
+        *error = (rc == kExitCancelled) ? L"запуск службы отменён пользователем"
+                                        : L"не удалось запустить службу";
+    return false;
+}
+
+bool StopHelperService(std::wstring* error) {
+    if (StopServiceAndWait(90000, nullptr)) return true;
+    int rc = RelaunchElevated(L"--stop-service", true);
+    if (rc == kExitOk) return true;
+    if (error)
+        *error = (rc == kExitCancelled) ? L"остановка отменена пользователем"
+                                        : L"не удалось остановить службу";
+    return false;
+}
+
+bool RestoreNetworkElevated(std::wstring* error) {
+    int rc = RelaunchElevated(L"--restore", true);
+    if (rc == kExitOk) return true;
+    if (error)
+        *error = (rc == kExitCancelled) ? L"восстановление отменено пользователем"
+                                        : L"восстановление сети не удалось";
+    return false;
+}
+
+// Внутренняя точка входа CLI (реализация в анонимном namespace выше).
+int RunCli(const std::vector<std::wstring>& args) { return Dispatch(args); }
+
+}  // namespace lazeyka_tun
+
+// ===========================================================================
+//  Точка входа
+// ===========================================================================
+
+int main() {
+    try {
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        if (!argv) return 1;
+        std::vector<std::wstring> args;
+        for (int i = 0; i < argc; i++) args.emplace_back(argv[i]);
+        LocalFree(argv);
+        return lazeyka_tun::RunCli(args);
+    } catch (...) {
+        // Сюда попадать не должны: логика на кодах возврата. Но падать в
+        // службе нельзя — SCM перезапустит, а сеть восстановит следующий старт.
+        return 1;
+    }
+}

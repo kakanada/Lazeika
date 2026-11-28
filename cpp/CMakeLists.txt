@@ -33,3 +33,23 @@ target_link_libraries(myproxy PRIVATE nghttp2 Qt6::Widgets Qt6::Network bcrypt w
 if(WIN32)
     target_link_libraries(myproxy PRIVATE ws2_32)
 endif()
+
+# Фундамент TUN-режима: отдельный exe myproxy-tun.exe со своей точкой входа
+# (установка/удаление службы, служба LazeykaTun, транспорт IP-пакетов через
+# named pipe). Без Qt: только Win32/STL, поэтому целевая платформа — Windows.
+if(WIN32)
+    add_executable(myproxy-tun src/tun_helper.cpp)
+    set_target_properties(myproxy-tun PROPERTIES OUTPUT_NAME "myproxy-tun")
+    target_include_directories(myproxy-tun PRIVATE src third_party/wintun/include)
+    target_compile_definitions(myproxy-tun PRIVATE
+        UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    target_link_libraries(myproxy-tun PRIVATE
+        advapi32 iphlpapi ws2_32 shell32 ole32 setupapi)
+    # Рядом с exe в сборочном каталоге — wintun.dll, чтобы --selftest-internal
+    # и локальный запуск работали без установки.
+    add_custom_command(TARGET myproxy-tun POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party/wintun/amd64/wintun.dll
+            $<TARGET_FILE_DIR:myproxy-tun>/wintun.dll
+        VERBATIM)
+endif()

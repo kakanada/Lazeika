@@ -1,0 +1,230 @@
+﻿diff --git a/src/core/ipv4/ip4.c b/src/core/ipv4/ip4.c
+index e044bff..f70e96f 100644
+--- a/src/core/ipv4/ip4.c
++++ b/src/core/ipv4/ip4.c
+@@ -407,6 +407,13 @@ return_noroute:
+ static int
+ ip4_input_accept(struct netif *netif)
+ {
++#if LWIP_ANY_DEST_ACCEPT
++  /* «Лазейка» patch: пользовательский TUN-стек терминирует трафик на любой
++     адрес, а не только на свой. Принимаем любой IPv4-пакет на этом netif. */
++  if (netif_is_up(netif) && netif_is_link_up(netif)) {
++    return 1;
++  }
++#endif /* LWIP_ANY_DEST_ACCEPT */
+   LWIP_DEBUGF(IP_DEBUG, ("ip_input: iphdr->dest 0x%"X32_F" netif->ip_addr 0x%"X32_F" (0x%"X32_F", 0x%"X32_F", 0x%"X32_F")\n",
+                          ip4_addr_get_u32(ip4_current_dest_addr()), ip4_addr_get_u32(netif_ip4_addr(netif)),
+                          ip4_addr_get_u32(ip4_current_dest_addr()) & ip4_addr_get_u32(netif_ip4_netmask(netif)),
+diff --git a/src/core/tcp.c b/src/core/tcp.c
+index ea95ffe..922dab0 100644
+--- a/src/core/tcp.c
++++ b/src/core/tcp.c
+@@ -829,6 +829,25 @@ tcp_listen_with_backlog(struct tcp_pcb *pcb, u8_t backlog)
+   return tcp_listen_with_backlog_and_err(pcb, backlog, NULL);
+ }
+ 
++#if LWIP_TCP_ANY_DEST
++/**
++ * «Лазейка» patch: пометить слушателя как «принимать любой локальный адрес и
++ * порт». Нужно пользовательскому стеку TUN-режима: приложение соединяется с
++ * произвольным target, а TCP-соединение терминирует lwIP. При accept новый PCB
++ * получает local_ip/local_port из входящего SYN (см. tcp_listen_input()).
++ *
++ * @param pcb PCB в состоянии LISTEN (после tcp_listen*).
++ */
++void
++tcp_listen_any_dest(struct tcp_pcb *pcb)
++{
++  LWIP_ASSERT_CORE_LOCKED();
++  LWIP_ASSERT("tcp_listen_any_dest: invalid pcb", pcb != NULL);
++  LWIP_ASSERT("tcp_listen_any_dest: pcb must be listening", pcb->state == LISTEN);
++  ((struct tcp_pcb_listen *)pcb)->any_dest = 1;
++}
++#endif /* LWIP_TCP_ANY_DEST */
++
+ /**
+  * @ingroup tcp_raw
+  * Set the state of the connection to be LISTEN, which means that it
+@@ -888,6 +907,10 @@ tcp_listen_with_backlog_and_err(struct tcp_pcb *pcb, u8_t backlog, err_t *err)
+   lpcb->callback_arg = pcb->callback_arg;
+   lpcb->local_port = pcb->local_port;
+   lpcb->state = LISTEN;
++#if LWIP_TCP_ANY_DEST
++  /* «Лазейка» patch: обычный слушатель, catch-all включается отдельно. */
++  lpcb->any_dest = 0;
++#endif /* LWIP_TCP_ANY_DEST */
+   lpcb->prio = pcb->prio;
+   lpcb->so_options = pcb->so_options;
+   lpcb->netif_idx = pcb->netif_idx;
+diff --git a/src/core/tcp_in.c b/src/core/tcp_in.c
+index c7a1f7b..947bccb 100644
+--- a/src/core/tcp_in.c
++++ b/src/core/tcp_in.c
+@@ -323,6 +323,14 @@ tcp_input(struct pbuf *p, struct netif *inp)
+         continue;
+       }
+ 
++#if LWIP_TCP_ANY_DEST
++      if (lpcb->any_dest) {
++        /* «Лазейка» patch: catch-all слушатель подходит для любого порта
++           (target порт берётся из SYN в tcp_listen_input()). */
++        break;
++      }
++#endif /* LWIP_TCP_ANY_DEST */
++
+       if (lpcb->local_port == tcphdr->dest) {
+         if (IP_IS_ANY_TYPE_VAL(lpcb->local_ip)) {
+           /* found an ANY TYPE (IPv4/IPv6) match */
+@@ -675,7 +683,13 @@ tcp_listen_input(struct tcp_pcb_listen *pcb)
+     /* Set up the new PCB. */
+     ip_addr_copy(npcb->local_ip, *ip_current_dest_addr());
+     ip_addr_copy(npcb->remote_ip, *ip_current_src_addr());
++#if LWIP_TCP_ANY_DEST
++    /* «Лазейка» patch: у catch-all слушателя соединение принимается на тот
++       порт, который был в SYN (а не на служебный порт слушателя). */
++    npcb->local_port = pcb->any_dest ? tcphdr->dest : pcb->local_port;
++#else
+     npcb->local_port = pcb->local_port;
++#endif /* LWIP_TCP_ANY_DEST */
+     npcb->remote_port = tcphdr->src;
+     npcb->state = SYN_RCVD;
+     npcb->rcv_nxt = seqno + 1;
+diff --git a/src/core/udp.c b/src/core/udp.c
+index 23c2be2..2bd8cf7 100644
+--- a/src/core/udp.c
++++ b/src/core/udp.c
+@@ -80,6 +80,12 @@ static u16_t udp_port = UDP_LOCAL_PORT_RANGE_START;
+ /* exported in udp.h (was static) */
+ struct udp_pcb *udp_pcbs;
+ 
++#if LWIP_UDP_ANY_DEST
++/* «Лазейка» patch: обработчик датаграмм на произвольный адрес/порт. */
++udp_any_dest_recv_fn udp_any_dest_recv;
++void *udp_any_dest_recv_arg;
++#endif /* LWIP_UDP_ANY_DEST */
++
+ /**
+  * Initialize this module.
+  */
+@@ -324,6 +330,13 @@ udp_input(struct pbuf *p, struct netif *inp)
+       for_us = ip4_addr_eq(netif_ip4_addr(inp), ip4_current_dest_addr());
+     }
+ #endif /* LWIP_IPV4 */
++#if LWIP_UDP_ANY_DEST
++    /* «Лазейка» patch: TUN-стек принимает датаграммы на любой IPv4-адрес,
++       чтобы проверить контрольную сумму и отдать их приложению. */
++    if (!ip_current_is_v6()) {
++      for_us = 1;
++    }
++#endif /* LWIP_UDP_ANY_DEST */
+   }
+ 
+   if (for_us) {
+@@ -410,6 +423,17 @@ udp_input(struct pbuf *p, struct netif *inp)
+     } else {
+       LWIP_DEBUGF(UDP_DEBUG | LWIP_DBG_TRACE, ("udp_input: not for us.\n"));
+ 
++#if LWIP_UDP_ANY_DEST
++      /* «Лазейка» patch: PCB не нашёлся — датаграмма на произвольный адрес/порт
++         уходит в приложение (TUN-стек ведёт её в цепочку или отвечает сам). */
++      if (!ip_current_is_v6() && udp_any_dest_recv != NULL) {
++        udp_any_dest_recv(udp_any_dest_recv_arg, ip_current_dest_addr(), dest,
++                          ip_current_src_addr(), src, p);
++        pbuf_free(p);
++        goto end;
++      }
++#endif /* LWIP_UDP_ANY_DEST */
++
+ #if LWIP_ICMP || LWIP_ICMP6
+       /* No match was found, send ICMP destination port unreachable unless
+          destination address was broadcast/multicast. */
+diff --git a/src/include/lwip/opt.h b/src/include/lwip/opt.h
+index c27dd03..2eb59ee 100644
+--- a/src/include/lwip/opt.h
++++ b/src/include/lwip/opt.h
+@@ -3564,6 +3564,27 @@
+  * @}
+  */
+ 
++/*
++ * «Лазейка»: пользовательский стек TUN-режима терминирует TCP/UDP на
++ * произвольный адрес и порт (target берётся из IP-заголовка), поэтому lwIP
++ * нужно научить принимать пакеты, которые формально адресованы не ему.
++ * Флаги включает только порт в lwipopts.h; по умолчанию поведение lwIP
++ * не меняется. Места правок в исходниках помечены «Лазейка» patch.
++ *
++ *   LWIP_ANY_DEST_ACCEPT — ip4_input принимает IPv4 на любой адрес;
++ *   LWIP_TCP_ANY_DEST    — listen-PCB может принимать любой адрес/порт;
++ *   LWIP_UDP_ANY_DEST    — несовпавшие UDP-датаграммы уходят в приложение.
++ */
++#ifndef LWIP_ANY_DEST_ACCEPT
++#define LWIP_ANY_DEST_ACCEPT            0
++#endif
++#ifndef LWIP_TCP_ANY_DEST
++#define LWIP_TCP_ANY_DEST               0
++#endif
++#ifndef LWIP_UDP_ANY_DEST
++#define LWIP_UDP_ANY_DEST               0
++#endif
++
+ /**
+  * LWIP_TESTMODE: Changes to make unit test possible
+  */
+diff --git a/src/include/lwip/tcp.h b/src/include/lwip/tcp.h
+index 3991fd6..433f695 100644
+--- a/src/include/lwip/tcp.h
++++ b/src/include/lwip/tcp.h
+@@ -235,6 +235,10 @@ struct tcp_pcb_listen {
+   u8_t backlog;
+   u8_t accepts_pending;
+ #endif /* TCP_LISTEN_BACKLOG */
++#if LWIP_TCP_ANY_DEST
++  /* «Лазейка» patch: слушатель принимает TCP на любой локальный IP и порт. */
++  u8_t any_dest;
++#endif /* LWIP_TCP_ANY_DEST */
+ };
+ 
+ 
+@@ -466,6 +470,14 @@ struct tcp_pcb * tcp_listen_with_backlog(struct tcp_pcb *pcb, u8_t backlog);
+ /** @ingroup tcp_raw */
+ #define          tcp_listen(pcb) tcp_listen_with_backlog(pcb, TCP_DEFAULT_LISTEN_BACKLOG)
+ 
++#if LWIP_TCP_ANY_DEST
++/**
++ * «Лазейка» patch: пометить слушателя как «принимать соединения на любой
++ * локальный адрес и порт». Вызывать после tcp_listen*(), пока PCB в LISTEN.
++ */
++void             tcp_listen_any_dest(struct tcp_pcb *pcb);
++#endif /* LWIP_TCP_ANY_DEST */
++
+ void             tcp_abort (struct tcp_pcb *pcb);
+ err_t            tcp_close   (struct tcp_pcb *pcb);
+ err_t            tcp_shutdown(struct tcp_pcb *pcb, int shut_rx, int shut_tx);
+diff --git a/src/include/lwip/udp.h b/src/include/lwip/udp.h
+index f1deae3..cf98efa 100644
+--- a/src/include/lwip/udp.h
++++ b/src/include/lwip/udp.h
+@@ -77,6 +77,22 @@ struct udp_pcb;
+ typedef void (*udp_recv_fn)(void *arg, struct udp_pcb *pcb, struct pbuf *p,
+     const ip_addr_t *addr, u16_t port);
+ 
++#if LWIP_UDP_ANY_DEST
++/**
++ * «Лазейка» patch: приём UDP-датаграмм, не совпавших ни с одним PCB.
++ *
++ * Вызывается из udp_input() для IPv4-датаграмм, адресованных произвольному
++ * адресу/порту (TUN-стек сам решает, куда вести трафик). p->payload указывает
++ * на данные после UDP-заголовка, владение pbuf остаётся у udp_input().
++ */
++typedef void (*udp_any_dest_recv_fn)(void *arg, const ip_addr_t *dst_ip,
++                                     u16_t dst_port, const ip_addr_t *src_ip,
++                                     u16_t src_port, struct pbuf *p);
++
++extern udp_any_dest_recv_fn udp_any_dest_recv;
++extern void *udp_any_dest_recv_arg;
++#endif /* LWIP_UDP_ANY_DEST */
++
+ /** the UDP protocol control block */
+ struct udp_pcb {
+ /** Common members of all PCB types */

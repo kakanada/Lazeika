@@ -38,6 +38,24 @@ endif()
 # (установка/удаление службы, служба LazeykaTun, транспорт IP-пакетов через
 # named pipe). Без Qt: только Win32/STL, поэтому целевая платформа — Windows.
 if(WIN32)
+    # lwIP 2.2.0 (BSD-подобная лицензия) — userspace TCP/IP-стек TUN-режима.
+    # Вендорен в third_party/lwip; см. lwipopts.h и patches/0001-any-dest.patch.
+    file(GLOB LWIP_CORE_SRC
+        third_party/lwip/src/core/*.c
+        third_party/lwip/src/core/ipv4/*.c)
+    add_library(lwip STATIC ${LWIP_CORE_SRC})
+    set_target_properties(lwip PROPERTIES C_STANDARD 99)
+    target_include_directories(lwip PUBLIC
+        third_party/lwip/src/include
+        third_party/lwip)
+
+    # Стек TUN-режима: tun_stack.cpp + lwIP прямо в myproxy.exe.
+    target_sources(myproxy PRIVATE src/tun_stack.cpp)
+    target_include_directories(myproxy PRIVATE
+        third_party/lwip/src/include
+        third_party/lwip)
+    target_link_libraries(myproxy PRIVATE lwip)
+
     add_executable(myproxy-tun src/tun_helper.cpp)
     set_target_properties(myproxy-tun PROPERTIES OUTPUT_NAME "myproxy-tun")
     target_include_directories(myproxy-tun PRIVATE src third_party/wintun/include)

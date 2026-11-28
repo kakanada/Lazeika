@@ -43,7 +43,7 @@
 namespace mpx {
 
 // Версия ПО узла. Узел 3 (45.83.26.150) раздаёт её как актуальную.
-const char* kServerVersion = "0.4.4";
+const char* kServerVersion = "0.4.5";
 
 std::vector<int> version_parts(const std::string& v) {
     std::vector<int> out;
@@ -1309,6 +1309,7 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
               << ",\"name\":" << jstr(G->store.get("display_name", "node")).dump()
               << ",\"domains\":" << dom_json
               << ",\"port\":" << jstr(G->store.get("public_port", G->peer_port)).dump()
+              << ",\"ip\":" << jstr(trim(G->store.get("connect_ip"))).dump()
               << ",\"slot_public\":" << jstr(slots[i].public_id).dump()
               << ",\"slot_key\":" << jstr(encode_key(sec)).dump() << "}";
         }

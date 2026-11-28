@@ -57,7 +57,7 @@
            Ключ: C:\Users\Denis\Documents\ssh\45.83.26.150_agent
            Пользователь agent.
 
-Версия ПО узла — 0.4.4 (kServerVersion в cpp/src/server.cpp). В админке
+Версия ПО узла — 0.4.5 (kServerVersion в cpp/src/server.cpp). В админке
 вкладка «Узел» показывает текущую версию, версию у источника и кнопку
 обновления. Обновление запускает ~/myproxy/data/update-self.sh через
 systemd-run, сохраняет папку data (ключи, слоты, база) и занимает

@@ -606,12 +606,11 @@ class MainActivity : AppCompatActivity() {
         fun serverOf(ch: Choice) = pool.firstOrNull { it.id == ch.serverId && (ch.slot.isEmpty() || it.slot == ch.slot) }
 
         val box = plainCol()
-        box.addView(muted("Цепочка идёт сверху вниз: верхнее звено — вход, нижнее — выход в интернет. В звене можно держать несколько серверов, клиент переключается на следующий, если текущий не отвечает."))
+        box.addView(muted("Цепочка идёт сверху вниз: верхнее звено — вход, нижнее — выход в интернет. Если серверов несколько, клиент переключится на следующий."))
 
         box.addView(section("Серверы этого звена"))
         val variants = plainCol()
         box.addView(variants)
-
         fun paintVariants() {
             variants.removeAllViews()
             if (choices.isEmpty()) return
@@ -693,27 +692,29 @@ class MainActivity : AppCompatActivity() {
         variantTools.addView(remove)
         box.addView(variantTools)
 
-        box.addView(section("Порядок звеньев"))
-        val order = row()
-        val up = button("Выше", false)
-        val down = button("Ниже", false)
-        val posLabel = muted("")
-        fun paintPosition() {
-            posLabel.text = "Это звено ${position + 1} из ${c.hops.size}. Новый порядок применится по «ОК»."
+        if (c.hops.size > 1) {
+            box.addView(section("Порядок звеньев"))
+            val order = row()
+            val up = button("Выше", false)
+            val down = button("Ниже", false)
+            val posLabel = muted("")
+            fun paintPosition() {
+                posLabel.text = "Это звено ${position + 1} из ${c.hops.size}. Новый порядок применится по «ОК»."
+            }
+            up.textSize = 13f
+            down.textSize = 13f
+            up.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(6) }
+            up.setOnClickListener { if (position > 0) { position--; paintPosition() } }
+            down.setOnClickListener { if (position + 1 < c.hops.size) { position++; paintPosition() } }
+            paintPosition()
+            order.addView(up)
+            order.addView(down)
+            box.addView(order)
+            box.addView(posLabel)
         }
-        up.textSize = 13f
-        down.textSize = 13f
-        up.layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { rightMargin = dp(6) }
-        up.setOnClickListener { if (position > 0) { position--; paintPosition() } }
-        down.setOnClickListener { if (position + 1 < c.hops.size) { position++; paintPosition() } }
-        paintPosition()
-        order.addView(up)
-        order.addView(down)
-        box.addView(order)
-        box.addView(posLabel)
 
         val modes = arrayOf("Автоматически", "Включён", "Выключен")
         val modeValues = arrayOf("auto", "on", "off")
@@ -726,16 +727,23 @@ class MainActivity : AppCompatActivity() {
             }.show()
         }
         box.addView(section("Обход"))
-        box.addView(muted("«Автоматически» — узел сам решает, обходить ли упавший сервер."))
         box.addView(modeBtn)
-        box.addView(label("Подряд не больше", 14, INK, true).apply { setPadding(0, dp(10), 0, dp(4)) })
+        val limits = row()
+        val nCol = plainCol()
+        nCol.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) }
+        nCol.addView(label("Подряд не больше", 13, INK, true).apply { setPadding(0, dp(8), 0, dp(4)) })
         val nEdit = edit(hop.maxN.toString(), "1")
         nEdit.inputType = InputType.TYPE_CLASS_NUMBER
-        box.addView(nEdit)
-        box.addView(label("Всего не больше", 14, INK, true).apply { setPadding(0, dp(10), 0, dp(4)) })
+        nCol.addView(nEdit)
+        val mCol = plainCol()
+        mCol.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        mCol.addView(label("Всего не больше", 13, INK, true).apply { setPadding(0, dp(8), 0, dp(4)) })
         val mEdit = edit(hop.maxM.toString(), "2")
         mEdit.inputType = InputType.TYPE_CLASS_NUMBER
-        box.addView(mEdit)
+        mCol.addView(mEdit)
+        limits.addView(nCol)
+        limits.addView(mCol)
+        box.addView(limits)
 
         val scroll = ScrollView(this)
         scroll.addView(box)

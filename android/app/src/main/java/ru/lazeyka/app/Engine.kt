@@ -467,7 +467,7 @@ object Engine {
             return ChainCheck(c.name, c.phase, exit, -1, "", "", "", "Цепочка не готова, проверять нечего.")
         }
         val ping = ping8(c, 6000)
-        val geo = httpGet(c, "ipwho.is", "/", 8000)
+        val geo = httpGet(c, "ipwho.is", "/?lang=ru", 8000)
         var ip = ""
         var country = ""
         var region = ""
@@ -478,9 +478,10 @@ object Engine {
                 if (j.optBoolean("success", false)) {
                     ip = j.optString("ip")
                     country = j.optString("country")
-                    region = listOf(j.optString("region"), j.optString("city"))
-                        .filter { it.isNotBlank() }
-                        .joinToString(", ")
+                    val area = j.optString("region")
+                    val city = j.optString("city")
+                    region = if (city.isBlank() || city.equals(area, true)) area
+                    else listOf(area, city).filter { it.isNotBlank() }.joinToString(", ")
                 }
             } catch (_: Exception) {
             }

@@ -65,6 +65,8 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QSslConfiguration>
+#include <QSslSocket>
+#include <QSaveFile>
 #include <QWheelEvent>
 #include <QtMath>
 #include <cmath>
@@ -95,10 +97,64 @@
 struct ServerInfo {
     QString id, slot, key, port, name;
     QStringList domains;
+    // Необязательный адрес для TCP, если у узла нет DNS. TLS-имя (SNI),
+    // :authority и проверка сертификата при этом остаются по домену.
+    QString connect_ip;
     QString title() const {
         if (!name.trimmed().isEmpty()) return name.trimmed();
         return domains.isEmpty() ? id : domains.first();
     }
+};
+
+// Клиентское TLS-соединение с раздельными адресом TCP и TLS-именем:
+// TCP идёт на host, а SNI/ALPN/проверка сертификата — на tlsName.
+class ClientPipe : public mpx::BytePipe {
+public:
+    bool connect_host(const QString& host, quint16 port, bool insecure, const QString& tlsName = QString()) {
+        QSslConfiguration conf = QSslConfiguration::defaultConfiguration();
+        conf.setProtocol(QSsl::SecureProtocols);
+        conf.setAllowedNextProtocols({QByteArrayLiteral("h2")});
+        if (insecure) conf.setPeerVerifyMode(QSslSocket::VerifyNone);
+        sock_.setProxy(QNetworkProxy::NoProxy);
+        sock_.setSslConfiguration(conf);
+        const QString sni = tlsName.trimmed().isEmpty() ? host : tlsName.trimmed();
+        sock_.connectToHostEncrypted(host, port, sni);
+        if (!sock_.waitForEncrypted(7000)) {
+            err_ = sock_.errorString();
+            return false;
+        }
+        return true;
+    }
+    int read_some(uint8_t* buf, int cap, int timeout_ms) override {
+        if (sock_.bytesAvailable() <= 0 && !sock_.waitForReadyRead(timeout_ms))
+            return sock_.state() == QAbstractSocket::ConnectedState ? 0 : -1;
+        return (int)sock_.read(reinterpret_cast<char*>(buf), cap);
+    }
+    int write_all(const uint8_t* buf, int n) override {
+        int off = 0;
+        while (off < n) {
+            qint64 w = sock_.write(reinterpret_cast<const char*>(buf + off), n - off);
+            if (w < 0) return -1;
+            if (!sock_.waitForBytesWritten(8000)) return -1;
+            off += (int)w;
+        }
+        return n;
+    }
+    void close() override { sock_.disconnectFromHost(); }
+    QString error() const { return err_; }
+    QString peer_ip() const {
+        QHostAddress a = sock_.peerAddress();
+        if (a.isNull()) return {};
+        if (a.protocol() == QAbstractSocket::IPv4Protocol) return a.toString();
+        bool ok = false;
+        quint32 v4 = a.toIPv4Address(&ok);
+        if (ok) return QHostAddress(v4).toString();
+        return a.toString();
+    }
+
+private:
+    QSslSocket sock_;
+    QString err_;
 };
 
 struct Rule {
@@ -193,6 +249,13 @@ QString dataDir() {
     return roaming + "/myproxy";
 }
 
+// Файлы настроек могут быть сохранены редактором с BOM — разборщик JSON
+// такой префикс не понимает.
+QByteArray withoutBom(QByteArray raw) {
+    if (raw.startsWith("\xEF\xBB\xBF")) raw.remove(0, 3);
+    return raw;
+}
+
 struct AppSettings {
     bool autostart = false;
     bool connectOnStart = false;
@@ -214,7 +277,7 @@ void loadAppSettings() {
     QFile f(settingsPath());
     if (!f.open(QIODevice::ReadOnly)) return;
     bool ok = false;
-    mpx::J j = mpx::J::parse(f.readAll().toStdString(), &ok);
+    mpx::J j = mpx::J::parse(withoutBom(f.readAll()).toStdString(), &ok);
     if (!ok) return;
     std::lock_guard<std::mutex> g(settingsMu);
     GSettings.autostart = j.flag("autostart", false);
@@ -341,12 +404,16 @@ void save_state() {
     }
     std::vector<mpx::J> sarr, carr;
     for (const auto& s : servers) {
-        sarr.push_back(mpx::jobj({{"server_id", mpx::jstr(s.id.toStdString())},
-                                   {"name", mpx::jstr(s.name.toStdString())},
-                                   {"domains", jlist(s.domains)},
-                                   {"slot_public", mpx::jstr(s.slot.toStdString())},
-                                   {"slot_key", mpx::jstr(s.key.toStdString())},
-                                   {"port", mpx::jstr(s.port.toStdString())}}));
+        std::vector<std::pair<std::string, mpx::J>> fields = {{"server_id", mpx::jstr(s.id.toStdString())},
+                                      {"name", mpx::jstr(s.name.toStdString())},
+                                      {"domains", jlist(s.domains)},
+                                      {"slot_public", mpx::jstr(s.slot.toStdString())},
+                                      {"slot_key", mpx::jstr(s.key.toStdString())},
+                                      {"port", mpx::jstr(s.port.toStdString())}};
+        // Необязательное поле; без него config.json остаётся прежним.
+        if (!s.connect_ip.trimmed().isEmpty())
+            fields.push_back({"connect_ip", mpx::jstr(s.connect_ip.trimmed().toStdString())});
+        sarr.push_back(mpx::jobj(std::move(fields)));
     }
     for (const auto& c : chains) {
         std::vector<mpx::J> hops;
@@ -393,7 +460,7 @@ void load_state() {
     QFile f(dataDir() + "/config.json");
     if (!f.open(QIODevice::ReadOnly)) return;
     bool ok = false;
-    mpx::J j = mpx::J::parse(f.readAll().toStdString(), &ok);
+    mpx::J j = mpx::J::parse(withoutBom(f.readAll()).toStdString(), &ok);
     if (!ok) return;
     std::lock_guard<std::mutex> g(S->mu);
     S->servers.clear();
@@ -409,6 +476,9 @@ void load_state() {
             info.slot = QString::fromStdString(s.str("slot_public"));
             info.key = QString::fromStdString(s.str("slot_key"));
             info.port = QString::fromStdString(s.str("port"));
+            info.connect_ip = QString::fromStdString(s.str("connect_ip"));
+            if (info.connect_ip.trimmed().isEmpty()) info.connect_ip = QString::fromStdString(s.str("ip"));
+            info.connect_ip = info.connect_ip.trimmed();
             if (!info.id.isEmpty()) S->servers.push_back(info);
         }
     }
@@ -479,8 +549,10 @@ ServerInfo server_from_text(const QString& text) {
         if (p[0] == "slot_public") info.slot = v;
         if (p[0] == "slot_key") info.key = v;
         if (p[0] == "port") info.port = v;
+        if (p[0] == "ip" || p[0] == "connect_ip") info.connect_ip = v;
     }
     for (QString& d : info.domains) d = d.trimmed();
+    info.connect_ip = info.connect_ip.trimmed();
     return info;
 }
 
@@ -488,7 +560,12 @@ void upsert_server(ServerInfo info) {
     if (info.id.isEmpty() || info.key.isEmpty()) return;
     std::lock_guard<std::mutex> g(S->mu);
     for (auto& s : S->servers) {
-        if (s.id == info.id && s.slot == info.slot) { s = info; return; }
+        if (s.id == info.id && s.slot == info.slot) {
+            // Повторный импорт старого ключа не должен терять адрес подключения.
+            if (info.connect_ip.isEmpty()) info.connect_ip = s.connect_ip;
+            s = info;
+            return;
+        }
     }
     S->servers.push_back(info);
 }
@@ -522,6 +599,25 @@ QString portOf(const ServerInfo& s) {
     return port.isEmpty() ? QString("18443") : port;
 }
 
+// Куда идёт TCP: connect_ip, если он задан, иначе домен.
+QString dialHost(const ServerInfo& s, const QString& domain) {
+    QString ip = s.connect_ip.trimmed();
+    return ip.isEmpty() ? domain : ip;
+}
+
+// TLS-имя (SNI и проверка сертификата): пусто — значит берётся адрес TCP,
+// как было до появления connect_ip.
+QString dialTlsName(const ServerInfo& s, const QString& domain) {
+    return s.connect_ip.trimmed().isEmpty() ? QString() : domain;
+}
+
+bool dialServer(ClientPipe& pipe, const ServerInfo& s, const QString& domain, bool insecure) {
+    if (domain.isEmpty()) return false;
+    quint16 port = portOf(s).toUShort();
+    if (port == 0) port = 18443;
+    return pipe.connect_host(dialHost(s, domain), port, insecure, dialTlsName(s, domain));
+}
+
 QString host_ip(const QString& host) {
     QString h = host.trimmed();
     if (h.isEmpty()) return {};
@@ -535,12 +631,18 @@ QString host_ip(const QString& host) {
     return {};
 }
 
-void publish_hop_ips(std::vector<ChainCfg>& chains) {
+void publish_hop_ips(std::vector<ChainCfg>& chains, const std::vector<ServerInfo>& servers) {
+    auto connectIpFor = [&](const ChainCfg::Hop& h) {
+        for (const auto& s : servers)
+            if (s.id == h.server_id && (h.slot.isEmpty() || s.slot == h.slot)) return s.connect_ip.trimmed();
+        return QString();
+    };
     for (auto& c : chains)
         for (auto& h : c.hops) {
             h.sync();
             if (h.domain.isEmpty() || (h.live_for == h.domain && !h.live_ip.isEmpty())) continue;
-            QString ip = host_ip(h.domain);
+            QString ip = connectIpFor(h);
+            if (ip.isEmpty()) ip = host_ip(h.domain);
             if (ip.isEmpty()) continue;
             h.live_ip = ip;
             h.live_for = h.domain;
@@ -598,7 +700,7 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
     }
     std::vector<mpx::J> hops;
     ServerInfo first;
-    QString first_domain, first_port;
+    QString first_domain;
     int index = 0;
     for (const auto& hop : c.hops) {
         const ServerInfo* srv = nullptr;
@@ -617,18 +719,22 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
         if (index == 0) {
             first = *srv;
             first_domain = domain;
-            first_port = portOf(*srv);
         }
         QString port = portOf(*srv);
         QString hopMode = bypass_global ? hop.skip_mode : QString("off");
         if (hopMode != "on" && hopMode != "off" && hopMode != "auto") hopMode = "auto";
-        hops.push_back(mpx::jobj({{"server_id", mpx::jstr(srv->id.toStdString())},
-                                   {"domain", mpx::jstr(domain.toStdString())},
-                                   {"port", mpx::jstr(port.toStdString())},
-                                   {"auth", mpx::jstr(make_auth(sec, srv->slot, c.live, index).toStdString())},
-                                   {"skip", mpx::jobj({{"mode", mpx::jstr(hopMode.toStdString())},
-                                                       {"max_skip_n", mpx::jnum(hop.max_n)},
-                                                       {"max_skip_m", mpx::jnum(hop.max_m)}})}}));
+        std::vector<std::pair<std::string, mpx::J>> hopFields;
+        hopFields.push_back({"server_id", mpx::jstr(srv->id.toStdString())});
+        hopFields.push_back({"domain", mpx::jstr(domain.toStdString())});
+        hopFields.push_back({"port", mpx::jstr(port.toStdString())});
+        // Если у узла нет DNS, следующее звено должно знать его адрес по IP.
+        if (!srv->connect_ip.trimmed().isEmpty())
+            hopFields.push_back({"ip", mpx::jstr(srv->connect_ip.trimmed().toStdString())});
+        hopFields.push_back({"auth", mpx::jstr(make_auth(sec, srv->slot, c.live, index).toStdString())});
+        hopFields.push_back({"skip", mpx::jobj({{"mode", mpx::jstr(hopMode.toStdString())},
+                                                {"max_skip_n", mpx::jnum(hop.max_n)},
+                                                {"max_skip_m", mpx::jnum(hop.max_m)}})});
+        hops.push_back(mpx::jobj(std::move(hopFields)));
         index++;
     }
     QString mode = "off";
@@ -685,8 +791,8 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
         }
         return false;
     };
-    mpx::QtPipe pipe;
-    if (!pipe.connect_host(first_domain, first_port.toUShort(), insecure)) return fail("Нет связи с первым сервером");
+    ClientPipe pipe;
+    if (!dialServer(pipe, first, first_domain, insecure)) return fail("Нет связи с первым сервером");
     mpx::H2Post post(&pipe);
     if (!post.open(first_domain.toStdString(), face_path, face_type)) return fail("Сервер не принял цепочку");
     if (!post.write(req.data(), req.size())) return fail("Связь оборвалась");
@@ -716,9 +822,9 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
     c.degraded = ack.flag("degraded");
     logm(QString("«%1» объявлена через %2.").arg(c.name, first_domain));
     if (rotate) {
-        mpx::QtPipe probePipe;
+        ClientPipe probePipe;
         mpx::H2Post probe(&probePipe);
-        bool probeOk = probePipe.connect_host(first_domain, first_port.toUShort(), insecure) &&
+        bool probeOk = dialServer(probePipe, first, first_domain, insecure) &&
                        probe.open(first_domain.toStdString(), "/api/v1/sync", "application/json");
         if (probeOk) {
             QByteArray meta = QString("{\"proto\":\"tcp\",\"target\":\"example.com:443\"}").toUtf8();
@@ -739,11 +845,19 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
     }
     if (!c.hops.empty()) {
         QString ip = pipe.peer_ip();
+        if (ip.isEmpty()) ip = dialHost(first, first_domain);
         if (ip.isEmpty()) ip = host_ip(c.hops[0].domain);
         c.hops[0].live_ip = ip;
         c.hops[0].live_for = c.hops[0].domain;
         for (size_t hi = 1; hi < c.hops.size(); ++hi) {
-            c.hops[hi].live_ip = host_ip(c.hops[hi].domain);
+            QString hopIp;
+            for (const auto& s : servers)
+                if (s.id == c.hops[hi].server_id && (c.hops[hi].slot.isEmpty() || s.slot == c.hops[hi].slot)) {
+                    hopIp = s.connect_ip.trimmed();
+                    break;
+                }
+            if (hopIp.isEmpty()) hopIp = host_ip(c.hops[hi].domain);
+            c.hops[hi].live_ip = hopIp;
             c.hops[hi].live_for = c.hops[hi].domain;
         }
     }
@@ -773,7 +887,7 @@ void announce_all() {
         bypass = S->bypass_global;
         every = S->reannounce;
     }
-    publish_hop_ips(chains);
+    publish_hop_ips(chains, servers);
     if (!on) return;
     if (chains.empty()) {
         std::lock_guard<std::mutex> g(S->mu);
@@ -859,26 +973,66 @@ class AnnThread : public QThread {
 };
 
 #ifdef _WIN32
+void restoreSavedTime();
+void ensureProxyGuard();
+
+static const wchar_t* kInetSettings = L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+
 QString proxyBackupPath() { return dataDir() + "/proxy-backup.txt"; }
+
+// Сторож и проверка при старте работают до создания State, а logm() без него
+// падает, поэтому сообщения о прокси пишем в журнал напрямую.
+void proxyLog(const QString& m) {
+    if (S) {
+        logm(m);
+        return;
+    }
+    QFile f(dataDir() + "/qt.log");
+    if (f.open(QIODevice::Append | QIODevice::Text))
+        f.write((QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss") + "  " + m + "\n").toUtf8());
+}
 
 QString regString(HKEY key, const wchar_t* name) {
     wchar_t buf[2048] = {};
     DWORD n = sizeof(buf), typ = 0;
     if (RegQueryValueExW(key, name, nullptr, &typ, (BYTE*)buf, &n) != ERROR_SUCCESS) return {};
-    if (typ != REG_SZ) return {};
+    if (typ != REG_SZ && typ != REG_EXPAND_SZ) return {};
     return QString::fromWCharArray(buf);
+}
+
+bool regValuePresent(HKEY key, const wchar_t* name) {
+    DWORD n = 0, typ = 0;
+    return RegQueryValueExW(key, name, nullptr, &typ, nullptr, &n) == ERROR_SUCCESS;
 }
 
 bool proxyIsOurs(const QString& server) {
     return server.contains("127.0.0.1:1080");
 }
 
-QString currentProxyServer() {
+// Прежнее состояние системного прокси. Храним ровно те значения, которые
+// меняем, в том числе отдельно — были ли они вообще в реестре.
+struct ProxyState {
+    bool enable = false;
+    QString server, override_, autoconfig;
+    bool overridePresent = false;
+    bool autoconfigPresent = false;
+    int owner = 0;  // pid процесса, который взял прокси; 0 — старый формат
+};
+
+bool readSystemProxy(ProxyState& st) {
     HKEY key;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return {};
-    QString server = regString(key, L"ProxyServer");
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kInetSettings, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return false;
+    st = ProxyState();
+    DWORD en = 0, n = sizeof(en), typ = 0;
+    if (RegQueryValueExW(key, L"ProxyEnable", nullptr, &typ, (BYTE*)&en, &n) == ERROR_SUCCESS && typ == REG_DWORD)
+        st.enable = en != 0;
+    st.server = regString(key, L"ProxyServer");
+    st.override_ = regString(key, L"ProxyOverride");
+    st.autoconfig = regString(key, L"AutoConfigURL");
+    st.overridePresent = regValuePresent(key, L"ProxyOverride");
+    st.autoconfigPresent = regValuePresent(key, L"AutoConfigURL");
     RegCloseKey(key);
-    return server;
+    return true;
 }
 
 void publishProxy() {
@@ -886,48 +1040,125 @@ void publishProxy() {
     InternetSetOptionW(nullptr, INTERNET_OPTION_REFRESH, nullptr, 0);
 }
 
-void clearIfOurProxy() {
-    if (!proxyIsOurs(currentProxyServer())) return;
+bool writeSystemProxy(const ProxyState& st) {
     HKEY key;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) return;
-    DWORD en = 0;
-    RegSetValueExW(key, L"ProxyEnable", 0, REG_DWORD, (BYTE*)&en, sizeof(en));
-    std::wstring empty;
-    RegSetValueExW(key, L"ProxyServer", 0, REG_SZ, (BYTE*)empty.c_str(), 2);
+    LONG rc = RegOpenKeyExW(HKEY_CURRENT_USER, kInetSettings, 0, KEY_SET_VALUE | KEY_QUERY_VALUE, &key);
+    if (rc != ERROR_SUCCESS) {
+        proxyLog(QString("Прокси: ключ реестра не открылся, код %1.").arg((int)rc));
+        return false;
+    }
+    auto note = [&](const wchar_t* what, LONG r) {
+        if (r != ERROR_SUCCESS)
+            proxyLog(QString("Прокси: %1 не записался, код %2.").arg(QString::fromWCharArray(what)).arg((int)r));
+        return r == ERROR_SUCCESS;
+    };
+    DWORD en = st.enable ? 1 : 0;
+    bool ok = note(L"ProxyEnable", RegSetValueExW(key, L"ProxyEnable", 0, REG_DWORD, (BYTE*)&en, sizeof(en)));
+    auto put = [&](const wchar_t* name, const QString& v) {
+        std::wstring w = v.toStdWString();
+        return note(name, RegSetValueExW(key, name, 0, REG_SZ, (BYTE*)w.c_str(), DWORD((w.size() + 1) * 2)));
+    };
+    auto putOrDrop = [&](const wchar_t* name, bool present, const QString& v) {
+        if (present) return put(name, v);
+        LONG rc2 = RegDeleteValueW(key, name);
+        if (rc2 == ERROR_SUCCESS || rc2 == ERROR_FILE_NOT_FOUND) return true;
+        return note(name, rc2);
+    };
+    ok = put(L"ProxyServer", st.server) && ok;
+    ok = putOrDrop(L"ProxyOverride", st.overridePresent, st.override_) && ok;
+    ok = putOrDrop(L"AutoConfigURL", st.autoconfigPresent, st.autoconfig) && ok;
     RegCloseKey(key);
-    publishProxy();
+    if (ok) publishProxy();
+    return ok;
 }
 
-void restoreSystemProxy(bool removeBackup = true) {
-    QFile f(proxyBackupPath());
-    if (!f.open(QIODevice::ReadOnly)) {
-        clearIfOurProxy();
-        return;
-    }
-    QString enable, server, over, autoconfig;
-    for (const QString& line : QString::fromUtf8(f.readAll()).split('\n')) {
-        if (line.startsWith("enable=")) enable = line.mid(7).trimmed();
-        else if (line.startsWith("server=")) server = line.mid(7);
-        else if (line.startsWith("override=")) over = line.mid(9);
-        else if (line.startsWith("autoconfig=")) autoconfig = line.mid(11);
-    }
-    f.close();
-    if (proxyIsOurs(server)) {
-        clearIfOurProxy();
-        if (removeBackup) QFile::remove(proxyBackupPath());
-        return;
-    }
+// Запасной крючок на случай, когда при выключении Windows убивают и окно,
+// и сторожа: при следующем входе RunOnce сам вызовет тихое восстановление.
+const wchar_t* kRunOnceValue = L"LazeykaProxyRestore";
+void setRestoreRunOnce(bool on) {
     HKEY key;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) return;
-    DWORD en = enable == "1" ? 1 : 0;
-    RegSetValueExW(key, L"ProxyEnable", 0, REG_DWORD, (BYTE*)&en, sizeof(en));
-    std::wstring ws = server.toStdWString(), wo = over.toStdWString(), wa = autoconfig.toStdWString();
-    RegSetValueExW(key, L"ProxyServer", 0, REG_SZ, (BYTE*)ws.c_str(), DWORD((ws.size() + 1) * 2));
-    RegSetValueExW(key, L"ProxyOverride", 0, REG_SZ, (BYTE*)wo.c_str(), DWORD((wo.size() + 1) * 2));
-    RegSetValueExW(key, L"AutoConfigURL", 0, REG_SZ, (BYTE*)wa.c_str(), DWORD((wa.size() + 1) * 2));
+    if (on) {
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce", 0,
+                            nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+            return;
+        std::wstring cmd = L"\"" +
+            QDir::toNativeSeparators(QCoreApplication::applicationFilePath()).toStdWString() +
+            L"\" --restore-proxy";
+        RegSetValueExW(key, kRunOnceValue, 0, REG_SZ, (BYTE*)cmd.c_str(), DWORD((cmd.size() + 1) * 2));
+    } else {
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce", 0,
+                          KEY_SET_VALUE, &key) != ERROR_SUCCESS)
+            return;
+        RegDeleteValueW(key, kRunOnceValue);
+    }
     RegCloseKey(key);
-    publishProxy();
-    if (removeBackup) QFile::remove(proxyBackupPath());
+}
+
+// Снимок пишется одним атомарным файлом: недописанный файл не должен
+// считаться сохранённым состоянием.
+bool loadProxySnapshot(ProxyState& st) {
+    QFile f(proxyBackupPath());
+    if (!f.open(QIODevice::ReadOnly)) return false;
+    QByteArray raw = f.readAll();
+    f.close();
+    if (raw.isEmpty()) return false;
+    st = ProxyState();
+    bool haveEnable = false;
+    bool sawOverridePresent = false, sawAutoconfigPresent = false;
+    bool sawOverride = false, sawAutoconfig = false;
+    for (const QString& line : QString::fromUtf8(raw).split('\n')) {
+        QString s = line;
+        if (s.endsWith('\r')) s.chop(1);
+        if (s.startsWith("enable=")) { st.enable = s.mid(7).trimmed() == "1"; haveEnable = true; }
+        else if (s.startsWith("server=")) st.server = s.mid(7);
+        else if (s.startsWith("owner=")) st.owner = s.mid(6).trimmed().toInt();
+        else if (s.startsWith("override_present=")) { st.overridePresent = s.mid(17).trimmed() == "1"; sawOverridePresent = true; }
+        else if (s.startsWith("autoconfig_present=")) { st.autoconfigPresent = s.mid(19).trimmed() == "1"; sawAutoconfigPresent = true; }
+        else if (s.startsWith("autoconfig=")) { st.autoconfig = s.mid(11); sawAutoconfig = true; }
+        else if (s.startsWith("override=")) { st.override_ = s.mid(9); sawOverride = true; }
+    }
+    // Файл старой версии: значения писались всегда, признаков наличия не было.
+    if (!sawOverridePresent) st.overridePresent = sawOverride;
+    if (!sawAutoconfigPresent) st.autoconfigPresent = sawAutoconfig;
+    if (!haveEnable) return false;                            // файл обрезан или это не наш снимок
+    if (proxyIsOurs(st.server)) return false;                 // свой прокси сохранять нельзя
+    if (st.enable && st.server.trimmed().isEmpty()) return false;  // так система останется без сети
+    return true;
+}
+
+bool saveProxySnapshot(const ProxyState& st) {
+    QDir().mkpath(dataDir());
+    QSaveFile f(proxyBackupPath());
+    if (!f.open(QIODevice::WriteOnly)) return false;
+    QStringList lines;
+    lines << "myproxy-proxy-backup 2";
+    lines << QString("enable=%1").arg(st.enable ? 1 : 0);
+    lines << "server=" + st.server;
+    lines << QString("owner=%1").arg(st.owner);
+    lines << QString("override_present=%1").arg(st.overridePresent ? 1 : 0);
+    lines << "override=" + st.override_;
+    lines << QString("autoconfig_present=%1").arg(st.autoconfigPresent ? 1 : 0);
+    lines << "autoconfig=" + st.autoconfig;
+    if (f.write(lines.join('\n').toUtf8() + '\n') < 0) {
+        f.cancelWriting();
+        return false;
+    }
+    if (!f.commit()) return false;
+    ProxyState check;
+    return loadProxySnapshot(check) && check.enable == st.enable && check.server == st.server;
+}
+
+// Живой ли процесс, которому принадлежит снимок. Чужой живой экземпляр
+// приложения означает, что прокси занят им, и вмешиваться нельзя.
+bool snapshotOwnedByLiveOther(const ProxyState& st, unsigned long selfPid) {
+    if (st.owner <= 0) return false;
+    if ((unsigned long)st.owner == selfPid) return false;
+    HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)st.owner);
+    if (!h) return false;
+    DWORD code = 0;
+    bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    CloseHandle(h);
+    return alive;
 }
 
 void noteNetworkChange() {
@@ -975,48 +1206,78 @@ void ensureProxyGuard() {
     QProcess::startDetached(QCoreApplication::applicationFilePath(), {"--proxy-guard", QString::number(GetCurrentProcessId())});
 }
 
-void installCaptureProxy() {
+std::atomic<bool> g_localProxyListening{false};
+bool localProxyListening() {
+    for (int i = 0; i < 40 && !g_localProxyListening.load(); i++) QThread::msleep(50);
+    return g_localProxyListening.load();
+}
+
+// Если в реестре остался наш мёртвый прокси, а прежнее состояние неизвестно,
+// убираем только свой адрес: сеть не должна упираться в закрытый порт.
+// true — в реестре больше нет нашего адреса (или его и не было).
+bool dropOurProxyIfAny() {
+    ProxyState cur;
+    if (!readSystemProxy(cur) || !proxyIsOurs(cur.server)) return true;
+    cur.enable = false;
+    cur.server.clear();
+    bool ok = writeSystemProxy(cur);
+    if (ok) proxyLog("Убрал оставшийся мёртвый прокси 127.0.0.1:1080, прежнее состояние неизвестно; сеть идёт напрямую.");
+    else proxyLog("Не удалось убрать оставшийся прокси 127.0.0.1:1080.");
+    return ok;
+}
+
+// Взять системный прокси под себя. true — только если в реестре теперь наш
+// рабочий прокси; иначе реестр остаётся прежним (никаких мёртвых адресов).
+bool installCaptureProxy() {
     QDir().mkpath(dataDir());
     QFile::remove(dataDir() + "/route.pac");
-    QString savedOverride;
-    if (!QFile::exists(proxyBackupPath())) {
-        HKEY key;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
-            DWORD en = 0, n = sizeof(en), typ = 0;
-            RegQueryValueExW(key, L"ProxyEnable", nullptr, &typ, (BYTE*)&en, &n);
-            QString server = regString(key, L"ProxyServer");
-            QString over = regString(key, L"ProxyOverride");
-            QString autoUrl = regString(key, L"AutoConfigURL");
-            RegCloseKey(key);
-            if (proxyIsOurs(server)) {
-                en = 0;
-                server.clear();
-            }
-            savedOverride = over;
-            QFile bak(proxyBackupPath());
-            if (bak.open(QIODevice::WriteOnly | QIODevice::Truncate))
-                bak.write(QString("enable=%1\nserver=%2\noverride=%3\nautoconfig=%4\n").arg(en).arg(server, over, autoUrl).toUtf8());
-        }
-    } else {
-        QFile bak(proxyBackupPath());
-        if (bak.open(QIODevice::ReadOnly)) {
-            for (const QString& line : QString::fromUtf8(bak.readAll()).split('\n'))
-                if (line.startsWith("override=")) savedOverride = line.mid(9);
-        }
+    ProxyState current;
+    if (!readSystemProxy(current)) {
+        proxyLog("Настройки прокси Windows недоступны; системный прокси не меняю.");
+        return false;
     }
-    HKEY key;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) return;
-    DWORD en = 1;
-    RegSetValueExW(key, L"ProxyEnable", 0, REG_DWORD, (BYTE*)&en, sizeof(en));
-    std::wstring proxy = L"127.0.0.1:1080";
-    RegSetValueExW(key, L"ProxyServer", 0, REG_SZ, (BYTE*)proxy.c_str(), DWORD((proxy.size() + 1) * 2));
+    ProxyState snapshot;
+    QString savedOverride;
+    bool freshSnapshot = false;
+    if (proxyIsOurs(current.server)) {
+        if (!loadProxySnapshot(snapshot)) {
+            proxyLog("Наш прокси уже включён, но прежнее состояние не сохранено; прокси не трогаю.");
+            return false;
+        }
+        if (snapshotOwnedByLiveOther(snapshot, GetCurrentProcessId())) {
+            proxyLog("Системный прокси занят другим экземпляром приложения; не трогаю.");
+            return false;
+        }
+        savedOverride = snapshot.override_;
+    } else {
+        snapshot = current;
+        snapshot.owner = (int)GetCurrentProcessId();
+        if (!saveProxySnapshot(snapshot)) {
+            proxyLog("Не удалось сохранить прежнее состояние прокси; системный прокси не меняю.");
+            return false;
+        }
+        savedOverride = snapshot.override_;
+        freshSnapshot = true;
+    }
+    if (!localProxyListening()) {
+        if (freshSnapshot) QFile::remove(proxyBackupPath());
+        proxyLog("Локальный прокси 127.0.0.1:1080 не слушает; системный прокси не меняю.");
+        return false;
+    }
+    ProxyState next;
+    next.enable = true;
+    next.server = "127.0.0.1:1080";
+    next.overridePresent = true;
+    next.autoconfigPresent = false;  // исходный PAC лежит в снимке и вернётся при отключении
     QStringList skip = savedOverride.split(';', Qt::SkipEmptyParts);
     for (const QString& base : {QString("<local>"), QString("localhost"), QString("127.0.0.1")})
         if (!skip.contains(base)) skip << base;
-    {
+    if (S) {
         std::lock_guard<std::mutex> g(S->mu);
-        for (const auto& s : S->servers)
+        for (const auto& s : S->servers) {
             for (const QString& d : s.domains) skip << d;
+            if (!s.connect_ip.trimmed().isEmpty()) skip << s.connect_ip.trimmed();
+        }
         for (const auto& c : S->chains)
             for (const auto& h : c.hops) {
                 if (!h.domain.isEmpty()) skip << h.domain;
@@ -1024,19 +1285,85 @@ void installCaptureProxy() {
                     if (!ch.domain.isEmpty()) skip << ch.domain;
             }
     }
-    std::wstring over = skip.join(";").toStdWString();
-    RegSetValueExW(key, L"ProxyOverride", 0, REG_SZ, (BYTE*)over.c_str(), DWORD((over.size() + 1) * 2));
-    std::wstring empty;
-    RegSetValueExW(key, L"AutoConfigURL", 0, REG_SZ, (BYTE*)empty.c_str(), 2);
-    RegCloseKey(key);
-    publishProxy();
+    next.override_ = skip.join(";");
+    // Крючок восстановления ставим до записи прокси: если процесс убьют в этот
+    // момент, при следующем входе RunOnce вернёт прежнее состояние.
+    setRestoreRunOnce(true);
+    if (!writeSystemProxy(next)) {
+        proxyLog("Не удалось включить системный прокси.");
+        ProxyState saved;
+        if (loadProxySnapshot(saved) && writeSystemProxy(saved)) {
+            QFile::remove(proxyBackupPath());
+            setRestoreRunOnce(false);
+        }
+        return false;
+    }
     ensureProxyGuard();
+    return true;
 }
 
-void restoreSavedTime();
+// Вернуть ровно то состояние, что записано в снимке. Без снимка чужой прокси
+// не трогаем; свой мёртвый адрес убираем, чтобы не остаться без сети.
+bool restoreSystemProxy(bool removeBackup = true) {
+    ProxyState snapshot;
+    if (!loadProxySnapshot(snapshot)) {
+        bool safe = dropOurProxyIfAny();
+        if (safe) setRestoreRunOnce(false);
+        if (removeBackup && safe) QFile::remove(proxyBackupPath());
+        return false;
+    }
+    if (snapshotOwnedByLiveOther(snapshot, GetCurrentProcessId())) {
+        proxyLog("Системный прокси принадлежит другому экземпляру приложения; не трогаю.");
+        return false;
+    }
+    if (!writeSystemProxy(snapshot)) return false;  // снимок и крючок оставляем на следующую попытку
+    setRestoreRunOnce(false);
+    if (removeBackup) QFile::remove(proxyBackupPath());
+    return true;
+}
+
+// При старте (и в режиме --restore-proxy): если в реестре остался наш прокси
+// после падения или выключения, вернуть прежнее состояние по снимку.
+// Нормальный (чужой) прокси не трогаем.
+void repairCaptureProxy() {
+    bool hasFile = QFile::exists(proxyBackupPath());
+    ProxyState snapshot;
+    bool valid = hasFile && loadProxySnapshot(snapshot);
+    bool otherOwner = valid && snapshotOwnedByLiveOther(snapshot, GetCurrentProcessId());
+    ProxyState current;
+    bool ours = readSystemProxy(current) && proxyIsOurs(current.server);
+    if (!ours) {
+        // Прокси уже вернули или сменили вручную. Снимок другого живого
+        // экземпляра приложения не удаляем.
+        if (otherOwner) return;
+        if (hasFile) QFile::remove(proxyBackupPath());
+        setRestoreRunOnce(false);
+        return;
+    }
+    if (!valid) {
+        if (dropOurProxyIfAny()) setRestoreRunOnce(false);
+        QFile::remove(proxyBackupPath());
+        return;
+    }
+    if (otherOwner) return;
+    if (writeSystemProxy(snapshot)) {
+        setRestoreRunOnce(false);
+        QFile::remove(proxyBackupPath());
+    } else if (dropOurProxyIfAny()) {
+        setRestoreRunOnce(false);
+    }
+}
+
 void releaseCaptureProxy() {
+    ProxyState snapshot;
+    if (loadProxySnapshot(snapshot) && snapshotOwnedByLiveOther(snapshot, GetCurrentProcessId())) {
+        // Прокси взял другой живой экземпляр приложения — его состояние не наше.
+        proxyLog("Системный прокси принадлежит другому экземпляру приложения; не трогаю.");
+        restoreSavedTime();
+        return;
+    }
     restoreSystemProxy(true);
-    clearIfOurProxy();
+    dropOurProxyIfAny();  // страховка: мёртвый 1080 не должен остаться включённым
     restoreSavedTime();
 }
 
@@ -1228,71 +1555,47 @@ void syncRegionTime(bool connected) {
     else logm(QString("Время компьютера переключено на регион %1.").arg(cc));
 }
 
+// Сторож: ждёт, пока основной процесс исчезнет, и возвращает системный прокси
+// к сохранённому состоянию. Если снимка нет, чужие настройки не трогает.
 int proxyGuard(unsigned long pid) {
-    HANDLE ph = OpenProcess(SYNCHRONIZE, FALSE, pid);
-    if (!ph) return 1;
-    WaitForSingleObject(ph, INFINITE);
-    CloseHandle(ph);
-    restoreSavedTime();
-    wchar_t appdata[MAX_PATH];
-    if (!GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH)) return 0;
-    std::wstring path = std::wstring(appdata) + L"\\myproxy\\proxy-backup.txt";
-    auto clearOurs = [] {
-        HKEY key;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key) != ERROR_SUCCESS) return;
-        wchar_t buf[512] = {};
-        DWORD n = sizeof(buf), typ = 0;
-        QString server;
-        if (RegQueryValueExW(key, L"ProxyServer", nullptr, &typ, (BYTE*)buf, &n) == ERROR_SUCCESS && typ == REG_SZ)
-            server = QString::fromWCharArray(buf);
-        if (server.contains("127.0.0.1:1080")) {
-            DWORD off = 0;
-            RegSetValueExW(key, L"ProxyEnable", 0, REG_DWORD, (BYTE*)&off, sizeof(off));
-            std::wstring empty;
-            RegSetValueExW(key, L"ProxyServer", 0, REG_SZ, (BYTE*)empty.c_str(), 2);
-            InternetSetOptionW(nullptr, INTERNET_OPTION_SETTINGS_CHANGED, nullptr, 0);
-            InternetSetOptionW(nullptr, INTERNET_OPTION_REFRESH, nullptr, 0);
-        }
-        RegCloseKey(key);
-    };
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (f == INVALID_HANDLE_VALUE) { clearOurs(); return 0; }
-    char buf[4096] = {};
-    DWORD got = 0;
-    ReadFile(f, buf, sizeof(buf) - 1, &got, nullptr);
-    CloseHandle(f);
-    QString text = QString::fromUtf8(buf, (int)got);
-    auto field = [&](const QString& k) {
-        for (const QString& line : text.split('\n'))
-            if (line.startsWith(k)) return line.mid(k.size());
-        return QString();
-    };
-    HKEY key;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) return 0;
-    DWORD en = field("enable=").trimmed() == "1" ? 1 : 0;
-    RegSetValueExW(key, L"ProxyEnable", 0, REG_DWORD, (BYTE*)&en, sizeof(en));
-    auto put = [&](const wchar_t* name, const QString& v) {
-        std::wstring w = v.toStdWString();
-        RegSetValueExW(key, name, 0, REG_SZ, (BYTE*)w.c_str(), DWORD((w.size() + 1) * 2));
-    };
-    put(L"ProxyServer", field("server="));
-    put(L"ProxyOverride", field("override="));
-    put(L"AutoConfigURL", field("autoconfig="));
-    RegCloseKey(key);
-    InternetSetOptionW(nullptr, INTERNET_OPTION_SETTINGS_CHANGED, nullptr, 0);
-    InternetSetOptionW(nullptr, INTERNET_OPTION_REFRESH, nullptr, 0);
-    if (field("server=").contains("127.0.0.1:1080")) {
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
-            DWORD off = 0;
-            RegSetValueExW(key, L"ProxyEnable", 0, REG_DWORD, (BYTE*)&off, sizeof(off));
-            std::wstring empty;
-            RegSetValueExW(key, L"ProxyServer", 0, REG_SZ, (BYTE*)empty.c_str(), 2);
-            RegCloseKey(key);
-            InternetSetOptionW(nullptr, INTERNET_OPTION_SETTINGS_CHANGED, nullptr, 0);
-            InternetSetOptionW(nullptr, INTERNET_OPTION_REFRESH, nullptr, 0);
-        }
+    HANDLE ph = nullptr;
+    for (int i = 0; i < 100 && !ph; i++) {
+        ph = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
+        if (ph) break;
+        // Ждём, пока основной процесс появится в доступе; если его уже нет —
+        // OpenProcess вернёт ERROR_INVALID_PARAMETER.
+        if (GetLastError() == ERROR_INVALID_PARAMETER) break;
+        Sleep(100);
     }
-    DeleteFileW(path.c_str());
+    if (ph) {
+        WaitForSingleObject(ph, INFINITE);
+        CloseHandle(ph);
+    }
+    ProxyState snapshot;
+    ProxyState current;
+    bool valid = loadProxySnapshot(snapshot);
+    bool readable = readSystemProxy(current);
+    bool ours = readable && proxyIsOurs(current.server);
+    if (valid && snapshotOwnedByLiveOther(snapshot, pid)) {
+        // Прокси уже занят новым экземпляром приложения — не мешаем ему.
+        return 0;
+    }
+    if (ours) {
+        if (valid) {
+            if (writeSystemProxy(snapshot)) {
+                setRestoreRunOnce(false);
+                QFile::remove(proxyBackupPath());
+            } else proxyLog("Сторож не смог вернуть прежний прокси.");
+        } else {
+            if (dropOurProxyIfAny()) setRestoreRunOnce(false);  // мёртвый 1080 без снимка не оставляем
+            QFile::remove(proxyBackupPath());
+        }
+    } else {
+        // Прокси уже не наш: снимок и крючок больше не нужны, чужие настройки не трогаем.
+        if (valid) QFile::remove(proxyBackupPath());
+        setRestoreRunOnce(false);
+    }
+    restoreSavedTime();
     return 0;
 }
 #endif
@@ -1345,10 +1648,14 @@ QString clientApiKey() {
 QString stateJson() {
     std::lock_guard<std::mutex> g(S->mu);
     std::vector<mpx::J> servers, chains;
-    for (const auto& s : S->servers)
-        servers.push_back(mpx::jobj({{"server_id", mpx::jstr(s.id.toStdString())},
-                                      {"domain", mpx::jstr(s.title().toStdString())},
-                                      {"slot", mpx::jstr(s.slot.toStdString())}}));
+    for (const auto& s : S->servers) {
+        std::vector<std::pair<std::string, mpx::J>> fields = {{"server_id", mpx::jstr(s.id.toStdString())},
+                                                              {"domain", mpx::jstr(s.title().toStdString())},
+                                                              {"slot", mpx::jstr(s.slot.toStdString())}};
+        if (!s.connect_ip.trimmed().isEmpty())
+            fields.push_back({"connect_ip", mpx::jstr(s.connect_ip.trimmed().toStdString())});
+        servers.push_back(mpx::jobj(std::move(fields)));
+    }
     for (const auto& c : S->chains) {
         std::vector<mpx::J> hops;
         for (const auto& h : c.hops)
@@ -1379,6 +1686,9 @@ ServerInfo info_from_json(const mpx::J& s) {
     info.slot = QString::fromStdString(s.str("slot_public"));
     info.key = QString::fromStdString(s.str("slot_key"));
     info.port = QString::fromStdString(s.str("port"));
+    info.connect_ip = QString::fromStdString(s.str("connect_ip"));
+    if (info.connect_ip.trimmed().isEmpty()) info.connect_ip = QString::fromStdString(s.str("ip"));
+    info.connect_ip = info.connect_ip.trimmed();
     return info;
 }
 
@@ -1507,10 +1817,20 @@ public:
             bool on = !QString::fromUtf8(body).contains("false");
             { std::lock_guard<std::mutex> g(S->mu); S->enabled = on; S->announce_now = on; if (on) S->fast_retry = true; if (!on) S->status = "Выключено"; }
 #ifdef _WIN32
+            bool captured = true;
             if (on) {
-                installCaptureProxy();
-                syncRegionTime(true);
+                captured = installCaptureProxy();
+                if (captured) syncRegionTime(true);
+                else {
+                    std::lock_guard<std::mutex> g(S->mu);
+                    S->enabled = false;
+                    S->status = "Ошибка: системный прокси не включён";
+                }
             } else releaseCaptureProxy();
+            if (!captured) {
+                finishJson(500, "{\"ok\":false,\"error\":\"proxy not captured\"}");
+                return;
+            }
 #endif
             finishJson(200, "{\"ok\":true}");
             return;
@@ -1692,9 +2012,8 @@ public:
             return;
         }
         QString domain = srv.domains.isEmpty() ? QString() : srv.domains.first();
-        QString port = portOf(srv);
-        mpx::QtPipe pipe;
-        if (!pipe.connect_host(domain, port.toUShort(), insecure)) {
+        ClientPipe pipe;
+        if (!dialServer(pipe, srv, domain, insecure)) {
             local->write("HTTP/1.1 502 Upstream\r\nContent-Length: 0\r\n\r\n");
             local->disconnectFromHost();
             logm("Нет связи с сервером " + domain + ".");
@@ -1762,6 +2081,7 @@ public:
             logm("Не удалось включить подключение: " + srv.errorString());
             return;
         }
+        g_localProxyListening = true;
         logm("Подключение готово. Сайты из правил цепочек пойдут через них.");
         while (!isInterruptionRequested()) {
             if (!srv.waitForNewConnection(200)) continue;
@@ -1774,6 +2094,7 @@ public:
                 d->start();
             }
         }
+        g_localProxyListening = false;
     }
 };
 
@@ -2246,7 +2567,7 @@ QPixmap menuIcon(const QString& kind, const QColor& ink) {
 
 struct PingJob {
     int uid = 0;
-    QString domain, port;
+    QString domain, port, connect_ip;
     bool insecure = true;
     std::array<uint8_t, 16> chain{};
     mpx::Bytes session;
@@ -2264,8 +2585,9 @@ public:
         auto t0 = std::chrono::steady_clock::now();
         auto spent = [&] { return (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(); };
         if (job.session.size() != 32 || job.domain.isEmpty()) return -2;
-        mpx::QtPipe pipe;
-        if (!pipe.connect_host(job.domain, job.port.toUShort(), job.insecure)) return -2;
+        ClientPipe pipe;
+        if (!pipe.connect_host(job.connect_ip.trimmed().isEmpty() ? job.domain : job.connect_ip.trimmed(),
+                               job.port.toUShort(), job.insecure, job.domain)) return -2;
         mpx::H2Post post(&pipe);
         if (!post.open(job.domain.toStdString(), "/api/v1/sync", "application/json")) return -2;
         uint8_t key[32];
@@ -2539,9 +2861,13 @@ public:
         ensureProxyGuard();
         restoreSavedTime();
         if (S->enabled) {
-            installCaptureProxy();
-            syncRegionTime(true);
-        } else if (proxyIsOurs(currentProxyServer())) releaseCaptureProxy();
+            if (!installCaptureProxy()) {
+                std::lock_guard<std::mutex> g(S->mu);
+                S->enabled = false;
+                S->status = "Ошибка: системный прокси не включён";
+                for (auto& c : S->chains) markPhase(c, Face::Off, "не подключена");
+            } else syncRegionTime(true);
+        } else repairCaptureProxy();
         undoFirefoxOverride();
         watchNetwork();
         connect(qApp, &QApplication::aboutToQuit, this, [] { releaseCaptureProxy(); });
@@ -2576,9 +2902,20 @@ public:
         connectBtn->setText(on ? "Отключить" : "Подключить");
 #ifdef _WIN32
         if (on) {
-            installCaptureProxy();
-            syncRegionTime(true);
-        } else releaseCaptureProxy();
+            if (!installCaptureProxy()) {
+                std::lock_guard<std::mutex> g(S->mu);
+                S->enabled = false;
+                S->status = "Ошибка: системный прокси не включён";
+                for (auto& c : S->chains) markPhase(c, Face::Off, "не подключена");
+                on = false;
+            } else {
+                syncRegionTime(true);
+            }
+        } else {
+            releaseCaptureProxy();
+        }
+        if (actPower) actPower->setText(on ? "Отключить" : "Подключить");
+        connectBtn->setText(on ? "Отключить" : "Подключить");
 #endif
     }
 
@@ -2782,6 +3119,8 @@ public:
         mark(flag);
         auto* name = new QTableWidgetItem(s.title());
         QString tip = s.domains.join(", ");
+        if (!s.connect_ip.trimmed().isEmpty())
+            tip += (tip.isEmpty() ? QString() : QString("\n")) + QString("TCP на ") + s.connect_ip.trimmed() + QString(" (TLS по домену)");
         if (!s.slot.isEmpty()) tip += (tip.isEmpty() ? "" : "\n") + s.slot;
         name->setToolTip(tip);
         mark(name);
@@ -2842,6 +3181,9 @@ public:
         info.slot = QString::fromStdString(s.str("slot_public"));
         info.key = QString::fromStdString(s.str("slot_key"));
         info.port = QString::fromStdString(s.str("port"));
+        info.connect_ip = QString::fromStdString(s.str("connect_ip"));
+        if (info.connect_ip.trimmed().isEmpty()) info.connect_ip = QString::fromStdString(s.str("ip"));
+        info.connect_ip = info.connect_ip.trimmed();
         return info;
     }
 
@@ -3165,7 +3507,8 @@ public:
         auto now = std::chrono::steady_clock::now();
         for (const auto& s : copy) {
             QString key = serverKey(s);
-            QString host = s.domains.isEmpty() ? QString() : s.domains.first();
+            QString domain = s.domains.isEmpty() ? QString() : s.domains.first();
+            QString host = s.connect_ip.trimmed().isEmpty() ? domain : s.connect_ip.trimmed();
             int port = portOf(s).toInt();
             if (port <= 0) port = 18443;
             auto& live = serverLive[key];
@@ -3175,6 +3518,7 @@ public:
             }
             if (live.cc.isEmpty() && !live.geoBusy && !host.isEmpty() && now >= live.geoNext) {
                 live.geoBusy = true;
+                // Страну определяем по адресу, к которому реально идёт TCP.
                 QHostAddress literal(host);
                 if (literal.protocol() == QAbstractSocket::IPv4Protocol) askCountry(key, literal.toString());
                 else QHostInfo::lookupHost(host, this, [this, key](const QHostInfo& info) {
@@ -3939,6 +4283,7 @@ public:
             job.uid = c.uid;
             job.domain = hop.domain.isEmpty() ? (srv->domains.isEmpty() ? QString() : srv->domains.first()) : hop.domain;
             job.port = portOf(*srv);
+            job.connect_ip = srv->connect_ip.trimmed();
             job.insecure = insecure;
             job.chain = c.live;
             job.session = c.session;
@@ -4272,15 +4617,29 @@ public:
 
 int main(int argc, char** argv) {
     bool console = false;
+    bool restoreProxy = false;
     unsigned long guardPid = 0;
     for (int i = 1; i < argc; i++) {
         QString a = QString::fromLocal8Bit(argv[i]);
         if (a == "--console") console = true;
+        if (a == "--restore-proxy") restoreProxy = true;
         if (a == "--proxy-guard" && i + 1 < argc) guardPid = QString::fromLocal8Bit(argv[++i]).toULong();
     }
 #ifdef _WIN32
     if (guardPid) return proxyGuard(guardPid);
-    if (proxyIsOurs(currentProxyServer())) releaseCaptureProxy();
+    if (restoreProxy) {
+        // Тихий режим для RunOnce: только вернуть прокси по снимку и выйти.
+        // Ни окна, ни локального прокси, ни цепочек, ни сети не поднимаем.
+        QCoreApplication app(argc, argv);
+        repairCaptureProxy();
+        restoreSavedTime();
+        return 0;
+    }
+    // Если прошлый запуск оборвался и в реестре остался наш мёртвый прокси,
+    // вернуть прежнее состояние по снимку. Чужой прокси не трогаем, поэтому
+    // в обычном выключенном состоянии старт реестр не меняет.
+    repairCaptureProxy();
+    restoreSavedTime();
 #endif
     if (console) {
         QCoreApplication app(argc, argv);
@@ -4292,8 +4651,8 @@ int main(int argc, char** argv) {
         startLocalApi();
         startProxy();
 #ifdef _WIN32
-        installCaptureProxy();
-        syncRegionTime(true);
+        if (installCaptureProxy()) syncRegionTime(true);
+        else state.enabled = false;
         undoFirefoxOverride();
         watchNetwork();
 #endif

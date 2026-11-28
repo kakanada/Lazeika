@@ -106,6 +106,7 @@ object Engine {
                 c.ready = cur?.ready == true
                 c.phase = if (c.ready) "меняет цепочку" else "ошибка подключения"
                 AppState.note("«${c.name}» не подключилась.")
+                fastRetry = true
             }
         }
     }
@@ -118,6 +119,15 @@ object Engine {
         c.ready = keep
         c.phase = if (keep) "меняет цепочку" else "ошибка подключения"
         AppState.note("«${c.name}»: $why" + if (keep) " Прежняя цепочка продолжает работать." else "")
+    }
+
+    @Volatile private var fastRetry = false
+
+    /** Неудачное объявление стоит повторить быстро, а не через минуту. */
+    fun consumeFastRetry(): Boolean {
+        val was = fastRetry
+        fastRetry = false
+        return was
     }
 
     private fun announce(c: Chain) {
@@ -148,6 +158,20 @@ object Engine {
         // его, когда узел ответил и проба прошла.
         val chainId = if (rotate) Crypto.random(16) else cur.id
         if (!keep) c.phase = "ожидает инициализации"
+        // Любая неудача возвращает прежний выбор в звеньях, чтобы следующий
+        // круг объявил рабочую цепочку и не дал узлу её забыть.
+        val fail = { why: String ->
+            advanced?.let { picks ->
+                for (i in picks.indices) {
+                    if (i < c.hops.size) {
+                        c.hops[i].pick = picks[i]
+                        c.hops[i].sync()
+                    }
+                }
+            }
+            failed(c, keep, why)
+            fastRetry = true
+        }
         val hops = JSONArray()
         var first: ServerInfo? = null
         var index = 0
@@ -157,17 +181,17 @@ object Engine {
             hop.sync()
             val srv = AppState.servers.firstOrNull { it.id == hop.serverId && (hop.slot.isEmpty() || it.slot == hop.slot) }
             if (srv == null) {
-                failed(c, keep, "сервер звена не добавлен.")
+                fail("сервер звена не добавлен.")
                 return
             }
             val sec = Crypto.decodeKey(srv.key)
             if (sec == null) {
-                failed(c, keep, "ключ сервера не подошёл.")
+                fail("ключ сервера не подошёл.")
                 return
             }
             val domain = hop.domain.ifBlank { srv.host() }
             if (domain.isEmpty()) {
-                failed(c, keep, "у звена нет домена.")
+                fail("у звена нет домена.")
                 return
             }
             if (index == 0) first = srv
@@ -201,7 +225,7 @@ object Engine {
         val srv = first ?: return
         val post = H2Post(srv.host(), srv.portOr().toIntOrNull() ?: 18443, face.second.first, face.second.second, Engine::protect)
         if (!post.open()) {
-            failed(c, keep, "нет связи с первым сервером.")
+            fail("нет связи с первым сервером.")
             post.close()
             return
         }
@@ -244,11 +268,11 @@ object Engine {
         post.close()
         val got = ack
         if (got == null) {
-            failed(c, keep, "сервер не ответил.")
+            fail("сервер не ответил.")
             return
         }
         if (got.optString("error").isNotEmpty()) {
-            failed(c, keep, got.optString("error"))
+            fail(got.optString("error"))
             return
         }
         val sec = Crypto.decodeKey(srv.key) ?: return
@@ -256,7 +280,7 @@ object Engine {
         val wrap = Crypto.hkdfSha3(sec, "sess:" + Wire.hex(chainId))
         val sess = Crypto.open(wrap, chainId, wrapped)
         if (sess == null || sess.size != 32) {
-            failed(c, keep, "не удалось получить ключ соединения.")
+            fail("не удалось получить ключ соединения.")
             return
         }
         if (rotate) {
@@ -270,17 +294,7 @@ object Engine {
             }
             probe.close()
             if (!ok) {
-                // Возвращаем выбор серверов в звеньях: рабочая цепочка
-                // остаётся прежней, а новую попробуем на следующем круге.
-                advanced?.let { picks ->
-                    for (i in picks.indices) {
-                        if (i < c.hops.size) {
-                            c.hops[i].pick = picks[i]
-                            c.hops[i].sync()
-                        }
-                    }
-                }
-                failed(c, keep, "проверка не прошла, прежняя цепочка остаётся.")
+                fail("проверка не прошла, прежняя цепочка остаётся.")
                 return
             }
         }

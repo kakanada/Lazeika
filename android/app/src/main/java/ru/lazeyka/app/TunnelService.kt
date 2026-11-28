@@ -65,7 +65,8 @@ class TunnelService : VpnService() {
             Engine.tick()
             // Узел забывает цепочку через 150 секунд без объявлений, поэтому
             // даже при большой «смене сервера» объявляемся не реже раза в минуту.
-            val wait = minOf(AppState.reannounce.coerceIn(15, 600), 60)
+            // После неудачи повторяем быстро, как замороженный Windows-клиент.
+            val wait = if (Engine.consumeFastRetry()) 3 else minOf(AppState.reannounce.coerceIn(15, 600), 60)
             var left = wait * 1000
             while (left > 0 && AppState.enabled && nat.running) {
                 Thread.sleep(500)

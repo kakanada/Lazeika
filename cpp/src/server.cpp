@@ -46,7 +46,7 @@ namespace mpx {
 
 // Версия ПО узла. Узел 3 (45.83.26.150) раздаёт её как актуальную.
 // 0.5.0 — протокол v2: мультиплексирование, профили, cover_kind.
-const char* kServerVersion = "0.5.0";
+const char* kServerVersion = "0.5.1";
 
 std::vector<int> version_parts(const std::string& v) {
     std::vector<int> out;
@@ -1729,6 +1729,16 @@ struct H2Stream {
     // Ответ маскировочного сервиса (redirect) читается потоково.
     std::unique_ptr<UpstreamStream> upstream;
     bool up_head_sent = false;
+    // UDP через цепочку: один H2-поток = один target (host:port).
+    // Сокет неблокирующий: отправляем на kData, читаем recvfrom в poll-цикле
+    // serve_h2; каждая принятая датаграмма — отдельный кадр kData.
+    bool udp = false;
+    int udp_fd = -1;
+    sockaddr_storage udp_addr{};
+    socklen_t udp_addrlen = 0;
+    std::chrono::steady_clock::time_point udp_last{};
+    uint64_t udp_pkts = 0;
+    uint64_t udp_bytes = 0;
 };
 
 struct H2Conn;
@@ -1740,6 +1750,14 @@ nghttp2_ssize h2_pull(nghttp2_session*, int32_t stream_id, uint8_t* buf, size_t 
 // лишний поток получает RST_STREAM(REFUSED_STREAM) и клиент повторит позже.
 constexpr size_t kMaxStreamsPerConn = 512;
 constexpr uint32_t kMaxConcurrentStreams = 256;
+
+// UDP в цепочке (будущий TUN-режим: DNS, QUIC, игры). Один H2-поток — один
+// target host:port, сколько датаграмм, столько кадров kData. Поток живёт, пока
+// по нему есть датаграммы; молчание дольше kUdpIdleSecs закрывает его.
+constexpr int kUdpIdleSecs = 45;
+constexpr size_t kMaxUdpPayload = 1400;      // больше — не шлём и не принимаем
+constexpr uint64_t kMaxUdpBytes = 4u << 20;  // бюджет потока, оба направления
+constexpr uint64_t kMaxUdpPackets = 10000;
 
 struct H2Conn {
     SSL* ssl = nullptr;
@@ -1767,6 +1785,55 @@ H2Stream* stream_create(H2Conn* c, int32_t sid) {
 void stream_refuse(H2Conn* c, int32_t sid) {
     if (!c->refused.insert(sid).second) return;
     nghttp2_submit_rst_stream(c->session, NGHTTP2_FLAG_NONE, sid, NGHTTP2_REFUSED_STREAM);
+}
+
+// Ответ принимаем только от того адреса, на который слали: UDP-сокет не
+// connect-нут, иначе он принял бы датаграммы от любого источника.
+bool same_udp_addr(const sockaddr_storage& a, socklen_t alen, const sockaddr* b, socklen_t blen) {
+    if (!b || alen < sizeof(sa_family_t) || blen < sizeof(sa_family_t)) return false;
+    if (a.ss_family != b->sa_family) return false;
+    if (a.ss_family == AF_INET) {
+        if (alen < sizeof(sockaddr_in) || blen < sizeof(sockaddr_in)) return false;
+        const auto* x = reinterpret_cast<const sockaddr_in*>(&a);
+        const auto* y = reinterpret_cast<const sockaddr_in*>(b);
+        return x->sin_port == y->sin_port &&
+               std::memcmp(&x->sin_addr, &y->sin_addr, sizeof(x->sin_addr)) == 0;
+    }
+    if (a.ss_family == AF_INET6) {
+        if (alen < sizeof(sockaddr_in6) || blen < sizeof(sockaddr_in6)) return false;
+        const auto* x = reinterpret_cast<const sockaddr_in6*>(&a);
+        const auto* y = reinterpret_cast<const sockaddr_in6*>(b);
+        return x->sin6_port == y->sin6_port && x->sin6_scope_id == y->sin6_scope_id &&
+               std::memcmp(&x->sin6_addr, &y->sin6_addr, sizeof(x->sin6_addr)) == 0;
+    }
+    return false;
+}
+
+// Закрыть UDP-сокет потока; при необходимости завершить H2-поток (end_out).
+void close_udp_stream(H2Conn* c, int32_t sid, H2Stream& s) {
+    if (s.udp_fd >= 0) {
+        ::close(s.udp_fd);
+        s.udp_fd = -1;
+    }
+    if (!s.end_out) {
+        s.end_out = true;
+        nghttp2_session_resume_data(c->session, sid);
+    }
+}
+
+// Ошибка UDP-потока: клиенту уходит kError в том же потоке, затем EOF.
+void fail_udp_stream(H2Conn* c, int32_t sid, H2Stream& s, const char* msg) {
+    if (!s.end_out) {
+        Frame ef;
+        ef.type = kError;
+        ef.chain = s.chain;
+        std::string js = std::string("{\"error\":\"") + msg + "\"}";
+        ef.payload.assign(js.begin(), js.end());
+        Bytes enc;
+        append_frame(enc, ef);
+        s.out.insert(s.out.end(), enc.begin(), enc.end());
+    }
+    close_udp_stream(c, sid, s);
 }
 
 bool public_v4(const std::string& ip) {
@@ -1955,6 +2022,46 @@ void sample_rates() {
     }
     G->series.push_back({G->up_bps, G->down_bps});
     while (G->series.size() > 300) G->series.pop_front();
+}
+
+// Дочитать порцию от следующего узла и отдать её в H2-поток клиента.
+// H2Post::write() сам читает сокет (pump с таймаутом), поэтому быстрый ответ
+// может оказаться уже в его буфере, а poll по сокету уже молчит. Вызываем
+// эту функцию не только по poll, но и сразу после пересылки кадра в релее,
+// иначе быстрый UDP-ответ (DNS/QUIC) застревает у промежуточного узла.
+void pump_link(H2Conn* c, int32_t sid) {
+    H2Stream* sp = stream_find(c, sid);
+    if (!sp || !sp->link || !sp->link->post) return;
+    auto& s = *sp;
+    uint8_t buf[8192];
+    for (;;) {
+        int r = s.link->post->read_some(buf, sizeof(buf), 0);
+        if (r < 0) {
+            s.link->ok = false;
+            return;
+        }
+        if (r == 0) return;
+        s.out.insert(s.out.end(), buf, buf + r);
+        s.down_acc.insert(s.down_acc.end(), buf, buf + r);
+        Frame fr;
+        while (take_frame(s.down_acc, fr)) {
+            if (fr.type != kData) continue;
+            std::string cid = hex_encode(fr.chain.data(), 16);
+            Bytes sess;
+            {
+                std::lock_guard<std::mutex> g(G->mu);
+                auto it = G->chains.find(cid);
+                if (it == G->chains.end() || it->second.session.size() != 32) continue;
+                sess = it->second.session;
+            }
+            uint8_t key[32];
+            std::memcpy(key, sess.data(), 32);
+            Bytes plain = open_aead(key, fr.chain.data(), 16, fr.payload.data(), fr.payload.size());
+            if (!plain.empty()) note_traffic(cid, 0, plain.size());
+        }
+        nghttp2_session_resume_data(c->session, sid);
+        if (r < (int)sizeof(buf)) return;
+    }
 }
 
 bool open_link(H2Stream& s, App::Chain& ch) {
@@ -2164,6 +2271,9 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                                     ack.o.push_back({key, std::move(v)});
                                 };
                                 put("profile", jstr(ch.profile));
+                                // Новое: узел умеет UDP через цепочку (kControl
+                                // с proto=udp). Старые клиенты поле игнорируют.
+                                put("udp", jnum(1));
                                 if (client_v >= 2) {
                                     put("v", jnum(2));
                                     put("mux", jnum(1));
@@ -2240,11 +2350,16 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                     if (!s.link->post->write(enc.data(), enc.size())) {
                         s.link->ok = false;
                         G->add_log("relay write failed " + ch.next);
-                    } else if (f.type == kData) {
-                        uint8_t key[32];
-                        std::memcpy(key, ch.session.data(), 32);
-                        Bytes plain = open_aead(key, f.chain.data(), 16, f.payload.data(), f.payload.size());
-                        if (!plain.empty()) note_traffic(id, plain.size(), 0);
+                    } else {
+                        if (f.type == kData) {
+                            uint8_t key[32];
+                            std::memcpy(key, ch.session.data(), 32);
+                            Bytes plain = open_aead(key, f.chain.data(), 16, f.payload.data(), f.payload.size());
+                            if (!plain.empty()) note_traffic(id, plain.size(), 0);
+                        }
+                        // Быстрый ответ мог уже прочитаться в H2Post::write
+                        // и ждать в его буфере, пока poll по сокету молчит.
+                        pump_link(c, sid);
                     }
                     continue;
                 }
@@ -2253,7 +2368,7 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
             uint8_t key[32];
             std::memcpy(key, ch.session.data(), 32);
             if (s.blocked) continue;
-            if (f.type == kControl && s.up < 0 && ch.exit) {
+            if (f.type == kControl && s.up < 0 && !s.udp && ch.exit) {
                 Bytes plain = open_aead(key, f.chain.data(), 16, f.payload.data(), f.payload.size());
                 bool jok = false;
                 J meta = J::parse(std::string(plain.begin(), plain.end()), &jok);
@@ -2263,16 +2378,28 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                 if (colon == std::string::npos) continue;
                 std::string host = target.substr(0, colon);
                 std::string port = target.substr(colon + 1);
-                if (bad_target(host)) { G->add_log("blocked " + host); continue; }
+                // Поле proto новое: старые клиенты его не шлют, это TCP.
+                bool udp = meta.str("proto", "tcp") == "udp";
+                s.chain = f.chain;
+                s.session = ch.session;
+                if (bad_target(host)) {
+                    G->add_log("blocked " + host);
+                    if (udp) fail_udp_stream(c, sid, s, "blocked target");
+                    continue;
+                }
                 if (filter_hit(host, true)) {
                     s.blocked = true;
                     G->add_log("Заблокирован исходящий адрес " + host);
+                    if (udp) fail_udp_stream(c, sid, s, "blocked target");
                     continue;
                 }
                 addrinfo hints{};
-                hints.ai_socktype = SOCK_STREAM;
+                hints.ai_socktype = udp ? SOCK_DGRAM : SOCK_STREAM;
                 addrinfo* res = nullptr;
-                if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0) continue;
+                if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0) {
+                    if (udp) fail_udp_stream(c, sid, s, "udp resolve");
+                    continue;
+                }
                 bool resolved_blocked = false;
                 std::string blocked_ip;
                 {
@@ -2290,14 +2417,50 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                     s.blocked = true;
                     freeaddrinfo(res);
                     G->add_log("Заблокирован исходящий адрес " + host + " (" + blocked_ip + ")");
+                    if (udp) fail_udp_stream(c, sid, s, "blocked target");
+                    continue;
+                }
+                if (udp) {
+                    // Неблокирующий SOCK_DGRAM; target запоминаем целиком.
+                    // Отправка — sendto на каждый kData, приём — recvfrom в
+                    // poll-цикле serve_h2. Для localhost-переадресации домена
+                    // здесь же отсекаем адреса из bad_target.
+                    int fd = -1;
+                    bool any_bad = false;
+                    for (addrinfo* p = res; p; p = p->ai_next) {
+                        if (p->ai_family != AF_INET && p->ai_family != AF_INET6) continue;
+                        if ((size_t)p->ai_addrlen > sizeof(s.udp_addr)) continue;
+                        char ipbuf[64] = {};
+                        if (p->ai_family == AF_INET)
+                            inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in*>(p->ai_addr)->sin_addr, ipbuf, sizeof(ipbuf));
+                        else
+                            inet_ntop(AF_INET6, &reinterpret_cast<sockaddr_in6*>(p->ai_addr)->sin6_addr, ipbuf, sizeof(ipbuf));
+                        if (ipbuf[0] && bad_target(ipbuf)) { any_bad = true; continue; }
+                        fd = ::socket(p->ai_family, SOCK_DGRAM, 0);
+                        if (fd < 0) continue;
+                        int fl = fcntl(fd, F_GETFL, 0);
+                        if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+                        std::memset(&s.udp_addr, 0, sizeof(s.udp_addr));
+                        std::memcpy(&s.udp_addr, p->ai_addr, p->ai_addrlen);
+                        s.udp_addrlen = p->ai_addrlen;
+                        break;
+                    }
+                    freeaddrinfo(res);
+                    if (fd < 0) {
+                        fail_udp_stream(c, sid, s, any_bad ? "blocked target" : "udp socket");
+                        continue;
+                    }
+                    s.udp = true;
+                    s.udp_fd = fd;
+                    s.udp_last = std::chrono::steady_clock::now();
+                    s.exit = true;
+                    G->add_log("udp " + target);
                     continue;
                 }
                 int fd = ::socket(res->ai_family, SOCK_STREAM, 0);
                 if (fd >= 0 && ::connect(fd, res->ai_addr, res->ai_addrlen) == 0) s.up = fd;
                 else if (fd >= 0) ::close(fd);
                 freeaddrinfo(res);
-                s.chain = f.chain;
-                s.session = ch.session;
                 s.exit = true;
             } else if (f.type == kData && s.up >= 0) {
                 Bytes plain = open_aead(key, f.chain.data(), 16, f.payload.data(), f.payload.size());
@@ -2308,6 +2471,23 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                     sent += n;
                 }
                 if (sent > 0) note_traffic(id, (uint64_t)sent, 0);
+            } else if (f.type == kData && s.udp_fd >= 0) {
+                // Один кадр — ровно одна датаграмма. Пустые, битые и слишком
+                // большие выбрасываем; бюджет потока ограничен.
+                Bytes plain = open_aead(key, f.chain.data(), 16, f.payload.data(), f.payload.size());
+                if (plain.empty() || plain.size() > kMaxUdpPayload) continue;
+                if (s.udp_bytes + plain.size() > kMaxUdpBytes || s.udp_pkts + 1 > kMaxUdpPackets) {
+                    fail_udp_stream(c, sid, s, "udp limit");
+                    continue;
+                }
+                ssize_t sent = ::sendto(s.udp_fd, plain.data(), plain.size(), MSG_NOSIGNAL,
+                                        reinterpret_cast<const sockaddr*>(&s.udp_addr), s.udp_addrlen);
+                if (sent > 0) {
+                    s.udp_last = std::chrono::steady_clock::now();
+                    s.udp_pkts++;
+                    s.udp_bytes += (uint64_t)sent;
+                    note_traffic(id, (uint64_t)sent, 0);
+                }
             }
         }
     }
@@ -2510,6 +2690,7 @@ int h2_on_stream_close(nghttp2_session*, int32_t stream_id, uint32_t, void* ud) 
     auto it = c->streams.find(stream_id);
     if (it != c->streams.end()) {
         if (it->second.up >= 0) { ::close(it->second.up); it->second.up = -1; }
+        if (it->second.udp_fd >= 0) { ::close(it->second.udp_fd); it->second.udp_fd = -1; }
         it->second.link.reset();
         it->second.upstream.reset();
         c->streams.erase(it);
@@ -2547,16 +2728,21 @@ void serve_h2(SSL* ssl, int fd) {
             }
         }
         std::vector<pollfd> fds;
-        fds.reserve(1 + 2 * conn.streams.size());
+        fds.reserve(1 + 3 * conn.streams.size());
         fds.push_back({fd, POLLIN, 0});
         std::vector<std::pair<size_t, int32_t>> ups;
         std::vector<std::pair<size_t, int32_t>> downs;
         std::vector<std::pair<size_t, int32_t>> redirects;
+        std::vector<std::pair<size_t, int32_t>> udps;
         for (auto& kv : conn.streams) {
             auto& s = kv.second;
             if (s.up >= 0) {
                 ups.push_back({fds.size(), kv.first});
                 fds.push_back({s.up, POLLIN, 0});
+            }
+            if (s.udp && s.udp_fd >= 0) {
+                udps.push_back({fds.size(), kv.first});
+                fds.push_back({s.udp_fd, POLLIN, 0});
             }
             if (s.link && s.link->ok && s.link->pipe.fd >= 0) {
                 downs.push_back({fds.size(), kv.first});
@@ -2603,39 +2789,63 @@ void serve_h2(SSL* ssl, int fd) {
             note_traffic(hex_encode(s.chain.data(), 16), 0, (uint64_t)r);
             nghttp2_session_resume_data(conn.session, up.second);
         }
+        for (auto& ud : udps) {
+            if (!(fds[ud.first].revents & (POLLIN | POLLERR | POLLHUP))) continue;
+            H2Stream* sp = stream_find(&conn, ud.second);
+            if (!sp || sp->udp_fd < 0) continue;
+            auto& s = *sp;
+            // MSG_TRUNC: узнаём настоящий размер датаграммы, даже если она не
+            // влезла в буфер, и молча выбрасываем такую.
+            uint8_t buf[2048];
+            sockaddr_storage from{};
+            socklen_t fromlen = sizeof(from);
+            ssize_t r = ::recvfrom(s.udp_fd, buf, sizeof(buf), MSG_TRUNC,
+                                   reinterpret_cast<sockaddr*>(&from), &fromlen);
+            if (r < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+                // ICMP port unreachable и подобное: target не отвечает.
+                fail_udp_stream(&conn, ud.second, s, "udp unreachable");
+                continue;
+            }
+            if (r == 0 || (size_t)r > kMaxUdpPayload || (size_t)r > sizeof(buf)) continue;
+            // Чужие датаграммы (не с адреса назначения) не пересылаем.
+            if (!same_udp_addr(s.udp_addr, s.udp_addrlen, reinterpret_cast<sockaddr*>(&from), fromlen)) continue;
+            if (s.udp_bytes + (uint64_t)r > kMaxUdpBytes || s.udp_pkts + 1 > kMaxUdpPackets) {
+                fail_udp_stream(&conn, ud.second, s, "udp limit");
+                continue;
+            }
+            if (s.session.size() != 32) continue;
+            uint8_t key[32];
+            std::memcpy(key, s.session.data(), 32);
+            Bytes ct = seal(key, s.chain.data(), 16, buf, (size_t)r);
+            Frame f;
+            f.type = kData;
+            f.chain = s.chain;
+            f.payload = ct;
+            Bytes enc;
+            append_frame(enc, f);
+            s.out.insert(s.out.end(), enc.begin(), enc.end());
+            s.udp_last = std::chrono::steady_clock::now();
+            s.udp_pkts++;
+            s.udp_bytes += (uint64_t)r;
+            note_traffic(hex_encode(s.chain.data(), 16), 0, (uint64_t)r);
+            nghttp2_session_resume_data(conn.session, ud.second);
+        }
         for (auto& dn : downs) {
             if (!(fds[dn.first].revents & (POLLIN | POLLERR | POLLHUP))) continue;
-            H2Stream* sp = stream_find(&conn, dn.second);
-            if (!sp) continue;
-            auto& s = *sp;
-            if (!s.link || !s.link->post) continue;
-            uint8_t buf[8192];
-            int r = s.link->post->read_some(buf, sizeof(buf), 0);
-            if (r > 0) {
-                s.out.insert(s.out.end(), buf, buf + r);
-                s.down_acc.insert(s.down_acc.end(), buf, buf + r);
-                Frame fr;
-                while (take_frame(s.down_acc, fr)) {
-                    if (fr.type != kData) continue;
-                    std::string cid = hex_encode(fr.chain.data(), 16);
-                    Bytes sess;
-                    {
-                        std::lock_guard<std::mutex> g(G->mu);
-                        auto it = G->chains.find(cid);
-                        if (it == G->chains.end() || it->second.session.size() != 32) continue;
-                        sess = it->second.session;
-                    }
-                    uint8_t key[32];
-                    std::memcpy(key, sess.data(), 32);
-                    Bytes plain = open_aead(key, fr.chain.data(), 16, fr.payload.data(), fr.payload.size());
-                    if (!plain.empty()) note_traffic(cid, 0, plain.size());
-                }
-                nghttp2_session_resume_data(conn.session, dn.second);
-            } else if (r < 0) s.link->ok = false;
+            pump_link(&conn, dn.second);
         }
         for (auto& rd : redirects) {
             if (!(fds[rd.first].revents & (POLLIN | POLLERR | POLLHUP))) continue;
             pump_redirect(&conn, rd.second);
+        }
+        // UDP-поток без датаграмм дольше kUdpIdleSecs закрываем: и сокет, и
+        // H2-поток. Проверяем каждый виток poll (таймаут 200 мс).
+        auto udp_now = std::chrono::steady_clock::now();
+        for (auto& kv : conn.streams) {
+            auto& s = kv.second;
+            if (s.udp && s.udp_fd >= 0 && udp_now - s.udp_last > std::chrono::seconds(kUdpIdleSecs))
+                close_udp_stream(&conn, kv.first, s);
         }
         if (nghttp2_session_want_read(conn.session) == 0 && nghttp2_session_want_write(conn.session) == 0) break;
     }
@@ -2643,6 +2853,7 @@ done:
     release_conn(&conn);
     for (auto& kv : conn.streams) {
         if (kv.second.up >= 0) ::close(kv.second.up);
+        if (kv.second.udp_fd >= 0) ::close(kv.second.udp_fd);
         kv.second.link.reset();
         kv.second.upstream.reset();
     }

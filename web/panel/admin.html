@@ -7,71 +7,185 @@
   <link rel="stylesheet" href="/panel/leaflet.css"/>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231a140c'/%3E%3Ccircle cx='8' cy='16' r='3' fill='%23e0a15a'/%3E%3Ccircle cx='16' cy='9' r='3' fill='%23e0a15a'/%3E%3Ccircle cx='24' cy='16' r='3' fill='%23f4efe6'/%3E%3Cpath d='M11 14.2 13.4 11.2M18.6 11.2 21 14.2' stroke='%23e0a15a' stroke-width='1.7' fill='none' stroke-linecap='round'/%3E%3C/svg%3E"/>
   <style>
-    :root { --bg:#0e1116; --panel:#171c24; --line:#2c3542; --text:#e7edf4; --muted:#93a0ae; --acc:#d6a15a; --acc-ink:#1a140c; --bad:#e06c6c; --ok:#7dcea0; --field:#10151c; --nav:#12171e; --on:#243041; --pill:#243041; }
-    html[data-theme="light"] { --bg:#f3efe6; --panel:#fffdf8; --line:#e4d8c4; --text:#241f18; --muted:#5e574c; --acc:#9a6230; --acc-ink:#fffaf3; --bad:#9d2c2c; --ok:#1d6b3a; --field:#ffffff; --nav:#f7f1e6; --on:#f0e2cc; --pill:#f3e6d4; }
+    :root { --bg:#0e1116; --panel:#171c24; --line:#2c3542; --text:#e7edf4; --muted:#93a0ae; --acc:#d6a15a; --acc-ink:#1a140c; --bad:#e06c6c; --ok:#7dcea0; --warn:#d9b267; --field:#10151c; --nav:#12171e; --on:#243041; --pill:#243041; }
+    html[data-theme="light"] { --bg:#f3efe6; --panel:#fffdf8; --line:#e4d8c4; --text:#241f18; --muted:#5e574c; --acc:#9a6230; --acc-ink:#fffaf3; --bad:#9d2c2c; --ok:#1d6b3a; --warn:#8a5a12; --field:#ffffff; --nav:#f7f1e6; --on:#f0e2cc; --pill:#f3e6d4; }
     * { box-sizing: border-box; }
+    html, body { min-height: 100%; }
     body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 "Segoe UI", sans-serif; }
     button, input, textarea, select { font:inherit; color:inherit; }
-    button { background:var(--acc); color:var(--acc-ink); border:0; border-radius:8px; padding:8px 14px; cursor:pointer; }
+    button { background:var(--acc); color:var(--acc-ink); border:0; border-radius:8px; padding:8px 14px; cursor:pointer; transition:filter .15s ease, transform .05s ease; }
+    button:hover { filter:brightness(1.08); }
+    button:active { transform:translateY(1px); }
+    button:disabled { opacity:.55; cursor:progress; transform:none; filter:none; }
     button.ghost { background:transparent; color:var(--text); border:1px solid var(--line); }
+    button.ghost:hover { background:var(--on); }
+    button.ghost.danger { color:var(--bad); border-color:rgba(224,108,108,.38); }
     input, textarea, select { width:100%; background:var(--field); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+    input:focus, textarea:focus, select:focus { outline:2px solid rgba(214,161,90,.35); outline-offset:1px; }
     input[type="checkbox"] { width:auto; padding:0; }
     label { display:block; color:var(--muted); font-size:12px; margin:10px 0 4px; }
     label:has(input[type="checkbox"]) { display:flex; align-items:center; gap:8px; color:var(--text); font-size:14px; margin:8px 0; }
     .login { max-width:380px; margin:12vh auto; background:var(--panel); padding:28px; border-radius:16px; border:1px solid var(--line); }
-    .shell { display:grid; grid-template-columns:220px 1fr; min-height:100vh; }
-    nav { border-right:1px solid var(--line); padding:22px 14px; background:var(--nav); }
+    .shell { display:grid; grid-template-columns:220px minmax(0,1fr); min-height:100vh; }
+    nav { border-right:1px solid var(--line); padding:22px 14px; background:var(--nav); position:sticky; top:0; height:100vh; align-self:start; overflow:auto; }
     nav b { display:block; letter-spacing:.08em; font-size:12px; color:var(--acc); margin-bottom:18px; }
     nav button { display:block; width:100%; text-align:left; margin:4px 0; background:transparent; color:var(--text); }
     nav button.on { background:var(--on); }
-    main { padding:28px 32px 48px; max-width:1280px; }
+    main { padding:28px 32px 48px; max-width:1280px; min-width:0; }
     .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:16px 18px; margin:0 0 16px; }
+    .card h3 { font-size:16px; margin:0 0 8px; }
+    .card h3.sub { margin:22px 0 4px; font-size:15px; }
+    .card-head { display:flex; align-items:baseline; justify-content:space-between; gap:12px; margin-bottom:8px; }
+    .card-head h3 { margin:0; }
     .row { display:flex; gap:12px; align-items:end; }
-    .row > * { flex:1; }
+    .row > * { flex:1; min-width:0; }
+    .actions { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin:16px 0 0; }
+    .status { display:inline-block; min-height:1.45em; font-size:13px; color:var(--muted); vertical-align:middle; }
     table { width:100%; border-collapse:collapse; }
     td, th { text-align:left; padding:8px 6px; border-bottom:1px solid var(--line); vertical-align:top; }
     pre { white-space:pre-wrap; background:var(--field); color:var(--text); padding:10px; border-radius:8px; font-size:12px; }
+    pre { overflow-wrap:anywhere; }
     .muted { color:var(--muted); }
-    .err { color:var(--bad); }
+    .err { color:var(--bad); min-height:1.45em; }
     .pill { display:inline-block; padding:2px 8px; border-radius:99px; background:var(--pill); font-size:12px; }
     .pill.bad { background:#3a2224; color:#f0b4b4; }
-    .checks label { display:flex; gap:8px; align-items:center; color:var(--text); font-size:14px; }
-    h1 { font-size:22px; margin:0 0 14px; }
-    .hidden { display:none !important; }
-    canvas#rate { width:100%; height:210px; display:block; background:var(--field); border:1px solid var(--line); border-radius:10px; }
-    .leg.down { color:#2f9e62; }
-    .leg.up { color:var(--acc); }
-    .client-split { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin:0 0 14px; align-items:stretch; }
-    .client-split .card { margin:0; min-width:0; }
-    .map-box { height:260px; border-radius:10px; overflow:hidden; background:var(--field); border:1px solid var(--line); }
-    .map-empty { height:260px; display:flex; align-items:center; justify-content:center; text-align:center; padding:16px; border:1px dashed var(--line); border-radius:10px; color:var(--muted); }
     .pill.ok { background:#1e3a2a; color:#b7ebc9; }
     .pill.wait { background:#3a321c; color:#f0d7a4; }
-    html[data-theme="light"] .pill.ok { background:#e5f6ec; color:#1d6b3a; }
-    html[data-theme="light"] .pill.wait { background:#f8efd8; color:#8a5a12; }
-    html[data-theme="light"] .pill.bad { background:#fde8e6; color:#9d2c2c; }
-    .leaflet-container { font:12px/1.3 "Segoe UI", sans-serif; background:#d7e3df; }
-    .issue { display:grid; grid-template-columns: minmax(0, 1fr); gap:12px; align-items:start; }
-    .issue > * { min-width: 0; }
+    .checks { display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:0 16px; margin:8px 0 0; }
+    .checks label { display:flex; gap:8px; align-items:center; color:var(--text); font-size:14px; }
+    .checks.single { grid-template-columns:1fr; }
+    .hint { color:var(--muted); font-size:13px; line-height:1.5; margin:8px 0 0; }
+    #cover-hint { min-height:3em; }
+    h1 { font-size:22px; margin:0; }
+    .page-head { display:flex; align-items:baseline; justify-content:space-between; gap:12px; margin:0 0 14px; min-height:32px; }
+    .stamp { font-size:12px; font-variant-numeric:tabular-nums; white-space:nowrap; }
+    .hidden { display:none !important; }
+    .leg.down { color:#2f9e62; }
+    .leg.up { color:var(--acc); }
+
+    /* ── индикатор загрузки и тосты: не занимают место в потоке ── */
+    #loadbar { position:fixed; left:0; top:0; width:100%; height:2px; background:var(--acc); transform:scaleX(0); transform-origin:left center; opacity:0; z-index:1200; transition:opacity .2s ease, transform .2s ease; pointer-events:none; }
+    #loadbar.on { opacity:1; transform:scaleX(.82); transition:opacity .12s ease, transform 9s cubic-bezier(.1,.65,.3,1); }
+    #toasts { position:fixed; right:18px; bottom:18px; display:flex; flex-direction:column; gap:8px; z-index:1100; max-width:min(400px, calc(100vw - 36px)); pointer-events:none; }
+    .toast { pointer-events:auto; background:var(--panel); border:1px solid var(--line); border-left:3px solid var(--acc); border-radius:10px; padding:10px 14px; font-size:14px; box-shadow:0 10px 28px rgba(0,0,0,.28); opacity:0; transform:translateY(10px); transition:opacity .18s ease, transform .18s ease; }
+    .toast.show { opacity:1; transform:none; }
+    .toast.ok { border-left-color:var(--ok); }
+    .toast.bad { border-left-color:var(--bad); }
+
+    /* ── обзор: карточки-метрики ── */
+    .dash-head { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:16px; align-items:start; }
+    .dash-name { font-size:18px; font-weight:600; margin:2px 0 6px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .dash-line { font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-height:1.45em; }
+    .dash-side { text-align:right; font-size:13px; color:var(--muted); display:flex; flex-direction:column; gap:4px; white-space:nowrap; }
+    .metrics { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:12px; margin:0 0 16px; }
+    .metric { --tone:var(--acc); position:relative; display:flex; flex-direction:column; gap:5px; min-height:132px; padding:12px 14px; background:var(--panel); border:1px solid var(--line); border-radius:12px; overflow:hidden; }
+    .metric-label { font-size:11px; letter-spacing:.06em; text-transform:uppercase; color:var(--muted); white-space:nowrap; }
+    .metric-value { font:600 22px/1.2 Consolas, "Cascadia Mono", monospace; font-variant-numeric:tabular-nums; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .metric-sub { font-size:12px; line-height:1.4; color:var(--muted); min-height:1.4em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .metric .bar { height:4px; border-radius:99px; background:var(--field); overflow:hidden; margin-top:2px; flex:0 0 auto; }
+    .metric .bar > i { display:block; width:100%; height:100%; background:var(--tone); transform:scaleX(0); transform-origin:left center; transition:transform .55s ease; }
+    .metric .spark { width:100%; height:28px; margin-top:auto; display:block; }
+    .spark-line { fill:none; stroke:var(--tone); stroke-width:1.5; vector-effect:non-scaling-stroke; }
+    .spark-fill { fill:var(--tone); opacity:.12; stroke:none; }
+    .metric.tone-ok { --tone:var(--ok); }
+    .metric.tone-warn { --tone:var(--warn); }
+    .metric.tone-bad { --tone:var(--bad); }
+    .metric.tone-bad .metric-value { color:var(--bad); }
+    .metric.no-bar .bar { display:none; }
+    #m-down { --tone:#2f9e62; }
+    #m-up { --tone:var(--acc); }
+    .chart-head { display:flex; align-items:baseline; justify-content:space-between; gap:12px; margin-bottom:8px; flex-wrap:wrap; }
+    .chart-head h3 { margin:0; }
+    .chart-legend { font-size:12px; color:var(--muted); white-space:nowrap; }
+    canvas#rate { width:100%; height:210px; display:block; background:var(--field); border:1px solid var(--line); border-radius:10px; }
+    .chart-note { font-size:12px; margin:8px 0 0; min-height:1.4em; }
+    #dash-chains { table-layout:fixed; }
+    #dash-chains th { font-size:12px; font-weight:500; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); white-space:nowrap; }
+    #dash-chains td { height:38px; padding:6px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-variant-numeric:tabular-nums; font-size:14px; }
+    #chains-empty td { height:38px; }
+    .chains-count { font-size:12px; }
+
+    /* ── формы ── */
+    .form-cols { display:grid; grid-template-columns:repeat(auto-fit, minmax(240px, 1fr)); gap:0 16px; align-items:start; }
+    .form-cols .wide { grid-column:1 / -1; }
+    .form-cols label:first-child { margin-top:0; }
+
+    /* ── клиенты ── */
+    .search-row { margin:0 0 14px; max-width:420px; }
+    .client-split { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:12px; margin:0 0 14px; align-items:stretch; }
+    .client-split .card { margin:0; min-width:0; }
+    .client-head { display:flex; gap:8px; align-items:baseline; flex-wrap:wrap; margin:0 0 4px; }
+    .client-name { font-size:16px; }
+    .client-note { font-size:13px; }
+    .client-actions { margin:6px 0 10px; }
+    .client-flow { white-space:pre-line; margin:6px 0; font-variant-numeric:tabular-nums; }
+    .client-meta { font-size:13px; margin:0; min-height:1.45em; }
+    .client-status { min-height:26px; }
+    .slots { margin-top:12px; }
+    .issue { display:grid; grid-template-columns:minmax(0, 1fr); gap:12px; align-items:start; margin:0 0 12px; }
+    .issue > * { min-width:0; }
+    .slot-line { margin:0 0 6px; }
+    .qr-box { width:148px; max-width:100%; text-align:center; justify-self:start; }
+    img.qr { background:#fff; padding:6px; border-radius:8px; width:132px; height:132px; max-width:100%; object-fit:contain; display:block; margin:0 auto 6px; }
+    .map-box { height:260px; border-radius:10px; overflow:hidden; background:var(--field); border:1px solid var(--line); }
+    .map-empty { height:260px; display:flex; align-items:center; justify-content:center; text-align:center; padding:16px; border:1px dashed var(--line); border-radius:10px; color:var(--muted); }
+    .keys-card pre { max-height:320px; overflow:auto; }
+    .empty { padding:22px; text-align:center; color:var(--muted); border:1px dashed var(--line); border-radius:12px; background:transparent; margin:0 0 14px; }
+    .empty-title { font-size:15px; color:var(--text); margin-bottom:4px; }
+    .skeleton-wrap { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin:0 0 14px; }
+    .skeleton-card { min-height:150px; border:1px solid var(--line); border-radius:14px; background:linear-gradient(90deg, var(--field) 20%, var(--on) 40%, var(--field) 60%); background-size:200% 100%; animation:shimmer 1.5s linear infinite; }
+    @keyframes shimmer { from { background-position:120% 0; } to { background-position:-80% 0; } }
+
+    /* ── фильтр ── */
     .subtabs { display:flex; gap:8px; margin:0 0 14px; flex-wrap:wrap; }
     .subtabs button { background:transparent; color:var(--text); border:1px solid var(--line); }
     .subtabs button.on { background:var(--on); border-color:transparent; }
-    .filter-cols { display:grid; grid-template-columns: 1fr 1fr; gap:14px; }
-    .filter-cols textarea { min-height: 340px; font: 13px/1.45 Consolas, monospace; resize:vertical; }
-    @media (max-width: 800px) { .filter-cols { grid-template-columns: 1fr; } }
-    .qr-box { width: 148px; max-width: 100%; text-align:center; justify-self:start; }
-    img.qr { background:#fff; padding:6px; border-radius:8px; width:132px; height:132px; max-width:100%; object-fit:contain; display:block; margin:0 auto 6px; }
-    pre { overflow-wrap:anywhere; }
+    .filter-cols { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+    .filter-cols textarea { min-height:340px; font:13px/1.45 Consolas, monospace; resize:vertical; }
+    .filter-count { min-height:1.45em; font-size:13px; }
+    #log { max-height:60vh; overflow:auto; margin:0; }
+
+    .leaflet-container { font:12px/1.3 "Segoe UI", sans-serif; background:#d7e3df; }
+    html[data-theme="light"] .pill.ok { background:#e5f6ec; color:#1d6b3a; }
+    html[data-theme="light"] .pill.wait { background:#f8efd8; color:#8a5a12; }
+    html[data-theme="light"] .pill.bad { background:#fde8e6; color:#9d2c2c; }
+
+    @media (prefers-reduced-motion: reduce) {
+      * { animation-duration:.001s !important; transition-duration:.001s !important; }
+    }
+    @media (max-width: 1200px) {
+      .shell { grid-template-columns:190px minmax(0,1fr); }
+      main { padding:24px 22px 44px; }
+      .dash-head { grid-template-columns:1fr; }
+      .dash-side { text-align:left; flex-direction:row; flex-wrap:wrap; gap:12px; }
+    }
+    @media (max-width: 1100px) {
+      .client-split { grid-template-columns:minmax(0,1fr); }
+      .skeleton-wrap { grid-template-columns:1fr; }
+    }
+    @media (max-width: 900px) {
+      .shell { grid-template-columns:1fr; }
+      nav { position:static; height:auto; display:flex; flex-wrap:wrap; gap:6px; border-right:0; border-bottom:1px solid var(--line); overflow:visible; }
+      nav b { width:100%; margin:0 0 6px; }
+      nav button { width:auto; margin:0; }
+      .checks { grid-template-columns:1fr; }
+      .filter-cols { grid-template-columns:1fr; }
+      .filter-cols textarea { min-height:220px; }
+    }
   </style>
 </head>
 <body>
+  <div id="loadbar" aria-hidden="true"></div>
+  <div id="toasts" aria-live="polite"></div>
+
   <div id="login" class="login">
     <h1>Лазейка</h1>
-    <label>Пароль</label>
+    <label for="pass">Пароль</label>
     <input id="pass" type="password" autocomplete="current-password"/>
-    <p><button onclick="doLogin()">Войти</button></p>
-    <p id="err" class="err"></p>
+    <p><button id="login-btn" type="button" onclick="doLogin(this)">Войти</button></p>
+    <p id="err" class="err" role="alert"></p>
   </div>
+
   <div id="app" class="shell hidden">
     <nav>
       <b>ЛАЗЕЙКА</b>
@@ -84,77 +198,174 @@
     </nav>
     <main>
       <section id="tab-dash">
-        <h1>Обзор</h1>
-        <div class="card" id="dash">
-          <div class="muted" id="dash-id">загрузка…</div>
-          <p id="dash-host"></p>
-          <p id="dash-sys"></p>
-          <p id="dash-flow"></p>
-          <p id="dash-peak" class="muted"></p>
-          <p id="dash-people"></p>
+        <div class="page-head"><h1>Обзор</h1><span class="stamp muted" id="dash-stamp">—</span></div>
+        <div class="card dash-head">
+          <div class="dash-main">
+            <div class="muted" id="dash-id">загрузка…</div>
+            <div class="dash-name" id="dash-host">—</div>
+            <div class="muted dash-line" id="dash-sys">—</div>
+            <div class="muted dash-line" id="dash-flow">—</div>
+            <div class="muted dash-line" id="dash-peak">—</div>
+          </div>
+          <div class="dash-side">
+            <div id="dash-people">Клиентов —</div>
+            <div>обновление каждые 3 с</div>
+          </div>
+        </div>
+        <div class="metrics" id="metrics">
+          <div class="metric" id="m-cpu">
+            <div class="metric-label">ЦП</div>
+            <div class="metric-value">—</div>
+            <div class="metric-sub">загрузка процессора</div>
+            <div class="bar"><i></i></div>
+            <svg class="spark" viewBox="0 0 100 28" preserveAspectRatio="none" aria-hidden="true"><path class="spark-fill" d=""></path><path class="spark-line" d=""></path></svg>
+          </div>
+          <div class="metric" id="m-mem">
+            <div class="metric-label">ОЗУ</div>
+            <div class="metric-value">—</div>
+            <div class="metric-sub">—</div>
+            <div class="bar"><i></i></div>
+            <svg class="spark" viewBox="0 0 100 28" preserveAspectRatio="none" aria-hidden="true"><path class="spark-fill" d=""></path><path class="spark-line" d=""></path></svg>
+          </div>
+          <div class="metric" id="m-disk">
+            <div class="metric-label">Диск</div>
+            <div class="metric-value">—</div>
+            <div class="metric-sub">—</div>
+            <div class="bar"><i></i></div>
+            <svg class="spark" viewBox="0 0 100 28" preserveAspectRatio="none" aria-hidden="true"><path class="spark-fill" d=""></path><path class="spark-line" d=""></path></svg>
+          </div>
+          <div class="metric no-bar" id="m-chains">
+            <div class="metric-label">Цепочки</div>
+            <div class="metric-value">—</div>
+            <div class="metric-sub">активных</div>
+            <svg class="spark" viewBox="0 0 100 28" preserveAspectRatio="none" aria-hidden="true"><path class="spark-fill" d=""></path><path class="spark-line" d=""></path></svg>
+          </div>
+          <div class="metric no-bar" id="m-down">
+            <div class="metric-label">Загрузка</div>
+            <div class="metric-value">—</div>
+            <div class="metric-sub">—</div>
+            <svg class="spark" viewBox="0 0 100 28" preserveAspectRatio="none" aria-hidden="true"><path class="spark-fill" d=""></path><path class="spark-line" d=""></path></svg>
+          </div>
+          <div class="metric no-bar" id="m-up">
+            <div class="metric-label">Выгрузка</div>
+            <div class="metric-value">—</div>
+            <div class="metric-sub">—</div>
+            <svg class="spark" viewBox="0 0 100 28" preserveAspectRatio="none" aria-hidden="true"><path class="spark-fill" d=""></path><path class="spark-line" d=""></path></svg>
+          </div>
+        </div>
+        <div class="card">
+          <div class="chart-head"><h3>Скорость за 5 минут</h3><div class="chart-legend"><span class="leg down">входящая</span> · <span class="leg up">исходящая</span></div></div>
           <canvas id="rate" width="900" height="210"></canvas>
-          <p class="muted"><span class="leg down">загрузка</span> · <span class="leg up">выгрузка</span> · окно 5 минут, справа текущая скорость</p>
-          <table id="dash-chains"><tbody></tbody></table>
+          <p class="muted chart-note">Окно 5 минут, справа — текущая скорость. Пока узел не накопил историю, здесь пусто.</p>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>Цепочки</h3><span class="muted chains-count" id="chains-count"></span></div>
+          <table id="dash-chains">
+            <colgroup><col style="width:20%"/><col style="width:12%"/><col style="width:30%"/><col style="width:38%"/></colgroup>
+            <thead><tr><th>цепочка</th><th>роль</th><th>прошло</th><th>скорость</th></tr></thead>
+            <tbody><tr id="chains-empty"><td colspan="4" class="muted">Нет активных цепочек</td></tr></tbody>
+          </table>
         </div>
       </section>
+
       <section id="tab-node" class="hidden">
-        <h1>Узел</h1>
-        <div class="card">
-          <div class="muted">server id</div>
-          <div id="server_id"></div>
-          <label>Имя</label><input id="display_name"/>
-          <label>Домены через запятую</label><input id="domains"/>
-          <label>IP через запятую</label><input id="ips"/>
-          <label>Публичный порт</label><input id="public_port"/>
-          <label>Адрес подключения клиентов</label><input id="connect_ip" placeholder="IP, если у узла нет домена"/>
-          <p class="muted">Если заполнено, в ключе слота появляется строка ip=, и клиенты подключаются по этому адресу, а TLS-имя и сертификат остаются от домена.</p>
-          <label>Переадресация прочего трафика: IP</label><input id="redirect_host" placeholder="например 127.0.0.1 или 203.0.113.10"/>
-          <label>Переадресация прочего трафика: порт</label><input id="redirect_port" placeholder="80"/>
-          <p class="muted">Всё, что приходит на порт узла и не является цепочкой, панелью или кабинетом, уходит HTTP-запросом на этот адрес. Пусто — показывается заглушка.</p>
-          <div class="checks">
-            <label><input type="checkbox" id="p_http2_site"/> http2_site — страницы и скрипты сайта</label>
-            <label><input type="checkbox" id="p_background_sync"/> background_sync — фоновая синхронизация</label>
-            <label><input type="checkbox" id="p_video"/> video — ровные крупные пакеты, как сегменты видео</label>
-            <label><input type="checkbox" id="p_api_chat"/> api_chat — короткие частые запросы</label>
-            <label><input type="checkbox" id="p_http3_site"/> http3_site — сохраняется в настройках, QUIC этот узел не поднимает</label>
+        <div class="page-head"><h1>Узел</h1><span class="muted" id="node-version"></span></div>
+        <div class="card" id="node-settings">
+          <div class="card-head"><h3>Основное</h3><span class="muted">server id: <b id="server_id">—</b></span></div>
+          <div class="form-cols">
+            <div><label for="display_name">Имя</label><input id="display_name"/></div>
+            <div><label for="public_port">Публичный порт</label><input id="public_port" inputmode="numeric"/></div>
+            <div><label for="domains">Домены через запятую</label><input id="domains"/></div>
+            <div><label for="ips">IP через запятую</label><input id="ips"/></div>
+            <div class="wide">
+              <label for="connect_ip">Адрес подключения клиентов</label><input id="connect_ip" placeholder="IP, если у узла нет домена"/>
+              <p class="hint">Если заполнено, в ключе слота появляется строка ip=, и клиенты подключаются по этому адресу, а TLS-имя и сертификат остаются от домена.</p>
+            </div>
           </div>
-          <p class="muted">При каждом объявлении узел берёт следующий отмеченный профиль по кругу (кроме http3_site). Цепочки собирает клиент, здесь они только видны.</p>
-          <label><input type="checkbox" id="allow_relay"/> может быть промежуточным</label>
-          <label><input type="checkbox" id="allow_exit"/> может быть выходным</label>
-          <p><button onclick="saveSettings()">Сохранить</button> <span id="saved" class="muted"></span></p>
+
+          <h3 class="sub">Маскировка и заглушка</h3>
+          <div class="form-cols">
+            <div>
+              <label for="cover_kind">Вид заглушки</label>
+              <select id="cover_kind">
+                <option value="site">Сайт-заглушка</option>
+                <option value="api">API-сервис</option>
+                <option value="game">Игровой сервис</option>
+                <option value="video">Видеосервис</option>
+                <option value="off">Выключено</option>
+              </select>
+            </div>
+            <div><label for="cover_name">Название сервиса</label><input id="cover_name" maxlength="64" placeholder="необязательно"/></div>
+            <div><label for="redirect_host">Переадресация: IP</label><input id="redirect_host" placeholder="например 127.0.0.1 или 203.0.113.10"/></div>
+            <div><label for="redirect_port">Переадресация: порт</label><input id="redirect_port" placeholder="80" inputmode="numeric"/></div>
+          </div>
+          <p class="hint" id="cover-hint">Пусто — работает встроенная заглушка по выбранному виду.</p>
+          <p class="hint">Если заданы IP и порт, весь нецепочечный трафик уходит HTTP-запросом на этот сервис, а встроенная заглушка не показывается. Проверить сервис из панели нельзя: отдельного API у узла нет.</p>
+
+          <h3 class="sub">Профили трафика</h3>
+          <div class="checks" id="profile-checks"></div>
+          <p class="hint">При каждом объявлении узел берёт следующий отмеченный профиль по кругу (кроме http3_site). game_launcher и audio_stream применяются, когда узел их поддерживает.</p>
+          <div class="checks single">
+            <label><input type="checkbox" id="allow_relay"/> может быть промежуточным</label>
+            <label><input type="checkbox" id="allow_exit"/> может быть выходным</label>
+          </div>
+          <div class="actions"><button id="save-settings" type="button" onclick="saveSettings(this)">Сохранить</button><span id="saved" class="status"></span></div>
         </div>
+
         <div class="card">
           <h3>Пароль администратора</h3>
           <p class="muted">Хранится только как PBKDF2-HMAC-SHA256. Открытая копия на диск не пишется.</p>
-          <label>Текущий пароль</label><input id="oldp" type="password"/>
-          <label>Новый пароль</label><input id="newp" type="password"/>
-          <p><button onclick="changePass()">Сменить пароль</button> <span id="passmsg" class="muted"></span></p>
+          <div class="form-cols">
+            <div><label for="oldp">Текущий пароль</label><input id="oldp" type="password" autocomplete="current-password"/></div>
+            <div><label for="newp">Новый пароль</label><input id="newp" type="password" autocomplete="new-password"/></div>
+          </div>
+          <div class="actions"><button id="change-pass" type="button" onclick="changePass(this)">Сменить пароль</button><span id="passmsg" class="status"></span></div>
         </div>
+
         <div class="card">
           <h3>ПО узла</h3>
           <p class="muted">Текущая версия: <b id="ver-current">—</b> · у источника обновлений: <b id="ver-source">—</b></p>
           <p class="muted">Обновление необязательное: база, ключи, слоты и настройки узла при нём сохраняются. Служба на несколько секунд останавливается.</p>
-          <p><button id="ver-update" class="hidden" onclick="doUpdate()">Обновить до <span id="ver-want"></span></button> <span id="ver-msg" class="muted"></span></p>
+          <div class="actions">
+            <button id="ver-update" class="hidden" type="button" onclick="doUpdate(this)">Обновить до <span id="ver-want"></span></button>
+            <span id="ver-msg" class="status"></span>
+          </div>
         </div>
       </section>
+
       <section id="tab-clients" class="hidden">
-        <h1>Клиенты и слоты</h1>
+        <div class="page-head"><h1>Клиенты и слоты</h1><span class="stamp muted" id="clients-stamp"></span></div>
         <div class="card">
           <div class="row">
-            <div><label>Логин</label><input id="cuser"/></div>
-            <div><label>Пароль</label><input id="cpass"/></div>
-            <div><label>Заметка</label><input id="cnote"/></div>
-            <div><label>Слотов</label><input id="cslots" type="number" value="1" min="1"/></div>
+            <div><label for="cuser">Логин</label><input id="cuser" autocomplete="off"/></div>
+            <div><label for="cpass">Пароль</label><input id="cpass" autocomplete="new-password"/></div>
+            <div><label for="cnote">Заметка</label><input id="cnote"/></div>
+            <div><label for="cslots">Слотов</label><input id="cslots" type="number" value="1" min="1"/></div>
           </div>
-          <p><button onclick="createClient()">Создать и выдать ключи</button></p>
-          <pre id="newkeys" class="hidden"></pre>
+          <div class="actions"><button id="client-create" type="button" onclick="createClient(this)">Создать и выдать ключи</button><span id="client-create-msg" class="status"></span></div>
         </div>
-        <label>Найти клиента</label>
-        <input id="cfilter" placeholder="логин или заметка" oninput="paintClients(lastClients)"/>
+        <div class="card keys-card hidden" id="newkeys-card">
+          <div class="card-head"><h3>Новые ключи</h3><button class="ghost" type="button" id="copy-newkeys">Копировать все</button></div>
+          <pre id="newkeys"></pre>
+          <p class="hint">Ключи показываются один раз. Если потеряли — выдайте новый слот.</p>
+        </div>
+        <div class="search-row">
+          <label for="cfilter">Найти клиента</label>
+          <input id="cfilter" placeholder="логин или заметка" oninput="applyClientFilter()"/>
+        </div>
+        <div id="clients-skeleton" class="skeleton-wrap">
+          <div class="skeleton-card"></div>
+          <div class="skeleton-card"></div>
+        </div>
+        <div id="clients-empty" class="empty hidden">
+          <div class="empty-title"></div>
+          <div class="empty-hint muted"></div>
+        </div>
         <div id="clients"></div>
       </section>
+
       <section id="tab-filter" class="hidden">
-        <h1>Фильтр</h1>
+        <div class="page-head"><h1>Фильтр</h1><span class="stamp muted" id="filter-stamp"></span></div>
         <div class="subtabs">
           <button type="button" id="filter-tab-pass" class="on" onclick="filterTab('pass')">Проходящий трафик</button>
           <button type="button" id="filter-tab-exit" onclick="filterTab('exit')">Выходящий трафик</button>
@@ -163,125 +374,442 @@
         <div id="filter-pass">
           <p>Соединение, которое этот узел передаёт дальше по цепочке. Адреса из списков до следующего узла не доходят.</p>
           <div class="filter-cols">
-            <div><label>Домены</label><textarea id="pass-domains" placeholder="example.com"></textarea></div>
-            <div><label>IP</label><textarea id="pass-ips" placeholder="1.2.3.4"></textarea></div>
+            <div><label for="pass-domains">Домены</label><textarea id="pass-domains" placeholder="example.com"></textarea></div>
+            <div><label for="pass-ips">IP</label><textarea id="pass-ips" placeholder="1.2.3.4"></textarea></div>
           </div>
-          <p><button type="button" onclick="saveFilter('pass')">Применить</button> <span id="pass-msg" class="muted"></span></p>
-          <p class="muted" id="pass-count"></p>
+          <div class="actions"><button type="button" onclick="saveFilter('pass', this)">Применить</button><span id="pass-msg" class="status"></span></div>
+          <p class="muted filter-count" id="pass-count"></p>
         </div>
         <div id="filter-exit" class="hidden">
           <p>Соединение, которое этот узел открывает сам. Адреса из списков не открываются. Если имя указывает на запрещённый IP, соединение тоже не открывается.</p>
           <div class="filter-cols">
-            <div><label>Домены</label><textarea id="exit-domains" placeholder="example.com"></textarea></div>
-            <div><label>IP</label><textarea id="exit-ips" placeholder="1.2.3.4"></textarea></div>
+            <div><label for="exit-domains">Домены</label><textarea id="exit-domains" placeholder="example.com"></textarea></div>
+            <div><label for="exit-ips">IP</label><textarea id="exit-ips" placeholder="1.2.3.4"></textarea></div>
           </div>
-          <p><button type="button" onclick="saveFilter('exit')">Применить</button> <span id="exit-msg" class="muted"></span></p>
-          <p class="muted" id="exit-count"></p>
+          <div class="actions"><button type="button" onclick="saveFilter('exit', this)">Применить</button><span id="exit-msg" class="status"></span></div>
+          <p class="muted filter-count" id="exit-count"></p>
         </div>
       </section>
+
       <section id="tab-log" class="hidden">
-        <h1>Журнал</h1>
-        <label>Фильтр журнала</label>
-        <input id="logfilter" placeholder="часть сообщения" oninput="paintLog()"/>
+        <div class="page-head"><h1>Журнал</h1><span class="stamp muted" id="log-stamp"></span></div>
+        <div class="search-row">
+          <label for="logfilter">Фильтр журнала</label>
+          <input id="logfilter" placeholder="часть сообщения" oninput="paintLog()"/>
+        </div>
         <div class="card"><pre id="log"></pre></div>
       </section>
     </main>
   </div>
 <script src="/panel/leaflet.js"></script>
 <script>
-const profiles = ["http2_site","background_sync","video","api_chat","http3_site"];
+"use strict";
+const $ = (id) => document.getElementById(id);
+
+const PROFILES = [
+  ["http2_site", "http2_site — страницы и скрипты сайта"],
+  ["background_sync", "background_sync — фоновая синхронизация"],
+  ["video", "video — ровные крупные пакеты, как сегменты видео"],
+  ["api_chat", "api_chat — короткие частые запросы"],
+  ["game_launcher", "game_launcher — игровой лончер"],
+  ["audio_stream", "audio_stream — аудиопоток"],
+  ["http3_site", "http3_site — сохраняется в настройках, QUIC этот узел не поднимает"],
+];
+const COVER_KINDS = new Set(["site", "api", "game", "video", "off"]);
+const SECTION_IDS = ["dash", "node", "clients", "filter", "log"];
+const FILTER_IDS = ["pass-domains", "pass-ips", "exit-domains", "exit-ips"];
+
+const state = {
+  authed: false,
+  tab: "dash",
+  pending: 0,
+  settings: null,
+  nodeDirty: false,
+  filterDirty: {},
+  clientsLoaded: false,
+  chainRows: new Map(),
+  chart: { cpu: [], mem: [], disk: [], chains: [] },
+};
+let lastClients = [];
+let lastLog = [];
+let lastSeries = [];
+let pollTimer = null;
+let pollCount = 0;
+let dashBusy = false;
+let clientsBusy = false;
+let settingsBusy = false;
+let filterBusy = false;
+let logBusy = false;
+let versionBusy = false;
+
+/* ── служебное ── */
+
 async function api(path, opt) {
-  const r = await fetch(path, Object.assign({credentials:"include"}, opt||{}));
-  if (!r.ok) throw new Error(await r.text());
-  const t = await r.text();
-  return t ? JSON.parse(t) : null;
-}
-function tab(name) {
-  if (name === "chains") name = "filter";
-  localStorage.setItem("mpx-tab", name);
-  document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b.dataset.tab===name));
-  ["dash","node","clients","filter","log"].forEach(n => document.getElementById("tab-"+n).classList.toggle("hidden", n!==name));
-  if (name==="dash" || name==="filter" || name==="log" || name==="clients" || name==="node") refresh();
-  if (name==="clients") setTimeout(() => { Object.values(maps).forEach(m => m.map.invalidateSize()); paintClients(lastClients); }, 60);
-  if (name==="filter") filterTab(localStorage.getItem("mpx-filter") || "pass");
-}
-const filterSnap = {};
-function filterTab(name) {
-  if (name !== "exit") name = "pass";
-  localStorage.setItem("mpx-filter", name);
-  document.getElementById("filter-pass").classList.toggle("hidden", name !== "pass");
-  document.getElementById("filter-exit").classList.toggle("hidden", name !== "exit");
-  document.getElementById("filter-tab-pass").classList.toggle("on", name === "pass");
-  document.getElementById("filter-tab-exit").classList.toggle("on", name === "exit");
-}
-async function paintFilter() {
-  const f = await api("/admin/api/filter");
-  const pairs = [["pass-domains","pass_domains"],["pass-ips","pass_ips"],["exit-domains","exit_domains"],["exit-ips","exit_ips"]];
-  const focused = document.activeElement && document.activeElement.tagName === "TEXTAREA" && document.activeElement.closest("#tab-filter");
-  for (const [id, key] of pairs) {
-    const el = document.getElementById(id);
-    const v = f[key] || "";
-    if (focused && document.activeElement === el) continue;
-    if (filterSnap[id] !== undefined && el.value !== filterSnap[id] && el.value !== v) continue;
-    if (el.value !== v) el.value = v;
-    filterSnap[id] = v;
+  state.pending++;
+  setLoadbar();
+  try {
+    const r = await fetch(path, Object.assign({ credentials: "include" }, opt || {}));
+    const text = await r.text();
+    if (!r.ok) {
+      if (r.status === 401) handleUnauthorized();
+      throw new Error((text || "").trim() || ("Ошибка " + r.status));
+    }
+    return text ? JSON.parse(text) : null;
+  } finally {
+    state.pending--;
+    setLoadbar();
   }
-  document.getElementById("pass-count").textContent = "С запуска узла заблокировано: " + (f.pass_blocked || 0);
-  document.getElementById("exit-count").textContent = "С запуска узла заблокировано: " + (f.exit_blocked || 0);
 }
-async function saveFilter(which) {
-  const msg = document.getElementById(which + "-msg");
+
+function setLoadbar() {
+  const el = $("loadbar");
+  if (el) el.classList.toggle("on", state.pending > 0);
+}
+
+function handleUnauthorized() {
+  if (!state.authed) return;
+  state.authed = false;
+  setText($("err"), "Сессия истекла — войдите заново");
+  $("app").classList.add("hidden");
+  $("login").classList.remove("hidden");
+}
+
+function setText(el, text) {
+  if (el && el.textContent !== text) el.textContent = text;
+}
+
+function setVal(el, value) {
+  if (el && el.value !== value) el.value = value;
+}
+
+function setTitle(el, text) {
+  if (el && el.title !== text) el.title = text;
+}
+
+function setClass(el, cls, on) {
+  if (el && el.classList.contains(cls) !== !!on) el.classList.toggle(cls, !!on);
+}
+
+function setChecked(el, on) {
+  if (el && el.checked !== !!on) el.checked = !!on;
+}
+
+function setBusy(btn, on) {
+  if (!btn) return;
+  btn.disabled = !!on;
+  btn.setAttribute("aria-busy", on ? "true" : "false");
+}
+
+function toast(message, tone) {
+  const host = $("toasts");
+  if (!host) return;
+  const el = document.createElement("div");
+  el.className = "toast " + (tone || "info");
+  el.textContent = message;
+  host.appendChild(el);
+  requestAnimationFrame(() => el.classList.add("show"));
+  setTimeout(() => {
+    el.classList.remove("show");
+    setTimeout(() => { if (el.parentNode) el.remove(); }, 220);
+  }, 3600);
+}
+
+function nowClock() {
   try {
-    const r = await api("/admin/api/filter", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({
-      pass_domains: document.getElementById("pass-domains").value,
-      pass_ips: document.getElementById("pass-ips").value,
-      exit_domains: document.getElementById("exit-domains").value,
-      exit_ips: document.getElementById("exit-ips").value
-    })});
-    ["pass-domains","pass-ips","exit-domains","exit-ips"].forEach(id => { filterSnap[id] = document.getElementById(id).value; });
-    const n = which === "exit" ? r.exit_rules : r.pass_rules;
-    msg.textContent = "Применено. Правил: " + (n || 0);
-    paintFilter();
-  } catch (e) { msg.textContent = "Не удалось сохранить"; }
+    return new Date().toLocaleTimeString("ru-RU", { hour12: false });
+  } catch (e) {
+    return new Date().toTimeString().slice(0, 8);
+  }
 }
-async function doLogin() {
+
+async function keepScroll(fn) {
+  const x = window.scrollX;
+  const y = window.scrollY;
   try {
-    await api("/admin/api/login", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({password: document.getElementById("pass").value})});
-    document.getElementById("login").classList.add("hidden");
-    document.getElementById("app").classList.remove("hidden");
-    tab(localStorage.getItem("mpx-tab") || "dash");
-  } catch (e) { document.getElementById("err").textContent = e.message || "Неверный пароль"; }
+    return await fn();
+  } finally {
+    requestAnimationFrame(() => {
+      if (Math.abs(window.scrollY - y) > 1) window.scrollTo(x, y);
+    });
+  }
 }
-async function boot() {
+
+async function copyText(text, okMessage) {
+  const value = String(text == null ? "" : text);
   try {
-    await api("/admin/api/settings");
-    document.getElementById("login").classList.add("hidden");
-    document.getElementById("app").classList.remove("hidden");
-    tab(localStorage.getItem("mpx-tab") || "dash");
-  } catch (e) {}
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(value);
+      toast(okMessage || "Скопировано", "ok");
+      return;
+    }
+    throw new Error("no clipboard");
+  } catch (e) {
+    try {
+      const area = document.createElement("textarea");
+      area.value = value;
+      area.setAttribute("readonly", "readonly");
+      area.style.position = "fixed";
+      area.style.left = "-1000px";
+      area.style.top = "0";
+      document.body.appendChild(area);
+      area.select();
+      const ok = document.execCommand("copy");
+      area.remove();
+      if (!ok) throw new Error("copy failed");
+      toast(okMessage || "Скопировано", "ok");
+    } catch (e2) {
+      toast("Не удалось скопировать — выделите текст вручную", "bad");
+    }
+  }
 }
-boot();
-function kb(n){ if(!n) return "0"; if(n>1024*1024) return (n/1024/1024).toFixed(1)+" ГБ"; if(n>1024) return (n/1024).toFixed(0)+" МБ"; return n+" КБ"; }
+
+/* ── форматирование ── */
+
+function kb(n) {
+  n = Number(n) || 0;
+  if (n > 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + " ГБ";
+  if (n > 1024) return (n / 1024).toFixed(0) + " МБ";
+  return n + " КБ";
+}
+
 function fmtBytes(n) {
   n = Number(n) || 0;
-  const u = ["Б", "КБ", "МБ", "ГБ"];
+  const u = ["Б", "КБ", "МБ", "ГБ", "ТБ"];
   let i = 0;
   while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
   const text = i === 0 ? String(Math.round(n)) : (n >= 100 ? n.toFixed(0) : n.toFixed(1));
   return text + " " + u[i];
 }
+
 function fmtRate(n) { return fmtBytes(n) + "/с"; }
+
 function flowCell(c) {
-  return `загрузка ${fmtBytes(c.down_bytes)} · выгрузка ${fmtBytes(c.up_bytes)}`;
+  return "загрузка " + fmtBytes(c.down_bytes) + " · выгрузка " + fmtBytes(c.up_bytes);
 }
+
 function rateCell(c) {
-  return `загрузка ${fmtRate(c.down_bps)} · выгрузка ${fmtRate(c.up_bps)}`;
+  return "загрузка " + fmtRate(c.down_bps) + " · выгрузка " + fmtRate(c.up_bps);
 }
+
+function pct(part, total) {
+  const p = Number(part) || 0;
+  const t = Number(total) || 0;
+  if (t <= 0) return 0;
+  return Math.max(0, Math.min(100, 100 * p / t));
+}
+
+function toneForPct(p) {
+  if (p >= 88) return "bad";
+  if (p >= 65) return "warn";
+  return "ok";
+}
+
+function esc(s) {
+  return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+
+/* ── тема ── */
+
+function applyTheme(theme) {
+  const next = theme === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  localStorage.setItem("mpx-theme", next);
+  const b = $("theme");
+  if (b) b.textContent = next === "light" ? "Тёмная тема" : "Светлая тема";
+  if (lastSeries) drawRates(lastSeries);
+}
+
+function toggleTheme() {
+  applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
+}
+
+/* ── обзор: метрики и спарклайны ── */
+
+function pushChart(key, value) {
+  const arr = state.chart[key];
+  arr.push(Number(value) || 0);
+  if (arr.length > 60) arr.shift();
+}
+
+function sparkD(values) {
+  if (!Array.isArray(values) || values.length < 2) return null;
+  const W = 100, H = 28, pad = 2;
+  let max = 0;
+  for (let i = 0; i < values.length; i++) max = Math.max(max, Number(values[i]) || 0);
+  if (!(max > 0)) max = 1;
+  const n = values.length;
+  const points = values.map((v, i) => {
+    const x = pad + (i * (W - 2 * pad)) / (n - 1);
+    const y = H - pad - ((Number(v) || 0) / max) * (H - 2 * pad);
+    return x.toFixed(2) + " " + y.toFixed(2);
+  });
+  const line = "M" + points.join(" L");
+  const fill = line + " L" + (W - pad).toFixed(2) + " " + (H - pad) + " L" + pad + " " + (H - pad) + " Z";
+  return { line: line, fill: fill };
+}
+
+function paintMetric(id, opt) {
+  const card = $(id);
+  if (!card) return;
+  if (opt.value !== undefined) setText(card.querySelector(".metric-value"), opt.value);
+  if (opt.sub !== undefined) {
+    const sub = card.querySelector(".metric-sub");
+    setText(sub, opt.sub);
+    setTitle(sub, opt.sub);
+  }
+  if (opt.frac !== undefined) {
+    const bar = card.querySelector(".bar > i");
+    if (bar) {
+      const f = Math.max(0, Math.min(1, Number(opt.frac) || 0));
+      const t = "scaleX(" + f.toFixed(3) + ")";
+      if (bar.style.transform !== t) bar.style.transform = t;
+    }
+  }
+  if (opt.tone !== undefined) {
+    card.classList.remove("tone-ok", "tone-warn", "tone-bad");
+    if (opt.tone) card.classList.add("tone-" + opt.tone);
+  }
+  if (opt.spark !== undefined) {
+    const paths = sparkD(opt.spark);
+    const line = card.querySelector(".spark-line");
+    const fill = card.querySelector(".spark-fill");
+    const d = paths ? paths.line : "";
+    const fd = paths ? paths.fill : "";
+    if (line && line.getAttribute("d") !== d) line.setAttribute("d", d);
+    if (fill && fill.getAttribute("d") !== fd) fill.setAttribute("d", fd);
+  }
+}
+
+function paintDashboard(d) {
+  if (!d) return;
+  const cpuPct = Math.max(0, Math.min(100, Number(d.cpu) || 0));
+  const memPct = pct(d.mem_used_kb, d.mem_total_kb);
+  const diskPct = pct(d.disk_used, d.disk_total);
+  const chains = Number(d.chain_count) || (d.chains || []).length;
+  const series = Array.isArray(d.series) ? d.series : [];
+  lastSeries = series;
+
+  pushChart("cpu", cpuPct);
+  pushChart("mem", memPct);
+  pushChart("disk", diskPct);
+  pushChart("chains", chains);
+
+  setText($("dash-id"), "server id " + (d.server_id || "—"));
+  const hostBits = [];
+  if (d.display_name) hostBits.push(d.display_name);
+  if (d.domains) hostBits.push(d.domains);
+  if (d.ips) hostBits.push(d.ips);
+  if (d.public_port) hostBits.push("порт " + d.public_port);
+  setText($("dash-host"), hostBits.join(" · ") || "—");
+  setTitle($("dash-host"), hostBits.join(" · ") || "");
+
+  const sysLine = "ЦП " + Math.round(cpuPct) + "% · ОЗУ " + Math.round(memPct) + "% (" +
+    kb(d.mem_used_kb) + " из " + kb(d.mem_total_kb) + ") · диск " + Math.round(diskPct) + "% (" +
+    fmtBytes(d.disk_used) + " из " + fmtBytes(d.disk_total) + ")";
+  setText($("dash-sys"), sysLine);
+  setTitle($("dash-sys"), sysLine);
+
+  const flowLine = "Цепочек " + chains + " · загрузка " + fmtRate(d.down_bps) +
+    " · выгрузка " + fmtRate(d.up_bps) + " · всего прошло " +
+    fmtBytes(d.down_bytes) + " / " + fmtBytes(d.up_bytes);
+  setText($("dash-flow"), flowLine);
+  setTitle($("dash-flow"), flowLine);
+
+  let peakUp = 0, peakDown = 0;
+  const downSpark = [];
+  const upSpark = [];
+  for (let i = 0; i < series.length; i++) {
+    const up = Number(series[i][0]) || 0;
+    const down = Number(series[i][1]) || 0;
+    peakUp = Math.max(peakUp, up);
+    peakDown = Math.max(peakDown, down);
+    upSpark.push(up);
+    downSpark.push(down);
+  }
+  const peakLine = series.length
+    ? "Пик за 5 минут: загрузка " + fmtRate(peakDown) + " · выгрузка " + fmtRate(peakUp)
+    : "Пик за 5 минут: история ещё не накопилась";
+  setText($("dash-peak"), peakLine);
+  setTitle($("dash-peak"), peakLine);
+
+  paintMetric("m-cpu", {
+    value: Math.round(cpuPct) + "%",
+    sub: "загрузка процессора",
+    frac: cpuPct / 100,
+    tone: toneForPct(cpuPct),
+    spark: state.chart.cpu,
+  });
+  paintMetric("m-mem", {
+    value: Math.round(memPct) + "%",
+    sub: kb(d.mem_used_kb) + " из " + kb(d.mem_total_kb),
+    frac: memPct / 100,
+    tone: toneForPct(memPct),
+    spark: state.chart.mem,
+  });
+  paintMetric("m-disk", {
+    value: Math.round(diskPct) + "%",
+    sub: fmtBytes(d.disk_used) + " из " + fmtBytes(d.disk_total),
+    frac: diskPct / 100,
+    tone: toneForPct(diskPct),
+    spark: state.chart.disk,
+  });
+  paintMetric("m-chains", {
+    value: String(chains),
+    sub: "активных цепочек",
+    spark: state.chart.chains,
+  });
+  paintMetric("m-down", {
+    value: fmtRate(d.down_bps),
+    sub: series.length ? "пик " + fmtRate(peakDown) : "истории пока нет",
+    spark: downSpark,
+  });
+  paintMetric("m-up", {
+    value: fmtRate(d.up_bps),
+    sub: series.length ? "пик " + fmtRate(peakUp) : "истории пока нет",
+    spark: upSpark,
+  });
+
+  setText($("chains-count"), chains ? String(chains) : "");
+  setText($("dash-stamp"), nowClock());
+  drawRates(series);
+  paintChains(d.chains || []);
+}
+
+function paintChains(chains) {
+  const tbody = document.querySelector("#dash-chains tbody");
+  if (!tbody) return;
+  const empty = $("chains-empty");
+  const seen = new Set();
+  for (let i = 0; i < chains.length; i++) {
+    const c = chains[i];
+    const id = String(c.id || "");
+    seen.add(id);
+    let tr = state.chainRows.get(id);
+    if (!tr) {
+      tr = document.createElement("tr");
+      tr.dataset.id = id;
+      for (let k = 0; k < 4; k++) tr.appendChild(document.createElement("td"));
+      state.chainRows.set(id, tr);
+      tbody.appendChild(tr);
+    }
+    const cells = tr.children;
+    setText(cells[0], id.slice(0, 12));
+    setText(cells[1], c.exit ? "выход" : "транзит");
+    setText(cells[2], flowCell(c));
+    setText(cells[3], rateCell(c));
+  }
+  state.chainRows.forEach((tr, id) => {
+    if (!seen.has(id)) { tr.remove(); state.chainRows.delete(id); }
+  });
+  setClass(empty, "hidden", chains.length > 0);
+}
+
 function drawRates(series) {
-  const canvas = document.getElementById("rate");
-  if (!canvas) return;
+  const canvas = $("rate");
+  if (!canvas || !canvas.clientWidth) return;
+  const pts = Array.isArray(series) ? series : [];
   const dpr = window.devicePixelRatio || 1;
-  const w = canvas.clientWidth || 640;
+  const w = canvas.clientWidth;
   const h = 210;
   const bottom = 22;
   if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
@@ -289,19 +817,29 @@ function drawRates(series) {
     canvas.height = Math.floor(h * dpr);
   }
   const g = canvas.getContext("2d");
+  if (!g) return;
+  const css = getComputedStyle(document.documentElement);
+  const muted = css.getPropertyValue("--muted").trim() || "#93a0ae";
+  const acc = css.getPropertyValue("--acc").trim() || "#d6a15a";
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.clearRect(0, 0, w, h);
+  if (!pts.length) {
+    g.fillStyle = muted;
+    g.font = "13px Segoe UI, sans-serif";
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    g.fillText("Данных пока нет — узел ещё не накопил историю", w / 2, h / 2);
+    return;
+  }
   const N = 300;
-  const pts = series || [];
-  const left = 64;
+  const left = 74;
   const plotH = h - bottom - 8;
   const xOf = (slot) => left + (slot / (N - 1)) * (w - left - 8);
   let max = 1;
-  for (const p of pts) max = Math.max(max, p[0] || 0, p[1] || 0);
-  g.font = "11px Segoe UI";
+  for (let i = 0; i < pts.length; i++) max = Math.max(max, pts[i][0] || 0, pts[i][1] || 0);
+  g.font = "11px Segoe UI, sans-serif";
   g.textAlign = "right";
   g.textBaseline = "middle";
-  g.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--muted").trim() || "#93a0ae";
   for (let i = 0; i <= 4; i++) {
     const frac = i / 4;
     const y = 8 + plotH * (1 - frac);
@@ -311,15 +849,17 @@ function drawRates(series) {
     g.moveTo(left, y);
     g.lineTo(w - 8, y);
     g.stroke();
+    g.fillStyle = muted;
     g.fillText(fmtRate(max * frac), left - 6, y);
   }
   g.textAlign = "left";
+  g.textBaseline = "bottom";
+  g.fillStyle = muted;
   const marks = [[N - 1, "сейчас"], [N - 1 - 60, "−1 мин"], [N - 1 - 120, "−2 мин"], [N - 1 - 180, "−3 мин"], [N - 1 - 240, "−4 мин"], [0, "−5 мин"]];
   g.strokeStyle = "rgba(147,160,174,.55)";
-  g.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--muted").trim() || "#93a0ae";
-  g.font = "11px Segoe UI";
-  g.textBaseline = "bottom";
-  for (const [slot, label] of marks) {
+  for (let i = 0; i < marks.length; i++) {
+    const slot = marks[i][0];
+    const label = marks[i][1];
     const x = xOf(slot);
     g.beginPath();
     g.moveTo(x, 6);
@@ -347,18 +887,33 @@ function drawRates(series) {
     g.stroke();
   }
   line(1, "#2f9e62");
-  line(0, getComputedStyle(document.documentElement).getPropertyValue("--acc").trim() || "#d6a15a");
+  line(0, acc);
 }
+
+async function loadDashboard() {
+  if (dashBusy) return;
+  dashBusy = true;
+  try {
+    const d = await api("/admin/api/dashboard");
+    paintDashboard(d);
+  } catch (e) {
+    /* сеть могла моргнуть — следующий цикл повторит */
+  } finally {
+    dashBusy = false;
+  }
+}
+
+/* ── клиенты ── */
+
 const maps = {};
 const geoCache = {};
-let lastClients = [];
-let lastLog = [];
-function stateClass(state) {
-  if (state === "подключено") return "pill ok";
-  if (state === "переподключается") return "pill wait";
-  if (state === "ожидает") return "pill wait";
+
+function stateClass(value) {
+  if (value === "подключено") return "pill ok";
+  if (value === "переподключается" || value === "ожидает") return "pill wait";
   return "pill bad";
 }
+
 function agoText(unix) {
   if (!unix) return "ещё не подключался";
   const s = Math.max(0, Math.round(Date.now() / 1000 - unix));
@@ -366,277 +921,925 @@ function agoText(unix) {
   if (s < 3600) return Math.floor(s / 60) + " мин назад";
   return Math.floor(s / 3600) + " ч назад";
 }
+
 function isPrivate(ip) {
   if (!ip || ip === "0.0.0.0" || ip === "::1") return true;
   if (ip.startsWith("10.") || ip.startsWith("127.") || ip.startsWith("192.168.") || ip.startsWith("169.254.")) return true;
   const m = /^172\.(\d+)\./.exec(ip);
   return !!(m && Number(m[1]) >= 16 && Number(m[1]) <= 31);
 }
-function jsArg(s) { return "'" + String(s).replace(/\\/g, "\\\\").replace(/'/g, "\\'") + "'"; }
-function copyPre(btn) {
-  const pre = btn.previousElementSibling;
-  if (pre) navigator.clipboard.writeText(pre.textContent);
-}
+
 function zoomFor20km(map, lat) {
   const w = map.getSize().x || map.getContainer().clientWidth || 400;
   const cos = Math.max(0.05, Math.cos(lat * Math.PI / 180));
   const z = Math.log2(w * 156543.03392 * cos / 20000);
   return Math.max(1, Math.min(18, z));
 }
+
 async function lookupGeo(ip) {
   if (geoCache[ip] && !geoCache[ip].pending) return geoCache[ip].place || null;
   if (geoCache[ip] && geoCache[ip].pending) return null;
-  geoCache[ip] = {pending:true};
+  geoCache[ip] = { pending: true };
   try {
     const r = await fetch("https://ipwho.is/" + encodeURIComponent(ip));
     const j = await r.json();
-    const place = j && j.success ? {lat:j.latitude, lon:j.longitude, city:j.city || "", country:j.country || ""} : null;
-    geoCache[ip] = {place};
+    const place = j && j.success ? { lat: j.latitude, lon: j.longitude, city: j.city || "", country: j.country || "" } : null;
+    geoCache[ip] = { place: place };
     paintClients(lastClients);
     return place;
   } catch (e) {
-    geoCache[ip] = {place:null};
+    geoCache[ip] = { place: null };
     return null;
   }
 }
+
 function placeText(ip) {
   const hit = geoCache[ip];
   if (!hit || hit.pending || !hit.place) return "";
   return [hit.place.city, hit.place.country].filter(Boolean).join(", ");
 }
+
+function cleanupMap(id) {
+  const rec = maps[id];
+  if (!rec) return;
+  try { rec.map.remove(); } catch (e) {}
+  delete maps[id];
+}
+
 function ensureMap(c) {
-  const row = document.getElementById("client-" + c.id);
+  const row = $("client-" + c.id);
   if (!row) return;
   const box = row.querySelector(".map-box");
   const empty = row.querySelector(".map-empty");
+  if (!box || !empty) return;
   const show = (c.state === "подключено" || c.state === "переподключается") && c.ip && !isPrivate(c.ip);
   if (!show) {
-    empty.textContent = "Нет подключения";
-    empty.classList.remove("hidden");
-    box.classList.add("hidden");
+    setText(empty, "Нет подключения");
+    setClass(empty, "hidden", false);
+    setClass(box, "hidden", true);
     return;
   }
   if (document.getElementById("tab-clients").classList.contains("hidden")) return;
   if (typeof c.lat === "number" && typeof c.lon === "number") {
-    geoCache[c.ip] = {place:{lat:c.lat, lon:c.lon, city:c.place || "", country:""}};
+    geoCache[c.ip] = { place: { lat: c.lat, lon: c.lon, city: c.place || "", country: "" } };
   }
   const known = geoCache[c.ip];
   if (!known) lookupGeo(c.ip);
   if (!window.L) {
-    empty.textContent = "Карта не загрузилась";
-    empty.classList.remove("hidden");
-    box.classList.add("hidden");
+    setText(empty, "Карта не загрузилась");
+    setClass(empty, "hidden", false);
+    setClass(box, "hidden", true);
     return;
   }
   if (!known || known.pending) {
-    empty.textContent = "Определяю место…";
-    empty.classList.remove("hidden");
-    box.classList.add("hidden");
+    setText(empty, "Определяю место…");
+    setClass(empty, "hidden", false);
+    setClass(box, "hidden", true);
     return;
   }
   if (!known.place) {
-    empty.textContent = "Место для " + c.ip + " не определилось";
-    empty.classList.remove("hidden");
-    box.classList.add("hidden");
+    setText(empty, "Место для " + c.ip + " не определилось");
+    setClass(empty, "hidden", false);
+    setClass(box, "hidden", true);
     return;
   }
-  empty.classList.add("hidden");
-  box.classList.remove("hidden");
+  setClass(empty, "hidden", true);
+  setClass(box, "hidden", false);
   const g = known.place;
   let rec = maps[c.id];
   if (!rec) {
-    const map = L.map(box, {zoomControl:true, scrollWheelZoom:true, zoomSnap:0});
-    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {maxZoom:19, attribution:"© OpenStreetMap"}).addTo(map);
-    const marker = L.circleMarker([g.lat, g.lon], {radius:8, color:"#9a6230", weight:2, fillColor:"#d6a15a", fillOpacity:0.95}).addTo(map);
-    rec = maps[c.id] = {map, marker, ip:c.ip};
+    const map = L.map(box, { zoomControl: true, scrollWheelZoom: true, zoomSnap: 0 });
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap" }).addTo(map);
+    const marker = L.circleMarker([g.lat, g.lon], { radius: 8, color: "#9a6230", weight: 2, fillColor: "#d6a15a", fillOpacity: 0.95 }).addTo(map);
+    rec = maps[c.id] = { map: map, marker: marker, ip: c.ip };
     setTimeout(() => {
-      map.invalidateSize();
-      map.setView([g.lat, g.lon], zoomFor20km(map, g.lat));
+      try {
+        map.invalidateSize();
+        map.setView([g.lat, g.lon], zoomFor20km(map, g.lat));
+      } catch (e) {}
     }, 40);
   } else if (rec.ip !== c.ip) {
     rec.ip = c.ip;
-    rec.marker.setLatLng([g.lat, g.lon]);
-    rec.map.setView([g.lat, g.lon], zoomFor20km(rec.map, g.lat));
-  } else rec.map.invalidateSize();
-}
-function paintClients(cs) {
-  lastClients = cs || [];
-  const q = ((document.getElementById("cfilter") || {}).value || "").trim().toLowerCase();
-  const host = document.getElementById("clients");
-  if (!host) return;
-  const online = lastClients.filter(c => c.state === "подключено").length;
-  const back = lastClients.filter(c => c.state === "переподключается").length;
-  const people = document.getElementById("dash-people");
-  if (people) people.textContent = `Клиентов ${lastClients.length} · подключено ${online} · переподключается ${back}`;
-  if (!lastClients.length) {
-    host.innerHTML = `<div class="card muted">Клиентов пока нет</div>`;
-    return;
+    try {
+      rec.marker.setLatLng([g.lat, g.lon]);
+      rec.map.setView([g.lat, g.lon], zoomFor20km(rec.map, g.lat));
+    } catch (e) {}
   }
+}
+
+function slotsSig(c) {
+  return (c.slots || []).map((s) => (s.public_id || "") + ":" + ((s.key || "").length)).join(",");
+}
+
+function ensureClientRow(c) {
+  const id = String(c.id);
+  let row = $("client-" + id);
+  if (row) return row;
+  row = document.createElement("div");
+  row.className = "client-split";
+  row.id = "client-" + id;
+  row.dataset.id = id;
+
+  const main = document.createElement("div");
+  main.className = "card client-main";
+  const head = document.createElement("div");
+  head.className = "client-head";
+  const nameEl = document.createElement("b");
+  nameEl.className = "client-name";
+  const noteEl = document.createElement("span");
+  noteEl.className = "client-note muted";
+  head.appendChild(nameEl);
+  head.appendChild(noteEl);
+
+  const actions = document.createElement("div");
+  actions.className = "client-actions";
+  const deleteBtn = document.createElement("button");
+  deleteBtn.type = "button";
+  deleteBtn.className = "ghost danger";
+  deleteBtn.dataset.act = "del-client";
+  deleteBtn.textContent = "Удалить пользователя";
+  actions.appendChild(deleteBtn);
+
+  const addRow = document.createElement("div");
+  addRow.className = "row add-row";
+  const addWrap = document.createElement("div");
+  const addLabel = document.createElement("label");
+  addLabel.textContent = "Добавить слотов";
+  const addInput = document.createElement("input");
+  addInput.type = "number";
+  addInput.value = "1";
+  addInput.min = "1";
+  addInput.className = "add-slots";
+  addWrap.appendChild(addLabel);
+  addWrap.appendChild(addInput);
+  const addBtnWrap = document.createElement("div");
+  const addBtn = document.createElement("button");
+  addBtn.type = "button";
+  addBtn.className = "ghost";
+  addBtn.dataset.act = "add-slots";
+  addBtn.textContent = "Выдать";
+  addBtnWrap.appendChild(addBtn);
+  addRow.appendChild(addWrap);
+  addRow.appendChild(addBtnWrap);
+
+  const slots = document.createElement("div");
+  slots.className = "slots";
+  main.appendChild(head);
+  main.appendChild(actions);
+  main.appendChild(addRow);
+  main.appendChild(slots);
+
+  const side = document.createElement("div");
+  side.className = "card client-side";
+  const info = document.createElement("div");
+  info.className = "client-info";
+  const status = document.createElement("div");
+  status.className = "client-status";
+  const pill = document.createElement("span");
+  pill.className = "pill";
+  pill.textContent = "—";
+  status.appendChild(pill);
+  const flow = document.createElement("p");
+  flow.className = "client-flow";
+  const meta = document.createElement("p");
+  meta.className = "client-meta muted";
+  info.appendChild(status);
+  info.appendChild(flow);
+  info.appendChild(meta);
+  const mapBox = document.createElement("div");
+  mapBox.className = "map-box hidden";
+  const mapEmpty = document.createElement("div");
+  mapEmpty.className = "map-empty";
+  mapEmpty.textContent = "Нет подключения";
+  side.appendChild(info);
+  side.appendChild(mapBox);
+  side.appendChild(mapEmpty);
+
+  row.appendChild(main);
+  row.appendChild(side);
+  $("clients").appendChild(row);
+  return row;
+}
+
+function renderSlots(container, c) {
+  container.textContent = "";
+  const slots = Array.isArray(c.slots) ? c.slots : [];
+  for (let i = 0; i < slots.length; i++) {
+    const sl = slots[i];
+    const issue = document.createElement("div");
+    issue.className = "issue";
+    const body = document.createElement("div");
+    body.className = "slot-body";
+    const line = document.createElement("p");
+    line.className = "muted slot-line";
+    const pid = document.createElement("span");
+    pid.textContent = sl.public_id || "";
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "ghost danger";
+    del.dataset.act = "del-slot";
+    del.dataset.slot = sl.public_id || "";
+    del.textContent = "Удалить слот";
+    line.appendChild(pid);
+    line.appendChild(document.createTextNode(" "));
+    line.appendChild(del);
+    const pre = document.createElement("pre");
+    pre.className = "slot-key";
+    pre.textContent = sl.key || "";
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.className = "ghost";
+    copy.dataset.act = "copy-key";
+    copy.textContent = "Копировать ключ";
+    body.appendChild(line);
+    body.appendChild(pre);
+    body.appendChild(copy);
+    const qr = document.createElement("div");
+    qr.className = "qr-box";
+    const img = document.createElement("img");
+    img.className = "qr";
+    img.alt = "QR конфигурации";
+    img.loading = "lazy";
+    img.src = "/admin/api/qr?slot=" + encodeURIComponent(sl.public_id || "");
+    const caption = document.createElement("div");
+    caption.className = "muted";
+    caption.textContent = "QR для телефона";
+    qr.appendChild(img);
+    qr.appendChild(caption);
+    issue.appendChild(body);
+    issue.appendChild(qr);
+    container.appendChild(issue);
+  }
+  if (!slots.length) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = "Слотов нет.";
+    container.appendChild(p);
+  }
+}
+
+function clientMatches(c, q) {
+  if (!q) return true;
+  return String(c.username || "").toLowerCase().indexOf(q) >= 0 ||
+    String(c.note || "").toLowerCase().indexOf(q) >= 0;
+}
+
+function paintClients(cs) {
+  lastClients = Array.isArray(cs) ? cs : [];
+  const host = $("clients");
+  if (!host) return;
+  const filterInput = $("cfilter");
+  const q = ((filterInput && filterInput.value) || "").trim().toLowerCase();
+  let online = 0, back = 0;
+  for (let i = 0; i < lastClients.length; i++) {
+    if (lastClients[i].state === "подключено") online++;
+    else if (lastClients[i].state === "переподключается") back++;
+  }
+  setText($("dash-people"), "Клиентов " + lastClients.length + " · подключено " + online + " · переподключается " + back);
+  setText($("clients-stamp"), nowClock());
+
+  if (!state.clientsLoaded) {
+    state.clientsLoaded = true;
+    setClass($("clients-skeleton"), "hidden", true);
+  }
+
   const seen = new Set();
-  for (const c of lastClients) {
+  for (let i = 0; i < lastClients.length; i++) {
+    const c = lastClients[i];
     const id = String(c.id);
     seen.add(id);
-    let row = document.getElementById("client-" + id);
-    if (!row) {
-      row = document.createElement("div");
-      row.className = "client-split";
-      row.id = "client-" + id;
-      row.innerHTML = `<div class="card client-main"></div><div class="card client-side"><div class="client-info"></div><div class="map-box hidden"></div><div class="map-empty">Нет подключения</div></div>`;
-      host.appendChild(row);
+    const row = ensureClientRow(c);
+    row.dataset.username = c.username || "";
+    setClass(row, "hidden", !clientMatches(c, q));
+    setText(row.querySelector(".client-name"), c.username || "без имени");
+    setText(row.querySelector(".client-note"), c.note || "");
+
+    const slots = row.querySelector(".slots");
+    const sig = slotsSig(c);
+    if (slots && slots.dataset.sig !== sig) {
+      slots.dataset.sig = sig;
+      renderSlots(slots, c);
     }
-    const match = !q || (c.username || "").toLowerCase().includes(q) || (c.note || "").toLowerCase().includes(q);
-    row.classList.toggle("hidden", !match);
-    const main = row.querySelector(".client-main");
-    const sig = id + "|" + (c.slots || []).map(s => s.public_id).join(",");
-    if (main.dataset.sig !== sig && !main.contains(document.activeElement)) {
-      main.dataset.sig = sig;
-      main.innerHTML = `<b>${esc(c.username)}</b> <span class="muted">${esc(c.note || "")}</span>
-        <p><button class="ghost" onclick="deleteClient(${c.id}, ${jsArg(c.username || "")})">Удалить пользователя</button></p>
-        <div class="row"><div><label>Добавить слотов</label><input id="add-${c.id}" type="number" value="1" min="1"/></div>
-        <div><button class="ghost" onclick="addSlots(${c.id})">Выдать</button></div></div>
-        ${(c.slots || []).map(sl => `<div class="issue"><div><p class="muted">${esc(sl.public_id)} <button class="ghost" onclick="deleteSlot('${esc(sl.public_id)}')">Удалить слот</button></p><pre>${esc(sl.key || "")}</pre><button class="ghost" onclick="copyPre(this)">Копировать ключ</button></div><div class="qr-box"><img class="qr" alt="QR конфигурации" src="/admin/api/qr?slot=${encodeURIComponent(sl.public_id)}"/><div class="muted">QR для телефона</div></div></div>`).join("")}`;
+
+    const pill = row.querySelector(".client-status .pill");
+    if (pill) {
+      const cls = stateClass(c.state);
+      if (pill.className !== cls) pill.className = cls;
+      setText(pill, c.state || "не подключено");
     }
     const where = placeText(c.ip);
-    row.querySelector(".client-info").innerHTML = `<span class="${stateClass(c.state)}">${esc(c.state || "не подключено")}</span>
-      <p>Загрузка ${fmtBytes(c.down_bytes)} · ${fmtRate(c.down_bps)}<br>Выгрузка ${fmtBytes(c.up_bytes)} · ${fmtRate(c.up_bps)}</p>
-      <p class="muted">${c.ip ? esc(c.ip) : "адреса ещё нет"}${where ? " · " + esc(where) : ""}<br>${agoText(c.last_seen)}</p>`;
+    const flow = "Загрузка " + fmtBytes(c.down_bytes) + " · " + fmtRate(c.down_bps) +
+      "\nВыгрузка " + fmtBytes(c.up_bytes) + " · " + fmtRate(c.up_bps);
+    setText(row.querySelector(".client-flow"), flow);
+    const meta = (c.ip ? c.ip : "адреса ещё нет") + (where ? " · " + where : "") + " · " + agoText(c.last_seen);
+    setText(row.querySelector(".client-meta"), meta);
     ensureMap(c);
   }
-  host.querySelectorAll(".client-split").forEach(row => {
-    const id = row.id.slice(7);
+
+  const rows = host.querySelectorAll(".client-split");
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const id = row.dataset.id;
     if (!seen.has(id)) {
-      if (maps[id]) { maps[id].map.remove(); delete maps[id]; }
+      cleanupMap(id);
       row.remove();
+    }
+  }
+
+  const empty = $("clients-empty");
+  if (empty) {
+    const noClients = lastClients.length === 0;
+    const noMatch = !noClients && !!q && !lastClients.some((c) => clientMatches(c, q));
+    setClass(empty, "hidden", !(noClients || noMatch));
+    if (noClients) {
+      setText(empty.querySelector(".empty-title"), "Клиентов пока нет");
+      setText(empty.querySelector(".empty-hint"), "Создайте клиента выше — здесь появятся слоты, ключи и QR.");
+    } else if (noMatch) {
+      setText(empty.querySelector(".empty-title"), "Ничего не найдено");
+      setText(empty.querySelector(".empty-hint"), "Измените запрос в поиске.");
+    }
+  }
+}
+
+function applyClientFilter() {
+  paintClients(lastClients);
+}
+
+async function loadClients() {
+  if (clientsBusy) return;
+  clientsBusy = true;
+  try {
+    const cs = await api("/admin/api/clients");
+    paintClients(cs || []);
+  } catch (e) {
+    /* следующий цикл повторит */
+  } finally {
+    clientsBusy = false;
+  }
+}
+
+function initClientsEvents() {
+  const host = $("clients");
+  if (!host) return;
+  host.addEventListener("click", (e) => {
+    const btn = e.target.closest ? e.target.closest("button[data-act]") : null;
+    if (!btn || !host.contains(btn)) return;
+    const row = btn.closest(".client-split");
+    if (!row) return;
+    const id = Number(row.dataset.id);
+    const act = btn.dataset.act;
+    if (act === "del-client") deleteClient(id, row.dataset.username || "", btn);
+    else if (act === "add-slots") addSlots(id, btn);
+    else if (act === "del-slot") deleteSlot(btn.dataset.slot || "", btn);
+    else if (act === "copy-key") {
+      const issue = btn.closest(".issue");
+      const pre = issue ? issue.querySelector("pre.slot-key") : null;
+      if (pre) copyText(pre.textContent, "Ключ скопирован");
     }
   });
 }
+
+/* ── журнал ── */
+
 function paintLog() {
-  const q = ((document.getElementById("logfilter") || {}).value || "").trim().toLowerCase();
-  const text = lastLog.filter(e => !q || String(e.msg || "").toLowerCase().includes(q)).map(e => `${e.t} [${e.level}] ${e.msg}`).join("\n");
-  if (log.textContent !== text) log.textContent = text;
+  const pre = $("log");
+  if (!pre) return;
+  const filterInput = $("logfilter");
+  const q = ((filterInput && filterInput.value) || "").trim().toLowerCase();
+  const rows = lastLog.filter((e) => !q || String(e.msg || "").toLowerCase().indexOf(q) >= 0);
+  let text;
+  if (!lastLog.length) text = "Журнал пока пуст.";
+  else if (!rows.length) text = "Ничего не найдено.";
+  else text = rows.map((e) => (e.t ? e.t + " " : "") + "[" + (e.level || "info") + "] " + (e.msg || "")).join("\n");
+  if (pre.textContent === text) return;
+  const pinned = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
+  pre.textContent = text;
+  if (pinned) pre.scrollTop = pre.scrollHeight;
+  setText($("log-stamp"), nowClock());
 }
-async function refresh() {
+
+async function loadLog() {
+  if (logBusy) return;
+  logBusy = true;
   try {
-    const d = await api("/admin/api/dashboard");
-    const mem = d.mem_total_kb ? Math.round(100*(d.mem_used_kb/d.mem_total_kb)) : 0;
-    const disk = d.disk_total ? Math.round(100*(d.disk_used/d.disk_total)) : 0;
-    document.getElementById("dash-id").textContent = "server id " + (d.server_id || "");
-    document.getElementById("dash-host").textContent = `${d.display_name || ""} · ${d.domains || ""} · ${d.ips || ""} · порт ${d.public_port || ""}`;
-    document.getElementById("dash-sys").textContent = `ЦП ${Math.max(0, Math.round(d.cpu||0))}% · ОЗУ ${mem}% (${kb(d.mem_used_kb)} из ${kb(d.mem_total_kb)}) · диск ${disk}% (${kb(Math.round((d.disk_used||0)/1024))} из ${kb(Math.round((d.disk_total||0)/1024))})`;
-    document.getElementById("dash-flow").textContent = `Цепочек ${d.chain_count || (d.chains||[]).length} · загрузка ${fmtRate(d.down_bps)} · выгрузка ${fmtRate(d.up_bps)} · всего прошло ${fmtBytes(d.down_bytes)} / ${fmtBytes(d.up_bytes)}`;
-    let peakUp = 0, peakDown = 0;
-    for (const p of (d.series || [])) { peakUp = Math.max(peakUp, p[0] || 0); peakDown = Math.max(peakDown, p[1] || 0); }
-    document.getElementById("dash-peak").textContent = `Пик за 5 минут: загрузка ${fmtRate(peakDown)} · выгрузка ${fmtRate(peakUp)}`;
-    drawRates(d.series || []);
-    const rows = (d.chains||[]).map(c => `<tr><td>${esc((c.id||"").slice(0,12))}</td><td>${c.exit?"выход":"транзит"}</td><td>${flowCell(c)}</td><td>${rateCell(c)}</td></tr>`).join("");
-    document.querySelector("#dash-chains tbody").innerHTML = `<tr><th>цепочка</th><th>роль</th><th>прошло</th><th>скорость</th></tr>${rows || `<tr><td class="muted">нет активных</td></tr>`}`;
-  } catch (e) {}
-  const editingNode = document.activeElement && document.activeElement.closest && document.activeElement.closest("#tab-node");
-  const s = await api("/admin/api/settings");
-  server_id.textContent = s.server_id || "";
-  if (!editingNode) {
-    display_name.value = s.display_name || "";
-    domains.value = s.domains || "";
-    ips.value = s.ips || "";
-    public_port.value = s.public_port || "443";
-    connect_ip.value = s.connect_ip || "";
-    redirect_host.value = s.redirect_host || "";
-    redirect_port.value = s.redirect_port || "80";
-    allow_relay.checked = !!s.allow_relay;
-    allow_exit.checked = !!s.allow_exit;
-    const on = new Set((s.profiles||"").split(",").map(x => x.trim()));
-    profiles.forEach(p => { const el = document.getElementById("p_"+p); if (el) el.checked = on.has(p); });
+    const arr = await api("/admin/api/log");
+    lastLog = Array.isArray(arr) ? arr : [];
+    paintLog();
+  } catch (e) {
+    /* следующий цикл повторит */
+  } finally {
+    logBusy = false;
   }
-  refreshVersion();
-  paintClients(await api("/admin/api/clients") || []);
-  try { await paintFilter(); } catch (e) {}
-  lastLog = await api("/admin/api/log") || [];
-  paintLog();
 }
-async function changePass() {
+
+/* ── фильтр ── */
+
+function initFilterForm() {
+  for (let i = 0; i < FILTER_IDS.length; i++) {
+    const el = $(FILTER_IDS[i]);
+    if (el) el.addEventListener("input", () => { state.filterDirty[FILTER_IDS[i]] = true; });
+  }
+}
+
+function paintFilterData(f) {
+  if (!f) return;
+  const pairs = [
+    ["pass-domains", "pass_domains"],
+    ["pass-ips", "pass_ips"],
+    ["exit-domains", "exit_domains"],
+    ["exit-ips", "exit_ips"],
+  ];
+  for (let i = 0; i < pairs.length; i++) {
+    const id = pairs[i][0];
+    const el = $(id);
+    if (!el) continue;
+    if (state.filterDirty[id] || document.activeElement === el) continue;
+    setVal(el, f[pairs[i][1]] || "");
+  }
+  setText($("pass-count"), "С запуска узла заблокировано: " + (f.pass_blocked || 0) + " · правил: " + (f.pass_rules || 0));
+  setText($("exit-count"), "С запуска узла заблокировано: " + (f.exit_blocked || 0) + " · правил: " + (f.exit_rules || 0));
+  setText($("filter-stamp"), nowClock());
+}
+
+async function loadFilter() {
+  if (filterBusy) return;
+  filterBusy = true;
   try {
-    await api("/admin/api/password", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({old: oldp.value, "new": newp.value})});
-    passmsg.textContent = "пароль сменён";
-    oldp.value = ""; newp.value = "";
-  } catch (e) { passmsg.textContent = "не удалось сменить"; }
+    const f = await api("/admin/api/filter");
+    paintFilterData(f);
+  } catch (e) {
+    /* следующий цикл повторит */
+  } finally {
+    filterBusy = false;
+  }
 }
-async function saveSettings() {
-  const selected = profiles.filter(p => document.getElementById("p_"+p).checked);
-  await api("/admin/api/settings", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({
-    display_name: display_name.value, domains: domains.value, ips: ips.value, public_port: public_port.value,
-    connect_ip: connect_ip.value.trim(), redirect_host: redirect_host.value.trim(),
-    redirect_port: redirect_port.value.trim() || "80",
-    profiles: selected.join(","), allow_relay: allow_relay.checked, allow_exit: allow_exit.checked
-  })});
-  saved.textContent = "сохранено";
+
+function filterTab(name) {
+  if (name !== "exit") name = "pass";
+  localStorage.setItem("mpx-filter", name);
+  setClass($("filter-pass"), "hidden", name !== "pass");
+  setClass($("filter-exit"), "hidden", name !== "exit");
+  setClass($("filter-tab-pass"), "on", name === "pass");
+  setClass($("filter-tab-exit"), "on", name === "exit");
 }
+
+async function saveFilter(which, btn) {
+  if (btn && btn.disabled) return;
+  setBusy(btn, true);
+  const msg = $(which + "-msg");
+  try {
+    const r = await api("/admin/api/filter", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pass_domains: $("pass-domains").value,
+        pass_ips: $("pass-ips").value,
+        exit_domains: $("exit-domains").value,
+        exit_ips: $("exit-ips").value,
+      }),
+    });
+    for (let i = 0; i < FILTER_IDS.length; i++) state.filterDirty[FILTER_IDS[i]] = false;
+    const count = which === "exit" ? r.exit_rules : r.pass_rules;
+    setText(msg, "Применено. Правил: " + (count || 0));
+    toast("Правила фильтра применены", "ok");
+    paintFilterData(r);
+  } catch (e) {
+    setText(msg, "");
+    toast("Не удалось сохранить фильтр: " + e.message, "bad");
+  } finally {
+    setBusy(btn, false);
+  }
+}
+
+/* ── настройки узла ── */
+
+function nodeHasFocus() {
+  const a = document.activeElement;
+  return !!(a && a.closest && a.closest("#tab-node"));
+}
+
+function buildProfileChecks() {
+  const host = $("profile-checks");
+  if (!host || host.dataset.ready) return;
+  for (let i = 0; i < PROFILES.length; i++) {
+    const label = document.createElement("label");
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.id = "p_" + PROFILES[i][0];
+    label.appendChild(cb);
+    label.appendChild(document.createTextNode(" " + PROFILES[i][1]));
+    host.appendChild(label);
+  }
+  host.dataset.ready = "1";
+}
+
+function updateCoverHint() {
+  const el = $("cover-hint");
+  if (!el) return;
+  const hostInput = $("redirect_host");
+  const portInput = $("redirect_port");
+  const host = ((hostInput && hostInput.value) || "").trim();
+  const port = ((portInput && portInput.value) || "").trim() || "80";
+  const select = $("cover_kind");
+  const option = select && select.options[select.selectedIndex];
+  const label = option ? option.textContent : "Сайт-заглушка";
+  setText(el, host
+    ? "Нецепочечный трафик уходит на " + host + ":" + port + ". Встроенная заглушка при этом не показывается."
+    : "Пусто — работает встроенная заглушка по выбранному виду: «" + label + "».");
+}
+
+function fillNodeForm(s) {
+  if (!s) return;
+  if (state.nodeDirty || nodeHasFocus()) return;
+  setVal($("display_name"), s.display_name || "");
+  setVal($("domains"), s.domains || "");
+  setVal($("ips"), s.ips || "");
+  setVal($("public_port"), s.public_port || "443");
+  setVal($("connect_ip"), s.connect_ip || "");
+  setVal($("redirect_host"), s.redirect_host || "");
+  setVal($("redirect_port"), s.redirect_port || "80");
+  if (COVER_KINDS.has(s.cover_kind)) setVal($("cover_kind"), s.cover_kind);
+  if (typeof s.cover_name === "string") setVal($("cover_name"), s.cover_name);
+  setChecked($("allow_relay"), !!s.allow_relay);
+  setChecked($("allow_exit"), !!s.allow_exit);
+  const on = new Set(String(s.profiles || "").split(",").map((x) => x.trim()).filter(Boolean));
+  for (let i = 0; i < PROFILES.length; i++) setChecked($("p_" + PROFILES[i][0]), on.has(PROFILES[i][0]));
+  updateCoverHint();
+}
+
+function paintNodeMeta(s) {
+  if (!s) return;
+  setText($("server_id"), s.server_id || "—");
+  setText($("node-version"), s.version ? "ПО " + s.version : "");
+}
+
+function initNodeForm() {
+  const form = $("node-settings");
+  if (!form) return;
+  const markDirty = (e) => {
+    const t = e.target;
+    if (!t) return;
+    if (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA") {
+      state.nodeDirty = true;
+      setText($("saved"), "есть несохранённые изменения");
+    }
+  };
+  form.addEventListener("input", markDirty);
+  form.addEventListener("change", markDirty);
+  const kind = $("cover_kind");
+  if (kind) kind.addEventListener("change", updateCoverHint);
+  const host = $("redirect_host");
+  if (host) host.addEventListener("input", updateCoverHint);
+  const port = $("redirect_port");
+  if (port) port.addEventListener("input", updateCoverHint);
+}
+
+async function loadSettings() {
+  if (settingsBusy) return;
+  settingsBusy = true;
+  try {
+    const s = await api("/admin/api/settings");
+    state.settings = s;
+    paintNodeMeta(s);
+    fillNodeForm(s);
+  } catch (e) {
+    /* следующий цикл повторит */
+  } finally {
+    settingsBusy = false;
+  }
+}
+
+async function saveSettings(btn) {
+  if (btn && btn.disabled) return;
+  setBusy(btn, true);
+  const selected = [];
+  for (let i = 0; i < PROFILES.length; i++) {
+    const el = $("p_" + PROFILES[i][0]);
+    if (el && el.checked) selected.push(PROFILES[i][0]);
+  }
+  try {
+    const s = await api("/admin/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        display_name: $("display_name").value,
+        domains: $("domains").value,
+        ips: $("ips").value,
+        public_port: $("public_port").value,
+        connect_ip: $("connect_ip").value.trim(),
+        redirect_host: $("redirect_host").value.trim(),
+        redirect_port: $("redirect_port").value.trim() || "80",
+        cover_kind: $("cover_kind").value,
+        cover_name: $("cover_name").value.trim(),
+        profiles: selected.join(","),
+        allow_relay: $("allow_relay").checked,
+        allow_exit: $("allow_exit").checked,
+      }),
+    });
+    state.nodeDirty = false;
+    setText($("saved"), "сохранено");
+    if (s) { state.settings = s; paintNodeMeta(s); }
+    toast("Настройки сохранены", "ok");
+  } catch (e) {
+    setText($("saved"), "");
+    toast("Не удалось сохранить: " + e.message, "bad");
+  } finally {
+    setBusy(btn, false);
+  }
+}
+
+async function changePass(btn) {
+  if (btn && btn.disabled) return;
+  const oldValue = $("oldp").value;
+  const newValue = $("newp").value;
+  if (newValue.length < 8) {
+    toast("Новый пароль должен быть не короче 8 символов", "bad");
+    return;
+  }
+  setBusy(btn, true);
+  try {
+    await api("/admin/api/password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ old: oldValue, "new": newValue }),
+    });
+    $("oldp").value = "";
+    $("newp").value = "";
+    setText($("passmsg"), "пароль сменён");
+    toast("Пароль администратора сменён", "ok");
+  } catch (e) {
+    setText($("passmsg"), "");
+    toast("Не удалось сменить пароль: " + e.message, "bad");
+  } finally {
+    setBusy(btn, false);
+  }
+}
+
+/* ── версия и обновление ── */
+
 async function refreshVersion() {
+  if (versionBusy) return;
+  versionBusy = true;
   try {
     const v = await api("/admin/api/version");
-    ver_current.textContent = v.current || "—";
-    ver_source.textContent = v.source || "нет связи с источником";
-    const btn = document.getElementById("ver-update");
+    setText($("ver-current"), v.current || "—");
+    setText($("ver-source"), v.source || "нет связи с источником");
+    const btn = $("ver-update");
     if (v.update_available) {
-      document.getElementById("ver-want").textContent = v.source;
-      btn.classList.remove("hidden");
-    } else {
+      setText($("ver-want"), v.source || "");
+      if (btn) btn.classList.remove("hidden");
+    } else if (btn) {
       btn.classList.add("hidden");
     }
-  } catch (e) {}
+  } catch (e) {
+    /* источник обновлений может быть недоступен — не мешаем работе */
+  } finally {
+    versionBusy = false;
+  }
 }
-async function doUpdate() {
-  ver_msg.textContent = "запускаю обновление…";
+
+async function doUpdate(btn) {
+  if (btn && btn.disabled) return;
+  setBusy(btn, true);
+  setText($("ver-msg"), "запускаю обновление…");
   try {
-    await api("/admin/api/update", {method:"POST", headers:{"Content-Type":"application/json"}, body: "{}" });
-    ver_msg.textContent = "обновление запущено, страница перезагрузится через 20 секунд";
+    await api("/admin/api/update", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    setText($("ver-msg"), "обновление запущено, страница перезагрузится через 20 секунд");
+    toast("Обновление запущено", "ok");
     setTimeout(() => location.reload(), 20000);
   } catch (e) {
-    ver_msg.textContent = "не удалось: " + e.message;
+    setText($("ver-msg"), "не удалось: " + e.message);
+    toast("Не удалось запустить обновление", "bad");
+    setBusy(btn, false);
   }
 }
-async function createClient() {
+
+/* ── клиенты: действия ── */
+
+function showNewKeys(keys) {
+  const card = $("newkeys-card");
+  const pre = $("newkeys");
+  if (!card || !pre) return;
+  pre.textContent = (Array.isArray(keys) ? keys : []).join("\n\n");
+  setClass(card, "hidden", false);
+  pre.scrollTop = 0;
+}
+
+async function createClient(btn) {
+  if (btn && btn.disabled) return;
+  setBusy(btn, true);
+  const msg = $("client-create-msg");
+  setText(msg, "");
   try {
-    const r = await api("/admin/api/clients", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({
-      username:cuser.value, password:cpass.value, note:cnote.value, slots: Number(cslots.value||1)
-    })});
-    newkeys.classList.remove("hidden");
-    newkeys.textContent = (r.keys||[]).join("\n\n");
-    refresh();
+    const r = await api("/admin/api/clients", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: $("cuser").value,
+        password: $("cpass").value,
+        note: $("cnote").value,
+        slots: Number($("cslots").value || 1),
+      }),
+    });
+    showNewKeys(r.keys || []);
+    toast("Клиент создан, ключи готовы", "ok");
+    await keepScroll(() => loadClients());
   } catch (e) {
-    newkeys.classList.remove("hidden");
-    newkeys.textContent = e.message;
+    setText(msg, "");
+    toast("Не удалось создать клиента: " + e.message, "bad");
+  } finally {
+    setBusy(btn, false);
   }
 }
-async function deleteClient(id, name) {
-  if (!confirm("Удалить пользователя " + name + " и все его слоты?")) return;
-  await api("/admin/api/clients/delete", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({id})});
-  refresh();
+
+async function deleteClient(id, name, btn) {
+  if (btn && btn.disabled) return;
+  if (!confirm("Удалить пользователя " + (name || id) + " и все его слоты?")) return;
+  setBusy(btn, true);
+  try {
+    await api("/admin/api/clients/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: id }),
+    });
+    setClass($("newkeys-card"), "hidden", true);
+    toast("Пользователь удалён", "ok");
+    await keepScroll(() => loadClients());
+  } catch (e) {
+    toast("Не удалось удалить пользователя: " + e.message, "bad");
+  } finally {
+    setBusy(btn, false);
+  }
 }
-async function deleteSlot(publicId) {
+
+async function deleteSlot(publicId, btn) {
+  if (btn && btn.disabled) return;
+  if (!publicId) return;
   if (!confirm("Удалить слот " + publicId + "? Подключение с этим ключом перестанет работать.")) return;
-  await api("/admin/api/slots/delete", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({public_id: publicId})});
+  setBusy(btn, true);
+  try {
+    await api("/admin/api/slots/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ public_id: publicId }),
+    });
+    toast("Слот удалён", "ok");
+    await keepScroll(() => loadClients());
+  } catch (e) {
+    toast("Не удалось удалить слот: " + e.message, "bad");
+  } finally {
+    setBusy(btn, false);
+  }
+}
+
+async function addSlots(id, btn) {
+  if (btn && btn.disabled) return;
+  const row = $("client-" + id);
+  const input = row ? row.querySelector(".add-slots") : null;
+  const count = Math.max(1, Number((input && input.value) || 1) || 1);
+  setBusy(btn, true);
+  try {
+    const r = await api("/admin/api/slots", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_id: id, slots: count }),
+    });
+    showNewKeys(r.keys || []);
+    toast("Слоты добавлены", "ok");
+    await keepScroll(() => loadClients());
+  } catch (e) {
+    toast("Не удалось добавить слоты: " + e.message, "bad");
+  } finally {
+    setBusy(btn, false);
+  }
+}
+
+/* ── вход и вкладки ── */
+
+function showApp() {
+  $("login").classList.add("hidden");
+  $("app").classList.remove("hidden");
+}
+
+async function doLogin(btn) {
+  if (btn && btn.disabled) return;
+  setBusy(btn, true);
+  setText($("err"), "");
+  try {
+    await api("/admin/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: $("pass").value }),
+    });
+    state.authed = true;
+    showApp();
+    const s = await api("/admin/api/settings").catch(() => null);
+    if (s) {
+      state.settings = s;
+      paintNodeMeta(s);
+      fillNodeForm(s);
+    }
+    tab(localStorage.getItem("mpx-tab") || "dash");
+    startPolling();
+    toast("Вход выполнен", "ok");
+  } catch (e) {
+    setText($("err"), e.message || "Неверный пароль");
+  } finally {
+    setBusy(btn, false);
+  }
+}
+
+async function refresh() {
+  const name = state.tab;
+  try {
+    if (name === "dash") await Promise.all([loadDashboard(), loadClients()]);
+    else if (name === "clients") await loadClients();
+    else if (name === "node") { await loadSettings(); refreshVersion(); }
+    else if (name === "filter") await loadFilter();
+    else if (name === "log") await loadLog();
+  } catch (e) {}
+}
+
+function tab(name) {
+  if (name === "chains") name = "filter";
+  if (SECTION_IDS.indexOf(name) < 0) name = "dash";
+  const changed = state.tab !== name;
+  state.tab = name;
+  localStorage.setItem("mpx-tab", name);
+  document.querySelectorAll("nav button[data-tab]").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
+  for (let i = 0; i < SECTION_IDS.length; i++) setClass($("tab-" + SECTION_IDS[i]), "hidden", SECTION_IDS[i] !== name);
+  if (name === "filter") filterTab(localStorage.getItem("mpx-filter") || "pass");
+  if (name === "clients") {
+    setTimeout(() => {
+      Object.values(maps).forEach((m) => { try { m.map.invalidateSize(); } catch (e) {} });
+      paintClients(lastClients);
+    }, 60);
+  }
+  if (name === "dash") {
+    requestAnimationFrame(() => drawRates(lastSeries));
+  }
+  if (changed) window.scrollTo(0, 0);
   refresh();
 }
-async function addSlots(id) {
-  const n = Number(document.getElementById("add-"+id).value||1);
-  const r = await api("/admin/api/slots", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({client_id:id, slots:n})});
-  newkeys.classList.remove("hidden");
-  newkeys.textContent = (r.keys||[]).join("\n\n");
-  tab("clients");
+
+async function pollOnce() {
+  if (document.hidden) return;
+  if ($("app").classList.contains("hidden")) return;
+  if (state.pending > 0) return;
+  pollCount++;
+  const name = state.tab;
+  if (name === "dash") await Promise.all([loadDashboard(), loadClients()]);
+  else if (name === "clients") await loadClients();
+  else if (name === "log") await loadLog();
+  else if (name === "filter") await loadFilter();
+  else if (name === "node") {
+    await loadSettings();
+    if (pollCount % 10 === 0) refreshVersion();
+  }
 }
-function esc(s){ return String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
-function applyTheme(theme) {
-  document.documentElement.dataset.theme = theme === "light" ? "light" : "dark";
-  localStorage.setItem("mpx-theme", document.documentElement.dataset.theme);
-  const b = document.getElementById("theme");
-  if (b) b.textContent = document.documentElement.dataset.theme === "light" ? "Тёмная тема" : "Светлая тема";
+
+function startPolling() {
+  if (pollTimer) return;
+  pollTimer = setInterval(pollOnce, 2800);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) pollOnce(); });
 }
-function toggleTheme() { applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light"); }
+
+/* ── запуск ── */
+
+function initStaticHandlers() {
+  buildProfileChecks();
+  initNodeForm();
+  initClientsEvents();
+  initFilterForm();
+  const newKeysBtn = $("copy-newkeys");
+  if (newKeysBtn) newKeysBtn.addEventListener("click", () => {
+    const pre = $("newkeys");
+    if (pre) copyText(pre.textContent, "Ключи скопированы");
+  });
+  const pass = $("pass");
+  if (pass) pass.addEventListener("keydown", (e) => { if (e.key === "Enter") doLogin($("login-btn")); });
+  window.addEventListener("resize", () => { if (lastSeries) drawRates(lastSeries); });
+}
+
+async function boot() {
+  try {
+    const s = await api("/admin/api/settings");
+    state.authed = true;
+    state.settings = s;
+    showApp();
+    paintNodeMeta(s);
+    fillNodeForm(s);
+    tab(localStorage.getItem("mpx-tab") || "dash");
+    startPolling();
+  } catch (e) {
+    setText($("err"), "");
+  }
+}
+
 applyTheme(localStorage.getItem("mpx-theme") || "dark");
-setInterval(() => {
-  if (!document.getElementById("app").classList.contains("hidden")) refresh().catch(() => {});
-}, 1000);
-if (location.hash==="#in") login.classList.add("hidden");
+initStaticHandlers();
+boot();
+if (location.hash === "#in") $("login").classList.add("hidden");
 </script>
 </body>
 </html>

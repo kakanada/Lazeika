@@ -40,6 +40,10 @@
            Сертификат Let's Encrypt на llight3d.ru лежит в
            /etc/letsencrypt/live/llight3d.ru и скопирован в
            ~/myproxy/data/certs. Клиенты идут по IP, TLS-имя — llight3d.ru.
+           Продлить его на этом узле нельзя (DNS смотрит на узел 3): после
+           продления на узле 3 скопировать fullchain.pem/privkey.pem в
+           ~/myproxy/data/certs/server.crt и server.key и перезапустить
+           myproxy.
            В настройках узла «Адрес подключения клиентов» = 85.209.194.33,
            поэтому в ключах слотов есть строка ip=.
            Ключ: C:\Users\Denis\Documents\ssh\85.209.194.33_agent

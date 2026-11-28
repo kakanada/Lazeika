@@ -1943,9 +1943,17 @@ namespace {
 
 // Настройки DNS-резолва через цепочку. Сервер выбран один и тот же для UDP и
 // TCP (1.1.1.1:53): меньше вариантов — проще журнал, и оба пути проверяемы.
+// Суммарный бюджет одного resolveDns — жёсткий: UDP-попытка + TCP-повтор не
+// должны держать поток стека (и TUN-поток) дольше 2 с. Если цепочка встала,
+// приложение быстрее получит SERVFAIL, а сторож выключит режим.
 const char kDnsTarget[] = "1.1.1.1:53";
-constexpr int kDnsUdpTimeoutMs = 1600;
-constexpr int kDnsTcpTimeoutMs = 2400;
+constexpr int kDnsUdpTimeoutMs = 1200;
+constexpr int kDnsTcpTimeoutMs = 700;
+constexpr int kDnsTotalBudgetMs = 2000;
+// После серии неудачных резолвов не тратим полный бюджет на каждый запрос:
+// иначе очередь DNS-пакетов из TUN держит поток минутами.
+constexpr int kDnsQuickBudgetMs = 400;
+constexpr int kDnsQuickAfterFails = 3;
 constexpr int kUdpIdleSecs = 45;       // как у сервера: поток без датаграмм
 constexpr size_t kUdpMaxPayload = 1400;  // предел сервера для одной датаграммы
 
@@ -2045,6 +2053,8 @@ struct TunRunState {
     bool stopping = false;
     QString adapter;
     QString error;
+    QString serviceState;   // «служба: работает» и т. п. для heartbeat
+    uint64_t onSinceMs = 0;  // GetTickCount64 момента включения
     uint64_t pktIn = 0;
     uint64_t pktOut = 0;
 };
@@ -2056,6 +2066,8 @@ struct TunRunView {
     bool stopping = false;
     QString adapter;
     QString error;
+    QString serviceState;
+    uint64_t onSinceMs = 0;
     uint64_t pktIn = 0;
     uint64_t pktOut = 0;
 };
@@ -2068,6 +2080,8 @@ TunRunView tunRunView() {
     v.stopping = g_tunRun.stopping;
     v.adapter = g_tunRun.adapter;
     v.error = g_tunRun.error;
+    v.serviceState = g_tunRun.serviceState;
+    v.onSinceMs = g_tunRun.onSinceMs;
     v.pktIn = g_tunRun.pktIn;
     v.pktOut = g_tunRun.pktOut;
     return v;
@@ -2089,6 +2103,7 @@ void tunStateRunning(const QString& adapter) {
     g_tunRun.stopping = false;
     g_tunRun.adapter = adapter;
     g_tunRun.error.clear();
+    g_tunRun.onSinceMs = GetTickCount64();
 }
 
 void tunStateStopping() {
@@ -2122,6 +2137,121 @@ void tunStateCounters(uint64_t in, uint64_t out) {
     g_tunRun.pktIn = in;
     g_tunRun.pktOut = out;
 }
+
+void tunStateService(const QString& text) {
+    std::lock_guard<std::mutex> g(g_tunRun.mu);
+    g_tunRun.serviceState = text;
+}
+
+// ---- heartbeat и диагностика TUN-потока -----------------------------------
+// TUN-поток застревает в синхронных колбэках стека (openTcp/openUdp/
+// resolveDns): пока идёт колбэк, пакеты из pipe не читаются, а UI не может
+// отличить «нет трафика» от «поток встал». Поэтому поток отмечает прогресс
+// (beat) и текущий колбэк; UI-сторож (checkTunWatchdog) видит застой и гасит
+// режим штатно, не дожидаясь аварийного таймаута службы.
+enum TunCbId {
+    kCbOpenTcp = 0,
+    kCbTcpRead,
+    kCbTcpWrite,
+    kCbTcpClose,
+    kCbOpenUdp,
+    kCbUdpRead,
+    kCbUdpWrite,
+    kCbUdpClose,
+    kCbDns,
+    kCbCount
+};
+
+const char* tunCbName(int id) {
+    static const char* names[kCbCount] = {
+        "openTcp", "tcpRead", "tcpWrite", "tcpClose",
+        "openUdp", "udpRead", "udpWrite", "udpClose", "resolveDns"};
+    return id >= 0 && id < kCbCount ? names[id] : "?";
+}
+
+struct TunDiag {
+    std::atomic<uint64_t> beat{0};      // растёт на каждой итерации и в колбэках
+    std::atomic<uint64_t> beatMs{0};    // GetTickCount64 последнего прогресса
+    std::atomic<int> cbId{-1};          // текущий колбэк или -1
+    std::atomic<uint64_t> cbStartMs{0};
+    std::atomic<uint64_t> cbCalls{0};
+    std::atomic<uint64_t> cbSlow{0};    // вызовов дольше 5 с
+    std::atomic<uint64_t> cbMaxMs{0};
+    std::atomic<uint64_t> cbBy[kCbCount];
+    std::atomic<int> pool{0};           // 1 — живо общее соединение цепочки
+    std::atomic<int> stackTcp{0};
+    std::atomic<int> stackUdp{0};
+    std::atomic<uint64_t> pktIn{0};
+    std::atomic<uint64_t> pktOut{0};
+    TunDiag() {
+        for (auto& n : cbBy) n.store(0);
+    }
+};
+TunDiag g_tun;
+
+void tunBeat() {
+    g_tun.beat.fetch_add(1, std::memory_order_relaxed);
+    g_tun.beatMs.store(GetTickCount64(), std::memory_order_relaxed);
+}
+
+// Отметка «поток вошёл в колбэк / вышел из него». Публикует имя колбэка для
+// сторожа и считает статистику; о вызове дольше 5 с пишет аварийный лог.
+struct TunCbScope {
+    int id_;
+    uint64_t t0_;
+    explicit TunCbScope(int id) : id_(id), t0_(GetTickCount64()) {
+        g_tun.cbId.store(id);
+        g_tun.cbStartMs.store(t0_);
+        g_tun.cbCalls.fetch_add(1, std::memory_order_relaxed);
+        g_tun.cbBy[id].fetch_add(1, std::memory_order_relaxed);
+    }
+    ~TunCbScope() {
+        uint64_t dt = GetTickCount64() - t0_;
+        uint64_t prev = g_tun.cbMaxMs.load(std::memory_order_relaxed);
+        while (dt > prev &&
+               !g_tun.cbMaxMs.compare_exchange_weak(prev, dt, std::memory_order_relaxed)) {
+        }
+        g_tun.cbId.store(-1);
+        if (dt >= 5000) {
+            g_tun.cbSlow.fetch_add(1, std::memory_order_relaxed);
+            logm(QString("TUN: колбэк %1 занял %2 мс — цепочка отвечает слишком "
+                         "медленно.")
+                     .arg(QString::fromUtf8(tunCbName(id_)))
+                     .arg(dt));
+        }
+        tunBeat();
+    }
+};
+
+// Поток TUN-режима: нужен, чтобы сторож мог отменить его блокирующий
+// ReadFile/WriteFile на pipe (CancelSynchronousIo).
+std::atomic<HANDLE> g_tunThreadHandle{nullptr};
+
+void tunCancelThreadIo() {
+    HANDLE h = g_tunThreadHandle.load();
+    if (h) CancelSynchronousIo(h);
+}
+
+// Аварийное восстановление сети (UAC). Вызывается только когда штатный STOP
+// не подтвердился; из TUN-потока и из UI-сторожа.
+void tunEmergencyRestore() {
+    lazeyka_tun::Status st;
+    if (!lazeyka_tun::QueryStatus(&st)) return;
+    if (!st.dirty && !st.tunnel_active) return;
+    logm("TUN: сеть могла остаться изменённой, запускаю аварийное восстановление (UAC).");
+    std::wstring err;
+    int rc = runHelperElevated({"--restore"}, &err);
+    if (rc == 0) logm("TUN: аварийное восстановление сети выполнено.");
+    else logm("TUN: аварийное восстановление не выполнено: " +
+              QString::fromStdWString(err.empty() ? L"неизвестная ошибка" : err));
+}
+
+// Текстовка ошибки, если режим погасил сторож по зависанию: TUN-поток
+// обязан показать её вместо «выключено», иначе пользователь не поймёт, что
+// сеть вернули принудительно.
+const char kTunWatchdogError[] =
+    "TUN-поток завис: сеть возвращена аварийно. Проверьте журнал и повторите включение.";
+std::atomic<bool> g_tunForcedError{false};
 
 // Системный прокси снят на время TUN — вернуть его после выключения.
 bool g_tunProxyRemoved = false;
@@ -2186,9 +2316,17 @@ bool tunPickChain(TunChainRef* out) {
     return false;
 }
 
-// Подсказки для Client::start: службе нужны IPv4 всех звеньев (постоянные /32
-// маршруты через физический шлюз). IP может быть уже известен (connect_ip или
-// live_ip), иначе домен резолвится в фоновом потоке до включения TUN.
+// Подсказки для Client::start: службе нужны постоянные /32-маршруты мимо TUN
+// до IPv4 ВСЕХ узлов, которые могут оказаться первым звеном цепочки, а не
+// только до текущего. Ротация/переобъявление переключают цепочку на другой
+// сервер; если его IP не получил /32-обход, его TCP уходит в TUN (петля),
+// цепочка умирает, и ПК остаётся без сети.
+//
+// Поэтому перечисляем все серверы из конфига (connect_ip), живые адреса
+// звеньев (live_ip) и варианты выбора звеньев (choices), а домены без
+// известного IP резолвим до включения TUN, пока системный DNS жив.
+// Нераспознанные домены пропускаются с предупреждением в журнал: блокировать
+// включение из-за одного недоступного имени нельзя.
 struct TunServerHint {
     QString connect_ip;
     QString domain;
@@ -2209,56 +2347,124 @@ bool tunChainHints(std::vector<TunServerHint>* out, QString* why) {
         *why = "Сначала нажмите «Подключить»: TUN-режим работает через цепочку.";
         return false;
     }
-    std::vector<const ChainCfg*> order;
+    bool ready = false;
     for (const auto& c : chains)
-        if (c.fallback && tunChainReady(c)) order.push_back(&c);
-    for (const auto& c : chains)
-        if (!c.fallback && tunChainReady(c)) order.push_back(&c);
-    for (const ChainCfg* pick : order) {
-        out->clear();
-        for (const auto& hop : pick->hops) {
-            const ServerInfo* srv = nullptr;
-            for (const auto& s : servers)
-                if (s.id == hop.server_id && (hop.slot.isEmpty() || s.slot == hop.slot)) { srv = &s; break; }
-            if (!srv) continue;
-            TunServerHint h;
-            h.connect_ip = srv->connect_ip.trimmed();
-            h.domain = hop.domain;
-            if (h.domain.isEmpty() && !srv->domains.isEmpty()) h.domain = srv->domains.first();
-            h.live_ip = hop.live_ip;
-            if (h.connect_ip.isEmpty() && h.domain.isEmpty() && h.live_ip.isEmpty()) continue;
-            out->push_back(h);
-        }
-        if (!out->empty()) return true;
+        if (tunChainReady(c)) { ready = true; break; }
+    if (!ready) {
+        *why = chains.empty()
+                   ? QString("Цепочки нет. Сначала нажмите «Подключить» и дождитесь статуса «Цепочка готова».")
+                   : QString("Цепочка ещё не готова. Дождитесь статуса «Цепочка готова» и повторите.");
+        return false;
     }
-    *why = order.empty() ? QString("Цепочка ещё не готова. Дождитесь статуса «Цепочка готова» и повторите.")
-                         : QString("В цепочке нет серверов с известным адресом.");
-    return false;
+    auto serverFor = [&](const QString& id, const QString& slot) -> const ServerInfo* {
+        for (const auto& s : servers)
+            if (s.id == id && (slot.isEmpty() || s.slot == slot)) return &s;
+        return nullptr;
+    };
+    auto add = [&](const QString& connectIp, const QString& domain, const QString& liveIp) {
+        TunServerHint h;
+        h.connect_ip = connectIp.trimmed();
+        h.domain = domain.trimmed();
+        h.live_ip = liveIp.trimmed();
+        if (h.connect_ip.isEmpty() && h.domain.isEmpty() && h.live_ip.isEmpty()) return;
+        for (const auto& have : *out)
+            if (have.connect_ip == h.connect_ip && have.domain == h.domain &&
+                have.live_ip == h.live_ip)
+                return;
+        out->push_back(h);
+    };
+    // 1. Все серверы конфига. Если задан connect_ip, домены не нужны: TCP идёт
+    //    именно на этот адрес. Иначе резолвим домены.
+    for (const auto& s : servers) {
+        if (!s.connect_ip.trimmed().isEmpty()) {
+            add(s.connect_ip, QString(), QString());
+            continue;
+        }
+        for (const QString& d : s.domains) add(QString(), d, QString());
+    }
+    // 2. Звенья и варианты выбора всех включённых цепочек, включая те, на
+    //    которые цепочка переключится при следующей ротации.
+    for (const auto& c : chains) {
+        if (!c.enabled) continue;
+        for (const auto& h : c.hops) {
+            const ServerInfo* srv = serverFor(h.server_id, h.slot);
+            QString domain = h.domain;
+            if (domain.isEmpty() && srv && !srv->domains.isEmpty())
+                domain = srv->domains.first();
+            if (srv && !srv->connect_ip.trimmed().isEmpty())
+                add(srv->connect_ip, QString(), h.live_ip);
+            else
+                add(QString(), domain, h.live_ip);
+            for (const auto& ch : h.choices) {
+                if (ch.server_id == h.server_id && ch.domain == h.domain) continue;
+                if (ch.server_id.isEmpty() && ch.domain.isEmpty()) continue;
+                const ServerInfo* cs = serverFor(ch.server_id, ch.slot);
+                QString cd = ch.domain;
+                if (cd.isEmpty() && cs && !cs->domains.isEmpty())
+                    cd = cs->domains.first();
+                if (cs && !cs->connect_ip.trimmed().isEmpty())
+                    add(cs->connect_ip, QString(), QString());
+                else
+                    add(QString(), cd, QString());
+            }
+        }
+    }
+    if (out->empty()) {
+        *why = "В конфиге нет серверов с известным адресом или доменом.";
+        return false;
+    }
+    return true;
 }
 
 bool tunResolveHints(const std::vector<TunServerHint>& hints,
                      std::vector<std::wstring>* ips, QString* why) {
+    int skipped = 0;
+    auto addIp = [&](const QString& ip) {
+        QHostAddress check(ip);
+        if (check.protocol() != QAbstractSocket::IPv4Protocol) return;
+        std::wstring w = ip.toStdWString();
+        if (std::find(ips->begin(), ips->end(), w) == ips->end()) ips->push_back(w);
+    };
     for (const auto& h : hints) {
+        if (ips->size() >= lazeyka_tun::kMaxServerIps) break;
         QString ip = h.connect_ip.trimmed();
         if (ip.isEmpty()) ip = h.live_ip.trimmed();
         QHostAddress a(ip);
         if (ip.isEmpty() || a.protocol() != QAbstractSocket::IPv4Protocol) {
             ip.clear();
+            // Домен может отдавать несколько A-записей (CDN/балансировщик):
+            // обход нужен для всех, иначе часть подключений уйдёт в туннель.
             if (!h.domain.isEmpty()) {
                 QHostInfo info = QHostInfo::fromName(h.domain);
-                for (const QHostAddress& x : info.addresses())
-                    if (x.protocol() == QAbstractSocket::IPv4Protocol) { ip = x.toString(); break; }
+                bool got4 = false;
+                for (const QHostAddress& x : info.addresses()) {
+                    if (x.protocol() != QAbstractSocket::IPv4Protocol) continue;
+                    addIp(x.toString());
+                    got4 = true;
+                    if (ips->size() >= lazeyka_tun::kMaxServerIps) break;
+                }
+                if (got4 || ips->size() >= lazeyka_tun::kMaxServerIps) continue;
             }
+            // Один нераспознанный узел не должен блокировать включение TUN:
+            // без /32 его трафик просто пойдёт в туннель, а не мимо.
+            ++skipped;
+            QString label = !h.domain.isEmpty() ? h.domain
+                          : !h.connect_ip.isEmpty() ? h.connect_ip : h.live_ip;
+            logm(QString("TUN: не удалось определить IPv4 для «%1» — пропускаю "
+                         "(обход туннеля для этого узла не добавлен).")
+                     .arg(label));
+            continue;
         }
-        QHostAddress check(ip);
-        if (check.protocol() != QAbstractSocket::IPv4Protocol) continue;
-        std::wstring w = ip.toStdWString();
-        if (std::find(ips->begin(), ips->end(), w) == ips->end()) ips->push_back(w);
-        if (ips->size() >= lazeyka_tun::kMaxServerIps) break;
+        addIp(ip);
     }
     if (ips->empty()) {
         *why = "не удалось определить IPv4-адреса серверов цепочки";
         return false;
+    }
+    if (skipped > 0) {
+        logm(QString("TUN: %1 адрес(ов) серверов не удалось определить — "
+                     "они не попадут в обход туннеля.")
+                 .arg(skipped));
     }
     return true;
 }
@@ -2440,8 +2646,12 @@ public:
     void setRef(const TunChainRef& ref) { ref_ = ref; }
 
     bool openTcp(const std::string& host, uint16_t port, lazeyka_tun::TcpFlow*& out) override {
+        TunCbScope scope(kCbOpenTcp);
         out = nullptr;
-        if (!usable()) { noteFail(); return false; }
+        // Без живого общего соединения не открываем поток и не ждём пул:
+        // раньше каждый SYN мог вставать на секунды, а стек (и TUN-поток)
+        // всё это время стоял.
+        if (!ref_.ok || !ref_.pool || !usable()) { noteFail(); return false; }
         auto* f = new (std::nothrow) TunTcpFlow();
         if (!f) return false;
         f->pool = ref_.pool;
@@ -2469,6 +2679,7 @@ public:
     }
 
     int tcpRead(lazeyka_tun::TcpFlow* flow, uint8_t* buf, int cap) override {
+        TunCbScope scope(kCbTcpRead);
         auto* f = static_cast<TunTcpFlow*>(flow);
         if (!f || !buf || cap <= 0) return -1;
         int st = pumpTcp(*f);
@@ -2483,6 +2694,7 @@ public:
     }
 
     bool tcpWrite(lazeyka_tun::TcpFlow* flow, const uint8_t* data, int len) override {
+        TunCbScope scope(kCbTcpWrite);
         auto* f = static_cast<TunTcpFlow*>(flow);
         if (!f || !data || len <= 0) return false;
         size_t off = 0;
@@ -2499,6 +2711,7 @@ public:
     }
 
     void tcpClose(lazeyka_tun::TcpFlow* flow) override {
+        TunCbScope scope(kCbTcpClose);
         auto* f = static_cast<TunTcpFlow*>(flow);
         if (!f) return;
         eraseLive(tcpLive_, f);
@@ -2506,10 +2719,15 @@ public:
     }
 
     bool openUdp(const std::string& host, uint16_t port, lazeyka_tun::UdpFlow*& out) override {
+        TunCbScope scope(kCbOpenUdp);
         out = nullptr;
         // Старый узел не умеет UDP-релей: датаграммы не открываем, приложение
         // получит поведение «UDP не проходит» (DNS при этом идёт TCP-путём).
-        if (!usable() || !ref_.udp_ok) { noteFail(); return false; }
+        // Как и для TCP, без живого пула отвечаем сразу, не ожидая.
+        if (!ref_.ok || !ref_.pool || !ref_.udp_ok || !usable()) {
+            noteFail();
+            return false;
+        }
         auto* f = new (std::nothrow) TunUdpFlow();
         if (!f) return false;
         f->pool = ref_.pool;
@@ -2537,6 +2755,7 @@ public:
     }
 
     int udpRead(lazeyka_tun::UdpFlow* flow, uint8_t* buf, int cap) override {
+        TunCbScope scope(kCbUdpRead);
         auto* f = static_cast<TunUdpFlow*>(flow);
         if (!f || !buf || cap <= 0) return -1;
         if (!f->failed && !f->eof && f->datagrams.empty() &&
@@ -2558,6 +2777,7 @@ public:
     }
 
     bool udpWrite(lazeyka_tun::UdpFlow* flow, const uint8_t* data, int len) override {
+        TunCbScope scope(kCbUdpWrite);
         auto* f = static_cast<TunUdpFlow*>(flow);
         if (!f || !data || len <= 0) return false;
         if ((size_t)len > kUdpMaxPayload) return false;  // предел сервера
@@ -2569,6 +2789,7 @@ public:
     }
 
     void udpClose(lazeyka_tun::UdpFlow* flow) override {
+        TunCbScope scope(kCbUdpClose);
         auto* f = static_cast<TunUdpFlow*>(flow);
         if (!f) return;
         eraseLive(udpLive_, f);
@@ -2576,29 +2797,50 @@ public:
     }
 
     int resolveDns(const uint8_t* query, int len, uint8_t* answer, int cap) override {
+        TunCbScope scope(kCbDns);
         if (!query || len < 12 || !answer || cap <= 0) return 0;
         TunChainRef ref = ref_;
-        if (!ref.ok || !ref.pool || ref.session.size() != 32) return 0;
+        // Нет живого пула — сразу SERVFAIL, без единого ожидания.
+        if (!ref.ok || !ref.pool || !usable() || ref.session.size() != 32) return 0;
+        const auto started = tunNow();
+        auto elapsedMs = [&] {
+            return (int)std::chrono::duration_cast<std::chrono::milliseconds>(
+                       tunNow() - started)
+                .count();
+        };
+        auto remainMs = [&] { return kDnsTotalBudgetMs - elapsedMs(); };
+        // Предохранитель после серии неудач: не тратим 2 с на каждый запрос,
+        // иначе очередь DNS-пакетов держит TUN-поток десятками секунд.
+        const bool quick = dnsFails_ >= kDnsQuickAfterFails;
         mpx::Bytes resp;
         bool truncated = false;
         bool got = false;
-        if (ref.udp_ok) got = dnsOverUdp(ref, query, len, &resp, &truncated, kDnsUdpTimeoutMs);
+        if (ref.udp_ok && remainMs() > 0) {
+            int udpMs = std::min(quick ? kDnsQuickBudgetMs : kDnsUdpTimeoutMs, remainMs());
+            if (udpMs > 0)
+                got = dnsOverUdp(ref, query, len, &resp, &truncated, udpMs);
+        }
         // Обрезанный/пустой UDP-ответ повторяем TCP-путём: там DNS без лимита
-        // датаграммы. Суммарный бюджет — около 4 секунд на запрос.
-        if (!got || truncated || resp.size() < 12) {
+        // датаграммы. Остаток строгого бюджета (всего ≤2 с) — на TCP.
+        if ((!got || truncated || resp.size() < 12) && remainMs() > 50) {
+            int tcpMs = std::min(quick ? kDnsQuickBudgetMs : kDnsTcpTimeoutMs, remainMs());
             mpx::Bytes tcp;
-            if (dnsOverTcp(ref, query, len, &tcp, kDnsTcpTimeoutMs) && !tcp.empty()) {
+            if (tcpMs > 0 && dnsOverTcp(ref, query, len, &tcp, tcpMs) && !tcp.empty()) {
                 resp = std::move(tcp);
                 got = true;
             }
         }
         if (!got || resp.size() < 12) {
+            ++dnsFails_;
             if (tunNow() - lastDnsLog_ > std::chrono::seconds(30)) {
                 lastDnsLog_ = tunNow();
-                logm("TUN: DNS-запрос через цепочку не удался, приложение получит SERVFAIL.");
+                logm(QString("TUN: DNS-запрос через цепочку не удался за %1 мс, "
+                             "приложение получит SERVFAIL.")
+                         .arg(elapsedMs()));
             }
             return 0;
         }
+        dnsFails_ = 0;
         int n = (int)std::min<size_t>(resp.size(), (size_t)cap);
         std::memcpy(answer, resp.data(), (size_t)n);
         return n;
@@ -2681,24 +2923,50 @@ private:
     TunChainRef ref_;
     std::vector<TunTcpFlow*> tcpLive_;
     std::vector<TunUdpFlow*> udpLive_;
+    int dnsFails_ = 0;  // подряд неудачных resolveDns — для «быстрого» бюджета
     std::chrono::steady_clock::time_point lastFailLog_{};
     std::chrono::steady_clock::time_point lastDnsLog_{};
 };
 
 // ---- фоновый поток TUN ----------------------------------------------------
+// Сколько секунд TUN-режим может работать без общего соединения цепочки,
+// прежде чем режим выключится и вернёт сеть. Раньше было 30 с: при сломанной
+// ротации ПК оставался без сети непозволительно долго, а аварийный откат
+// службы успевал сработать только к концу этого срока. 10 с хватает на
+// штатное переобъявление (первая повторная попытка — через 1–5 с).
+constexpr int kTunNoPoolGraceSecs = 10;
+
 class TunThread : public QThread {
 public:
     explicit TunThread(std::vector<TunServerHint> hints) : hints_(std::move(hints)) {}
     void requestStop() { stopFlag_.store(true); }
 
     void run() override {
+        // HANDLE потока — UI-сторожу: если поток висит в ReadFile/WriteFile на
+        // pipe службы, CancelSynchronousIo разблокирует его, и режим можно
+        // выключить штатно, не поднимая UAC.
+        struct HandleGuard {
+            HANDLE h = nullptr;
+            ~HandleGuard() {
+                if (h) CloseHandle(h);
+                g_tunThreadHandle.store(nullptr);
+            }
+        } guard;
+        guard.h = OpenThread(THREAD_TERMINATE, FALSE, GetCurrentThreadId());
+        g_tunThreadHandle.store(guard.h);
+        g_tunForcedError.store(false);
+        tunBeat();
         QString why;
         std::vector<std::wstring> ips;
         if (!tunResolveHints(hints_, &ips, &why)) {
             tunStateError("не удалось определить IP серверов: " + why);
             return;
         }
-        logm(QString("TUN: службе передаю %1 IPv4-адрес(ов) серверов.").arg(ips.size()));
+        QStringList ipText;
+        for (const auto& w : ips) ipText << QString::fromStdWString(w);
+        logm(QString("TUN: службе передаю %1 IPv4-адрес(ов) серверов: %2")
+                 .arg(ips.size())
+                 .arg(ipText.join(", ")));
 
         lazeyka_tun::Client cli;
         if (!cli.connect(5000)) {
@@ -2729,11 +2997,12 @@ public:
             std::wstring serr;
             bool stopOk = cli.stop(&serr, 15000);
             cli.close();
-            if (!stopOk) tunInsuranceRestore();
+            if (!stopOk) tunEmergencyRestore();
             tunStateError("не удалось поднять встроенный TCP/IP-стек (lwIP)");
             return;
         }
         logm("TUN: стек запущен (MTU " + QString::number((int)lazeyka_tun::kTunMtu) + ").");
+        tunBeat();
 
         std::vector<uint8_t> pkt;
         std::vector<uint8_t> outbuf((size_t)lazeyka_tun::kTunMtu + 256);
@@ -2743,9 +3012,16 @@ public:
         auto lastRefresh = std::chrono::steady_clock::time_point{};
         auto lastStats = std::chrono::steady_clock::time_point{};
         bool hadPool = false;
+        bool havePool = false;
         auto noPoolSince = std::chrono::steady_clock::time_point{};
+        const auto runStart = tunNow();
+        auto lastBeatLog = runStart;
+        bool lastPoolLogged = false;
+        QString lastSvcLogged;
+        uint64_t lastSlowLogged = 0;
 
         while (!stopFlag_.load()) {
+            tunBeat();
             auto now = tunNow();
             // Раз в секунду пересматриваем цепочку: объявление могло поднять
             // новый пул или, наоборот, потерять старый.
@@ -2754,24 +3030,83 @@ public:
                 lastRefresh = now;
                 TunChainRef ref;
                 bool ok = tunPickChain(&ref);
+                havePool = ok;
+                g_tun.pool.store(ok ? 1 : 0, std::memory_order_relaxed);
                 cb.setRef(ok ? ref : TunChainRef{});
                 if (ok) {
                     hadPool = true;
                     noPoolSince = {};
-                } else if (hadPool && noPoolSince.time_since_epoch().count() == 0) {
+                } else if (noPoolSince.time_since_epoch().count() == 0) {
+                    // Считаем «нет пула» и на старте: если за отведённый срок
+                    // ни одно общее соединение не поднялось, держать TUN, пока
+                    // у ПК нет маршрута наружу, нельзя.
                     noPoolSince = now;
                 }
-                // Цепочка была и пропала надолго: оставлять весь ПК без сети
-                // нельзя — гасим режим, служба вернёт маршруты и DNS.
-                if (hadPool && !ok && noPoolSince.time_since_epoch().count() != 0 &&
-                    now - noPoolSince > std::chrono::seconds(30)) {
-                    lostReason = "цепочка перестала работать (общее соединение потеряно)";
+                // Пул пропал дольше отведённого срока — гасим режим, служба
+                // вернёт маршруты и DNS, а в интерфейсе будет понятная ошибка.
+                if (!ok && noPoolSince.time_since_epoch().count() != 0 &&
+                    now - noPoolSince > std::chrono::seconds(kTunNoPoolGraceSecs)) {
+                    lostReason = hadPool
+                        ? QString("цепочка перестала работать: общее соединение "
+                                  "потеряно дольше %1 с")
+                              .arg(kTunNoPoolGraceSecs)
+                        : QString("после включения TUN ни одно общее соединение "
+                                  "цепочки не поднялось за %1 с")
+                              .arg(kTunNoPoolGraceSecs);
+                    logm("TUN: " + lostReason + " — выключаю режим, сеть возвращается.");
                     break;
                 }
             }
+            // Heartbeat и счётчики пакетов. Пока идёт цикл, beat обновляется
+            // (см. TunDiag); если TUN-поток уйдёт в колбэк и встанет, beat
+            // замрёт, и UI-сторож выключит режим. В журнал пишем не чаще раза
+            // в 2 с и только первые 30 с либо при изменении состояния.
+            g_tun.pktIn.store(packetsIn, std::memory_order_relaxed);
+            g_tun.pktOut.store(packetsOut, std::memory_order_relaxed);
+            const double runSecs = std::chrono::duration<double>(now - runStart).count();
+            const uint64_t cbSlow = g_tun.cbSlow.load(std::memory_order_relaxed);
+            bool needLog = false;
+            QString svc;
+            if (now - lastBeatLog >= std::chrono::seconds(2)) {
+                svc = tunRunView().serviceState;
+                if (runSecs <= 30.0) {
+                    needLog = true;
+                } else {
+                    if (havePool != lastPoolLogged || svc != lastSvcLogged ||
+                        cbSlow != lastSlowLogged)
+                        needLog = true;
+                    else if (now - lastBeatLog >= std::chrono::seconds(60))
+                        needLog = true;
+                }
+            }
+            if (needLog) {
+                lazeyka_tun::Stack::Stats ss = stack.stats();
+                g_tun.stackTcp.store((int)ss.tcp_flows, std::memory_order_relaxed);
+                g_tun.stackUdp.store((int)ss.udp_flows, std::memory_order_relaxed);
+                logm(QString("TUN: heartbeat %1 с: пакетов из TUN %2, в TUN %3, "
+                             "цепочка %4, TCP %5, UDP %6, служба %7, колбэков %8 "
+                             "(медленных %9).")
+                         .arg((int)runSecs)
+                         .arg(packetsIn)
+                         .arg(packetsOut)
+                         .arg(havePool ? "да" : "нет")
+                         .arg(ss.tcp_flows)
+                         .arg(ss.udp_flows)
+                         .arg(svc.isEmpty() ? QString("неизвестно") : svc)
+                         .arg(g_tun.cbCalls.load(std::memory_order_relaxed))
+                         .arg(cbSlow));
+                lastBeatLog = now;
+                lastPoolLogged = havePool;
+                lastSvcLogged = svc;
+                lastSlowLogged = cbSlow;
+            }
             // Вход из TUN: разбираем всё, что уже есть в пайпе. Первый вызов
-            // ждёт 2 мс, чтобы не крутить цикл вхолостую.
+            // ждёт 2 мс, чтобы не крутить цикл вхолостую. Батч ограничен и по
+            // времени: один медленный колбэк не должен надолго задерживать
+            // heartbeat и обработку остановки.
+            const auto batchStart = tunNow();
             for (int i = 0; i < 256 && !stopFlag_.load(); ++i) {
+                if (tunNow() - batchStart > std::chrono::milliseconds(50)) break;
                 if (!cli.receive_packet(&pkt, i == 0 ? 2 : 1)) break;
                 if (pkt.size() >= 20) {
                     stack.input(pkt.data(), (int)pkt.size());
@@ -2780,6 +3115,7 @@ public:
             }
             // Выход в TUN: забираем готовые пакеты стека и шлём в службу.
             for (int i = 0; i < 256 && !stopFlag_.load(); ++i) {
+                if (i > 0 && tunNow() - batchStart > std::chrono::milliseconds(50)) break;
                 int n = stack.output(outbuf.data(), (int)outbuf.size(), 0);
                 if (n <= 0) break;
                 if (!cli.send_packet(outbuf.data(), (size_t)n)) {
@@ -2811,14 +3147,17 @@ public:
 
         // Остановка: сначала стек (закроет потоки цепочки), потом служба
         // (вернёт маршруты/DNS). Штатное выключение и обрыв идут одним путём.
+        g_tun.pool.store(0, std::memory_order_relaxed);
         cb.setRef(TunChainRef{});
         stack.shutdown();
         std::wstring serr;
         bool stopOk = cli.stop(&serr, 15000);
         cli.close();
         tunStateCounters(packetsIn, packetsOut);
+        g_tun.pktIn.store(packetsIn, std::memory_order_relaxed);
+        g_tun.pktOut.store(packetsOut, std::memory_order_relaxed);
         if (!stopOk) {
-            tunInsuranceRestore();
+            tunEmergencyRestore();
             tunStateError(lostReason.isEmpty()
                               ? "служба не подтвердила остановку: " +
                                     QString::fromStdWString(serr)
@@ -2831,28 +3170,23 @@ public:
                 logm("TUN: служба вернула сеть, состояние — " + QString::fromStdWString(st.service_state_text) + ".");
         }
         if (stopFlag_.load()) {
-            tunStateOff();
-            logm("TUN-режим выключен, сеть возвращена службой.");
+            if (g_tunForcedError.load()) {
+                // Сторож погасил режим по зависанию: пусть в карточке останется
+                // понятная ошибка, а не «выключено» — пользователь должен
+                // знать, что сеть вернули принудительно.
+                tunStateError(kTunWatchdogError);
+            } else {
+                tunStateOff();
+                logm("TUN-режим выключен, сеть возвращена службой.");
+            }
+        } else if (g_tunForcedError.load()) {
+            tunStateError(kTunWatchdogError);
         } else {
             tunStateError(lostReason.isEmpty() ? QString("связь со службой потеряна") : lostReason);
         }
     }
 
 private:
-    // Страховка: если служба не подтвердила STOP, смотрим «грязный флаг» и
-    // просим помощник аварийно вернуть сеть (UAC). Это редкий путь.
-    static void tunInsuranceRestore() {
-        lazeyka_tun::Status st;
-        if (!lazeyka_tun::QueryStatus(&st)) return;
-        if (!st.dirty && !st.tunnel_active) return;
-        logm("TUN: сеть могла остаться изменённой, запускаю аварийное восстановление (UAC).");
-        std::wstring err;
-        int rc = runHelperElevated({"--restore"}, &err);
-        if (rc == 0) logm("TUN: аварийное восстановление сети выполнено.");
-        else logm("TUN: аварийное восстановление не выполнено: " +
-                  QString::fromStdWString(err.empty() ? L"неизвестная ошибка" : err));
-    }
-
     std::vector<TunServerHint> hints_;
     std::atomic<bool> stopFlag_{false};
 };
@@ -2883,8 +3217,13 @@ void tunStopSync(int timeoutMs) {
     if (!th) return;
     tunStateStopping();
     th->requestStop();
-    if (!th->wait(timeoutMs))
-        logm("TUN: поток не завершился за отведённое время.");
+    // Поток может стоять в блокирующем WriteFile на pipe службы — отменяем,
+    // иначе ожидание завершения съест весь таймаут.
+    tunCancelThreadIo();
+    if (!th->wait(timeoutMs)) {
+        tunCancelThreadIo();
+        if (!th->wait(3000)) logm("TUN: поток не завершился за отведённое время.");
+    }
     if (g_tunThread == th) g_tunThread = nullptr;
 }
 
@@ -5745,6 +6084,69 @@ public:
     }
 
     // ---- TUN-режим: карточка на главной ----------------------------------
+    // Сторож TUN-потока (вызывается из timerEvent ~4 раза в секунду).
+    // Если режим включён, а heartbeat не растёт >10 с — поток встал в
+    // синхронном колбэке или на блокирующем pipe-I/O. Сначала пытаемся
+    // выключить штатно (STOP по pipe, без UAC) и отменяем блокирующий
+    // ReadFile/WriteFile. Если за 10 с поток не завершился — только тогда
+    // аварийный --restore с UAC. Раньше такой путь ждал минуту.
+    void checkTunWatchdog() {
+        TunRunView run = tunRunView();
+        const bool active = run.on || run.starting || run.stopping;
+        if (!active) {
+            tunWatchActive_ = false;
+            tunEmergencyStarted_ = false;
+            tunWatchCbLogged_ = false;
+            return;
+        }
+        const uint64_t beatMs = g_tun.beatMs.load(std::memory_order_relaxed);
+        if (beatMs == 0) return;
+        const uint64_t now = GetTickCount64();
+        // Колбэк дольше 5 с: пишем аварийный лог один раз, с именем колбэка.
+        const int cb = g_tun.cbId.load(std::memory_order_relaxed);
+        if (!tunWatchCbLogged_ && cb >= 0) {
+            const uint64_t cbStart = g_tun.cbStartMs.load(std::memory_order_relaxed);
+            if (cbStart && now - cbStart > 5000) {
+                tunWatchCbLogged_ = true;
+                logm(QString("TUN: колбэк %1 занят дольше 5 с (%2 с) — цепочка "
+                             "отвечает слишком медленно.")
+                         .arg(QString::fromUtf8(tunCbName(cb)))
+                         .arg((now - cbStart) / 1000.0, 0, 'f', 1));
+            }
+        }
+        const uint64_t age = now - beatMs;
+        if (!tunWatchActive_) {
+            if (age < 10000) return;
+            tunWatchActive_ = true;
+            tunWatchSince_ = std::chrono::steady_clock::now();
+            logm(QString("TUN: нет прогресса %1 с (колбэк: %2) — штатно выключаю "
+                         "режим без UAC.")
+                     .arg(age / 1000)
+                     .arg(cb >= 0 ? QString::fromUtf8(tunCbName(cb)) : QString("нет")));
+            tunCancelThreadIo();
+            tunStopAsync();
+            return;
+        }
+        // STOP уже запрошен. Ждём подтверждения (поток завершился и состояние
+        // режима сброшено) не дольше 10 с.
+        bool threadDone = (g_tunThread == nullptr || !g_tunThread->isRunning());
+        if (threadDone && !tunRunView().on && !tunRunView().stopping) {
+            logm("TUN: штатное выключение после зависания подтверждено, аварийный UAC не нужен.");
+            tunWatchActive_ = false;
+            return;
+        }
+        if (!tunEmergencyStarted_ &&
+            std::chrono::steady_clock::now() - tunWatchSince_ >= std::chrono::seconds(10)) {
+            tunEmergencyStarted_ = true;
+            g_tunForcedError.store(true);
+            logm("TUN: STOP не подтверждён за 10 с — аварийное восстановление сети (UAC).");
+            tunEmergencyRestore();
+            // Сеть вернули принудительно: обновляем карточку и список серверов,
+            // чтобы интерфейс не остался с устаревшими статусами/пингами.
+            uiAfterTunOff();
+        }
+    }
+
     void refreshTunUi(bool force) {
         if (!tunState || !tunToggle) return;
         lazeyka_tun::Status st;
@@ -5754,8 +6156,18 @@ public:
         bool dirty = valid && st.dirty;
         bool running = valid && st.running;
         bool busy = run.starting || run.stopping;
+        if (valid) tunStateService(QString::fromStdWString(st.service_state_text));
+        // Карточка должна говорить правду службы, а не только память клиента.
+        // Если поток TUN считает режим включённым, а служба уже выключила
+        // туннель (или откатила сеть), показываем ошибку, а не «Включён».
+        // Первые 8 с после включения не судим: QueryStatus кешируется на 4 с и
+        // файл состояния мог ещё не обновиться.
+        bool svcActive = valid && st.tunnel_active;
+        bool onConfirmed = run.on &&
+                           (svcActive || !valid ||
+                            (run.onSinceMs != 0 && GetTickCount64() - run.onSinceMs < 8000));
         QString text, hint;
-        if (run.on) {
+        if (run.on && onConfirmed) {
             text = "Включён";
             hint = run.adapter.isEmpty()
                        ? QString("Весь трафик ПК идёт через цепочку.")
@@ -5766,6 +6178,12 @@ public:
         } else if (run.stopping) {
             text = "Выключается…";
             hint = "Сеть возвращается в обычное состояние.";
+        } else if (run.on && !onConfirmed) {
+            text = "Ошибка";
+            hint = dirty ? QString("Служба сообщает, что TUN-режим выключен, сеть "
+                                   "нужно восстановить.")
+                         : QString("Служба сообщает, что TUN-режим уже выключен: "
+                                   "маршруты и DNS возвращены. Включите режим заново.");
         } else if (!run.error.isEmpty()) {
             text = "Ошибка";
             hint = run.error;
@@ -5793,10 +6211,10 @@ public:
         if (tunToggle->isEnabled() != canToggle) tunToggle->setEnabled(canToggle);
         {
             QSignalBlocker block(tunToggle);
-            tunToggle->setChecked(run.on || run.starting || run.stopping);
+            tunToggle->setChecked((run.on && onConfirmed) || run.starting || run.stopping);
         }
         QString tip = "Весь трафик компьютера пойдёт через выбранную цепочку. При выключении сеть вернётся.";
-        if (run.on && run.pktIn + run.pktOut > 0)
+        if (run.on && onConfirmed && run.pktIn + run.pktOut > 0)
             tip += QString("\nПакетов: из TUN %1, в TUN %2.").arg(run.pktIn).arg(run.pktOut);
         if (!run.error.isEmpty()) tip += "\n" + run.error;
         if (tunCard) tunCard->setToolTip(tip);
@@ -5808,6 +6226,33 @@ public:
         } else if (!tunStopAsync()) {
             refreshTunUi(true);
         }
+    }
+
+    // TUN выключен и сеть возвращена. Пока режим работал (особенно если сеть
+    // «залипла»), таймер мог не обновить список серверов, флаги и пинги —
+    // на экране оставался устаревший рендер. Принудительно перерисовываем.
+    // Подтверждение STOP служба отправляет ещё до откатa маршрутов, поэтому
+    // проверки и сброс DNS-кеша делаем с задержкой: иначе пинги/геолокация
+    // снова получат «нет» и 30-секундный backoff, и флаги опять «пропадут».
+    void uiAfterTunOff() {
+        serversGen++;
+        uiGen++;
+        refreshTunUi(true);
+        QTimer::singleShot(2000, this, [this] {
+            lastProbe = {};
+            lastChainPing = {};
+            chainPingMs.clear();
+            for (auto it = serverLive.begin(); it != serverLive.end(); ++it) {
+                it->ping = -1;
+                it->pinging = false;
+                it->geoNext = {};
+            }
+            // Маршруты вернулись: сбросить DNS-кеш и поставить переобъявление
+            // цепочек в ближайшую очередь.
+#ifdef _WIN32
+            noteNetworkChange();
+#endif
+        });
     }
 
     void onTunInstall() {
@@ -5843,7 +6288,7 @@ public:
         } else {
             logm("TUN: восстановление сети отменено пользователем.");
         }
-        refreshTunUi(true);
+        uiAfterTunOff();
     }
 
     void startTunFlow() {
@@ -5922,10 +6367,18 @@ public:
         auto* th = new TunThread(hints);
         g_tunThread = th;
         tunStateStarting();
+        // Новый сеанс: сбрасываем признаки прошлого зависания, иначе карточка
+        // покажет старую аварийную ошибку, а сторож сработает по чужому beat.
+        g_tunForcedError.store(false);
+        g_tun.beatMs.store(0, std::memory_order_relaxed);
+        g_tun.cbId.store(-1, std::memory_order_relaxed);
+        g_tun.pool.store(0, std::memory_order_relaxed);
         connect(th, &QThread::finished, this, [this, th] {
             if (g_tunThread == th) g_tunThread = nullptr;
             th->deleteLater();
-            refreshTunUi(true);
+            // Режим закончился (штатно или аварийно): сеть уже возвращена
+            // службой, принудительно обновляем серверы/флаги/пинги.
+            uiAfterTunOff();
         }, Qt::QueuedConnection);
         logm("TUN: включаю TUN-режим.");
         th->start();
@@ -7542,6 +7995,9 @@ public:
         }
         // Состояние TUN опрашиваем из своего кеша (QueryStatus — не чаще 4 с);
         // системный прокси возвращаем, когда режим окончательно выключился.
+        // Сторож TUN-потока: ловит зависание в колбэках/pipe-I/O и гасит
+        // режим штатно, не дожидаясь аварийного таймаута службы.
+        checkTunWatchdog();
         refreshTunUi(false);
         tunMaybeRestoreProxy();
         if (shownGen != uiGen) {
@@ -7686,6 +8142,11 @@ public:
     QCheckBox* tunToggle = nullptr;
     QPushButton* tunInstallBtn = nullptr;
     QPushButton* tunRestoreBtn = nullptr;
+    // Сторож TUN-потока (см. checkTunWatchdog).
+    bool tunWatchActive_ = false;
+    bool tunWatchCbLogged_ = false;
+    bool tunEmergencyStarted_ = false;
+    std::chrono::steady_clock::time_point tunWatchSince_{};
     QSystemTrayIcon* tray = nullptr;
     QAction* actPower = nullptr;
     QVBoxLayout* chainLay = nullptr;

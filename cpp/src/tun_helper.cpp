@@ -1,4 +1,4 @@
-﻿// Фундамент TUN-режима Windows-клиента «Лазейки».
+// Фундамент TUN-режима Windows-клиента «Лазейки».
 //
 // Один exe — myproxy-tun.exe — с несколькими режимами:
 //   --install   установка службы (через UAC: ShellExecuteExW + runas),
@@ -1886,8 +1886,13 @@ struct Session {
     HANDLE pipe = nullptr;
     CRITICAL_SECTION write_cs{};
     HANDLE session_stop = nullptr;
+    // Рабочие потоки и их id. Потоки блокируются на синхронных ReadFile/
+    // WriteFile, поэтому при teardown их нужно отменять CancelSynchronousIo
+    // (функция требует HANDLE потока; id — для журнала).
     HANDLE reader_thread = nullptr;
+    DWORD reader_thread_id = 0;
     HANDLE tun_thread = nullptr;
+    DWORD tun_thread_id = 0;
     HANDLE tun_read_event = nullptr;
     WintunApi* api = nullptr;
     WINTUN_ADAPTER_HANDLE tun_adapter = nullptr;
@@ -2096,23 +2101,56 @@ bool StartTunSession(WintunApi* api, const std::vector<uint32_t>& serverIpsBe,
     return true;
 }
 
-void TeardownTunSession(Session* ses) {
-    if (!ses) return;
+// Ограниченное ожидание завершения рабочего потока сессии. Перед первой
+// отменой и после неё повторяем CancelSynchronousIo: поток мог начать новое
+// синхронное ReadFile/WriteFile сразу после прошлой отмены.
+bool WaitSessionThread(HANDLE thread, DWORD ms) {
+    if (!thread) return true;
+    if (WaitForSingleObject(thread, ms) == WAIT_OBJECT_0) return true;
+    CancelSynchronousIo(thread);
+    return WaitForSingleObject(thread, 1500) == WAIT_OBJECT_0;
+}
+
+// Возвращает true, если оба рабочих потока завершились и сессию можно
+// освобождать. false — сессия брошена: вызывающий не должен освобождать
+// Session/WintunApi/pipe, пока живы потоки (иначе use-after-free); служба в
+// этом случае останавливается, а сеть всё равно откатывается.
+bool TeardownTunSession(Session* ses) {
+    if (!ses) return true;
     SetEvent(ses->session_stop);
-    if (ses->pipe) DisconnectNamedPipe(ses->pipe);
+    // Сначала отменяем блокирующие операции и только потом что-либо делаем с
+    // pipe. Раньше первым шёл DisconnectNamedPipe, а он не возвращается, пока
+    // в потоке чтения висит синхронный ReadFile на этом pipe, — teardown
+    // висел до таймаута (в журнале «pipe-сервер не завершился за 60 секунд»),
+    // и до CancelSynchronousIo дело просто не доходило.
+    if (ses->reader_thread) CancelSynchronousIo(ses->reader_thread);
+    if (ses->tun_thread) CancelSynchronousIo(ses->tun_thread);
+    bool readerDone = WaitSessionThread(ses->reader_thread, 2500);
+    bool tunDone = WaitSessionThread(ses->tun_thread, 2500);
+    if (!readerDone) {
+        LogErr(L"pipe: поток чтения пакетов не завершился за 4 с — сессия брошена");
+    }
+    if (!tunDone) {
+        LogErr(L"tun: поток чтения Wintun не завершился за 4 с — сессия брошена");
+    }
+    if (!readerDone || !tunDone) {
+        // Сеть возвращаем в любом случае: маршруты/DNS не должны ждать
+        // зависшие потоки. Потоки и их объекты оставляем живыми до выхода
+        // процесса — освобождать память под ними нельзя.
+        if (ses->backup_written) {
+            std::wstring rerr;
+            if (!RollbackNetwork(ses->backup, &rerr)) {
+                LogErr(L"tun: откат неполный: %ls", rerr.c_str());
+            }
+            ses->backup_written = false;
+        }
+        return false;
+    }
     if (ses->reader_thread) {
-        CancelSynchronousIo(ses->reader_thread);
-        // Ждём без таймаута: Session лежит на стеке pipe-потока, и
-        // отпускать поток с указателем на него нельзя (use-after-free).
-        // Если поток завис, службу завершит SCM, а сеть вернёт следующий
-        // старт по «грязному флагу».
-        WaitForSingleObject(ses->reader_thread, INFINITE);
         CloseHandle(ses->reader_thread);
         ses->reader_thread = nullptr;
     }
     if (ses->tun_thread) {
-        CancelSynchronousIo(ses->tun_thread);
-        WaitForSingleObject(ses->tun_thread, INFINITE);
         CloseHandle(ses->tun_thread);
         ses->tun_thread = nullptr;
     }
@@ -2132,6 +2170,7 @@ void TeardownTunSession(Session* ses) {
         ses->backup_written = false;
     }
     if (ses->tun_read_event) ses->tun_read_event = nullptr;
+    return true;
 }
 
 // ===========================================================================
@@ -2231,6 +2270,10 @@ struct Runtime {
     HANDLE stop_event = nullptr;
     HANDLE pipe_thread = nullptr;
     DWORD pipe_thread_id = 0;
+    // true — сессию не удалось остановить и она брошена: в процессе могут
+    // остаться живые потоки, поэтому при остановке службы нельзя освобождать
+    // общие ресурсы (журнал, критическую секцию) под ними.
+    bool abandoned = false;
     CRITICAL_SECTION cs{};
     bool cs_ready = false;
 };
@@ -2329,56 +2372,75 @@ DWORD WINAPI PipeServerThread(LPVOID /*param*/) {
             CloseHandle(pipe);
             continue;
         }
-        // Запуск TUN и транспорт.
-        Session ses;
-        ses.pipe = pipe;
-        ses.session_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        InitializeCriticalSection(&ses.write_cs);
-        WintunApi api;
+        // Запуск TUN и транспорт. Session и WintunApi — в куче: если teardown
+        // не сможет дождаться рабочих потоков, их нельзя освобождать под
+        // живыми потоками, поэтому такая сессия просто бросается до выхода
+        // процесса (см. TeardownTunSession).
+        Session* ses = new Session;
+        ses->pipe = pipe;
+        ses->session_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        InitializeCriticalSection(&ses->write_cs);
+        WintunApi* api = new WintunApi;
         std::wstring err;
         bool started = false;
-        if (!api.Load(ExeDir(), &err)) {
+        if (!api->Load(ExeDir(), &err)) {
             SendStatusAndFlush(pipe, nullptr, 1, L"wintun: " + err);
             LogErr(L"tun: %ls", err.c_str());
         } else {
-            started = StartTunSession(&api, serverIps, &ses, &err);
+            started = StartTunSession(api, serverIps, ses, &err);
             if (!started) {
                 SendStatusAndFlush(pipe, nullptr, 1, err);
                 LogErr(L"tun: включение не удалось: %ls", err.c_str());
             }
         }
         if (!started) {
-            api.Unload();
-            DeleteCriticalSection(&ses.write_cs);
-            CloseHandle(ses.session_stop);
+            api->Unload();
+            delete api;
+            DeleteCriticalSection(&ses->write_cs);
+            CloseHandle(ses->session_stop);
             DisconnectNamedPipe(pipe);
             CloseHandle(pipe);
+            delete ses;
             continue;
         }
         SendStatusFrame(pipe, nullptr, 0, L"режим включён");
         DWORD clientPid = 0;
         GetNamedPipeClientProcessId(pipe, &clientPid);
-        std::wstring since = ses.backup.created;
-        WriteStateFile(true, ses.adapter_alias, ses.server_ips_text, since,
+        std::wstring since = ses->backup.created;
+        WriteStateFile(true, ses->adapter_alias, ses->server_ips_text, since,
                        clientPid);
-        ses.reader_thread =
-            CreateThread(nullptr, 0, SessionReaderThread, &ses, 0, nullptr);
-        ses.tun_thread =
-            CreateThread(nullptr, 0, SessionTunThread, &ses, 0, nullptr);
-        if (!ses.reader_thread || !ses.tun_thread) {
+        ses->reader_thread = CreateThread(nullptr, 0, SessionReaderThread, ses, 0,
+                                          &ses->reader_thread_id);
+        ses->tun_thread = CreateThread(nullptr, 0, SessionTunThread, ses, 0,
+                                       &ses->tun_thread_id);
+        if (!ses->reader_thread || !ses->tun_thread) {
             LogErr(L"tun: не удалось создать рабочие потоки");
-            SetEvent(ses.session_stop);
+            SetEvent(ses->session_stop);
         }
         // Наблюдение: ждём остановку службы или конца сессии.
-        HANDLE waits[2] = {g_rt.stop_event, ses.session_stop};
+        HANDLE waits[2] = {g_rt.stop_event, ses->session_stop};
         WaitForMultipleObjects(2, waits, FALSE, INFINITE);
         LogInfo(L"tun: выключение режима");
-        TeardownTunSession(&ses);
-        api.Unload();
-        DeleteCriticalSection(&ses.write_cs);
-        CloseHandle(ses.session_stop);
-        DisconnectNamedPipe(pipe);
+        if (!TeardownTunSession(ses)) {
+            // Потоки не удалось остановить. Сеть уже откачена, память и
+            // дескрипторы не трогаем: служба завершится, потоки умрут вместе
+            // с процессом. Дальше pipe-сервер работать не может.
+            LogErr(L"pipe: сессия брошена — останавливаю службу, повторный "
+                   L"запуск восстановит сеть по «грязному» флагу");
+            g_rt.abandoned = true;
+            if (g_rt.stop_event) SetEvent(g_rt.stop_event);
+            break;
+        }
+        api->Unload();
+        delete api;
+        DeleteCriticalSection(&ses->write_cs);
+        CloseHandle(ses->session_stop);
+        // При остановке службы не зовём DisconnectNamedPipe: если клиент
+        // завис в WriteFile, отключение может ждать его. Клиент увидит
+        // разрыв, когда мы закроем дескриптор.
+        if (!StopRequested(g_rt.stop_event)) DisconnectNamedPipe(pipe);
         CloseHandle(pipe);
+        delete ses;
         LogInfo(L"pipe: клиент отключён, режим выключен");
     }
     } catch (...) {
@@ -2512,11 +2574,22 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
 
     if (g_rt.pipe_thread) {
         CancelSynchronousIo(g_rt.pipe_thread);
-        DWORD w = WaitForSingleObject(g_rt.pipe_thread, 60000);
+        // Teardown сессии ограничен ~10 с (см. TeardownTunSession), поэтому
+        // 15 с достаточно; раньше ждали 60 с и всё это время сеть висела.
+        DWORD w = WaitForSingleObject(g_rt.pipe_thread, 15000);
         if (w != WAIT_OBJECT_0)
-            LogErr(L"служба: pipe-сервер не завершился за 60 секунд");
+            LogErr(L"служба: pipe-сервер не завершился за 15 секунд");
         CloseHandle(g_rt.pipe_thread);
         g_rt.pipe_thread = nullptr;
+    }
+    if (g_rt.abandoned) {
+        // Брошенная сессия: её потоки могут быть ещё живы и обращаться к
+        // журналу/сессии. Ничего не освобождаем — процесс завершится сам.
+        g_ss.dwCurrentState = SERVICE_STOPPED;
+        g_ss.dwCheckPoint = 0;
+        g_ss.dwWaitHint = 0;
+        SetServiceStatus(g_ss_handle, &g_ss);
+        return;
     }
     if (g_rt.cs_ready) {
         DeleteCriticalSection(&g_rt.cs);
@@ -2742,6 +2815,18 @@ bool InstallFiles(std::wstring* err) {
     }
     if (!CopyFileReplace(srcDll, InstallDir() + L"\\wintun.dll", err))
         return false;
+    // Runtime-библиотеки MinGW: служба запускается с системным PATH, поэтому
+    // libgcc/libstdc++ должны лежать рядом с exe, иначе SCM не сможет запустить
+    // процесс (ошибка 1053 «служба не ответила своевременно»).
+    const wchar_t* runtimeDlls[] = {L"libgcc_s_seh-1.dll", L"libstdc++-6.dll",
+                                    L"libwinpthread-1.dll"};
+    for (const wchar_t* dll : runtimeDlls) {
+        std::wstring srcRuntime = ExeDir() + L"\\" + dll;
+        if (!FileExists(srcRuntime)) continue;
+        if (!CopyFileReplace(srcRuntime, InstallDir() + L"\\" + dll, err))
+            return false;
+        LogInfo(L"install: скопирована библиотека %ls", dll);
+    }
     // Лицензия Wintun — кладём рядом для соблюдения условий распространения.
     std::wstring srcLic = ExeDir() + L"\\..\\third_party\\wintun\\LICENSE.txt";
     if (FileExists(srcLic))
@@ -2887,6 +2972,9 @@ bool DeleteInstallFiles(std::wstring* err) {
     std::wstring dir = InstallDir();
     DeleteFileW((dir + L"\\wintun.dll").c_str());
     DeleteFileW((dir + L"\\wintun-LICENSE.txt").c_str());
+    DeleteFileW((dir + L"\\libgcc_s_seh-1.dll").c_str());
+    DeleteFileW((dir + L"\\libstdc++-6.dll").c_str());
+    DeleteFileW((dir + L"\\libwinpthread-1.dll").c_str());
     std::wstring exe = dir + L"\\" + kHelperExeName;
     if (!DeleteFileW(exe.c_str()) && FileExists(exe)) {
         // exe запущен из этого каталога — удалим после перезагрузки.
@@ -3250,6 +3338,19 @@ int CmdRestore() {
             PrintErrorLine(L"Выполнена аварийная очистка маршрутов/адаптера. "
                            L"Проверьте DNS вручную.");
             rc = kExitNeedsRecovery;
+        }
+    }
+    // Службу возвращаем в RUNNING здесь же, под уже полученными правами
+    // администратора: останавливали её только чтобы безопасно откатить сеть.
+    // Иначе следующее включение TUN снова требовало бы UAC (--start).
+    if (ServiceExists()) {
+        std::wstring serr;
+        if (StartServiceAndWait(30000, &serr)) {
+            LogInfo(L"restore: служба снова запущена — следующее включение TUN без UAC");
+            PrintLine(L"Служба LazeykaTun снова запущена.");
+        } else {
+            LogWarn(L"restore: служба не запустилась после откатa: %ls", serr.c_str());
+            PrintLine(L"Внимание: служба LazeykaTun не запустилась: " + serr);
         }
     }
     LogShutdown();
@@ -3775,7 +3876,11 @@ bool Client::receive_packet(std::vector<uint8_t>* out, int timeout_ms) {
         uint8_t type = 0;
         std::vector<uint8_t> payload;
         if (!ReadFrameTimeout(impl_->pipe, remain, &type, &payload)) {
-            impl_->last_error = L"соединение со службой разорвано";
+            // ReadFrameTimeout возвращает false и на пустом таймауте, и на
+            // разрыве pipe. Пустой таймаут — это норма: клиент ждёт пакеты.
+            impl_->last_error = GetTickCount64() < deadline
+                                    ? L"соединение со службой разорвано"
+                                    : L"таймаут ожидания пакета";
             return false;
         }
         if (type == kFramePacket) {

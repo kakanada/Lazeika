@@ -46,7 +46,9 @@ namespace mpx {
 
 // Версия ПО узла. Узел 3 (45.83.26.150) раздаёт её как актуальную.
 // 0.5.0 — протокол v2: мультиплексирование, профили, cover_kind.
-const char* kServerVersion = "0.5.1";
+// 0.5.2 — версия и итог обновления видны в админке и мобильной панели.
+// 0.5.3 — журнал и служебное время только в UTC, у каждого узла своё имя.
+const char* kServerVersion = "0.5.3";
 
 std::vector<int> version_parts(const std::string& v) {
     std::vector<int> out;
@@ -87,6 +89,22 @@ std::string trim(std::string s) {
     size_t i = 0;
     while (i < s.size() && s[i] == ' ') i++;
     return s.substr(i);
+}
+
+// Время серверной стороны всегда UTC, без местного пояса. В API отдаём
+// ISO-8601 с Z, чтобы клиент однозначно понял, как перевести его к себе.
+std::string iso_utc(int64_t at) {
+    if (at <= 0) return {};
+    std::time_t tt = (std::time_t)at;
+    std::tm tmv{};
+    gmtime_r(&tt, &tmv);
+    char buf[24];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tmv);
+    return buf;
+}
+
+int64_t now_unix() {
+    return (int64_t)std::time(nullptr);
 }
 
 bool is_proxy_path(const std::string& path) {
@@ -229,10 +247,15 @@ struct App {
     uint64_t pass_blocked = 0;
     uint64_t exit_blocked = 0;
     std::vector<std::string> log;
+    std::vector<int64_t> log_at;  // параллельно log: когда записан
     void add_log(const std::string& m) {
         std::lock_guard<std::mutex> g(mu);
         log.push_back(m);
-        if (log.size() > 2000) log.erase(log.begin(), log.begin() + (log.size() - 2000));
+        log_at.push_back((int64_t)std::time(nullptr));
+        if (log.size() > 2000) {
+            log.erase(log.begin(), log.begin() + (log.size() - 2000));
+            log_at.erase(log_at.begin(), log_at.begin() + (log_at.size() - 2000));
+        }
         std::cerr << m << "\n";
     }
 };
@@ -987,6 +1010,30 @@ std::string json_version_of(const std::string& text) {
     return text.substr(q1 + 1, q2 - q1 - 1);
 }
 
+// Последние строки журнала обновления. update-self.sh пишет его в каталог
+// узла (~/myproxy/update.log), а не в data/, поэтому смотрим оба места:
+// старые сборки и ручные выкладки могли положить файл по-разному.
+std::vector<std::string> update_log_tail(size_t max_lines) {
+    std::deque<std::string> last;
+    const std::string paths[] = {
+        G->data_dir + "/update.log",
+        G->data_dir + "/../update.log",
+        G->web_root + "/../update.log",
+    };
+    for (const auto& path : paths) {
+        std::ifstream in(path);
+        if (!in) continue;
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.empty()) continue;
+            last.push_back(line);
+            if (last.size() > max_lines) last.pop_front();
+        }
+        if (!last.empty()) break;
+    }
+    return std::vector<std::string>(last.begin(), last.end());
+}
+
 std::string client_view_json(const ClientRow& c) {
     auto slots = G->store.slots_for(c.id);
     bool any_live = false, any_recent = false, any_ever = false;
@@ -1333,8 +1380,17 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
         std::string base = trim(G->store.get("update_url", "https://llight3d.ru:18443"));
         std::string remote = json_version_of(fetch_url_text(base + "/api/v1/version", 6));
         bool avail = version_newer(remote, kServerVersion);
-        r.body = std::string("{\"current\":\"") + kServerVersion + "\",\"source\":\"" + remote +
-                 "\",\"update_available\":" + (avail ? "true" : "false") + ",\"source_url\":\"" + base + "\"}";
+        std::ostringstream o;
+        o << "{\"current\":" << jstr(std::string(kServerVersion)).dump()
+          << ",\"source\":" << jstr(remote).dump()
+          << ",\"source_ok\":" << (remote.empty() ? "false" : "true")
+          << ",\"update_available\":" << (avail ? "true" : "false")
+          << ",\"source_url\":" << jstr(base).dump()
+          << ",\"update_log\":[";
+        auto lines = update_log_tail(6);
+        for (size_t i = 0; i < lines.size(); i++) { if (i) o << ','; o << jstr(lines[i]).dump(); }
+        o << "]}";
+        r.body = o.str();
         r.type = "application/json";
         return r;
     }
@@ -1504,10 +1560,15 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
         statvfs("/", &fs);
         unsigned long long disk_total = (unsigned long long)fs.f_blocks * fs.f_frsize;
         unsigned long long disk_free = (unsigned long long)fs.f_bavail * fs.f_frsize;
+        int64_t server_now = now_unix();
         std::ostringstream o;
         o << "{\"server_id\":\"" << G->store.get("server_id") << "\",\"display_name\":\"" << G->store.get("display_name", "node")
+          << "\",\"version\":\"" << kServerVersion
           << "\",\"domains\":\"" << G->store.get("domains") << "\",\"ips\":\"" << G->store.get("ips")
-          << "\",\"public_port\":\"" << G->store.get("public_port", G->peer_port) << "\",\"cpu\":" << cpu
+          << "\",\"connect_ip\":\"" << trim(G->store.get("connect_ip"))
+          << "\",\"public_port\":\"" << G->store.get("public_port", G->peer_port)
+          << "\",\"time_unix\":" << server_now << ",\"time_utc\":" << jstr(iso_utc(server_now)).dump()
+          << ",\"tz\":\"UTC\",\"cpu\":" << cpu
           << ",\"mem_total_kb\":" << mem_total << ",\"mem_used_kb\":" << (mem_total - mem_avail)
           << ",\"disk_total\":" << disk_total << ",\"disk_used\":" << (disk_total - disk_free) << ",\"chains\":[";
         {
@@ -1559,7 +1620,11 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
         o << '[';
         for (size_t i = 0; i < G->log.size(); i++) {
             if (i) o << ',';
-            o << "{\"t\":\"\",\"level\":\"info\",\"msg\":" << jstr(G->log[i]).dump() << "}";
+            int64_t at = i < G->log_at.size() ? G->log_at[i] : 0;
+            // "t" — готовое UTC-время ISO-8601, "ts" — то же в unix time.
+            // Клиент показывает время в своём поясе, сервер местное не отдаёт.
+            o << "{\"t\":" << jstr(iso_utc(at)).dump() << ",\"ts\":" << at
+              << ",\"level\":\"info\",\"msg\":" << jstr(G->log[i]).dump() << "}";
         }
         o << ']';
         r.body = o.str();
@@ -3181,7 +3246,12 @@ int main(int argc, char** argv) {
             }
         }
     }).detach();
-    std::cerr << "myproxy-server tls " << listen << " manage " << manage << "\n";
+    // Первая строка журнала: имя узла и его адреса. Так в journalctl видно,
+    // какой именно сервер пишет, даже если hostname машины ничего не говорит.
+    std::cerr << "myproxy-server " << mpx::trim(app.store.get("display_name", "node"))
+              << " domains [" << mpx::trim(app.store.get("domains")) << "] ips ["
+              << mpx::trim(app.store.get("ips")) << "] utc " << mpx::iso_utc(mpx::now_unix())
+              << " tls " << listen << " manage " << manage << "\n";
     while (true) {
         int c = accept(lfd, nullptr, nullptr);
         if (c < 0) continue;

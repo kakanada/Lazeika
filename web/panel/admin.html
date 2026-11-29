@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
-  <title>Лазейка — админ</title>
+  <title>Лазейка — панель управления</title>
   <link rel="stylesheet" href="/panel/leaflet.css"/>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231a140c'/%3E%3Ccircle cx='8' cy='16' r='3' fill='%23e0a15a'/%3E%3Ccircle cx='16' cy='9' r='3' fill='%23e0a15a'/%3E%3Ccircle cx='24' cy='16' r='3' fill='%23f4efe6'/%3E%3Cpath d='M11 14.2 13.4 11.2M18.6 11.2 21 14.2' stroke='%23e0a15a' stroke-width='1.7' fill='none' stroke-linecap='round'/%3E%3C/svg%3E"/>
   <style>
@@ -201,27 +201,27 @@
         <div class="page-head"><h1>Обзор</h1><span class="stamp muted" id="dash-stamp">—</span></div>
         <div class="card dash-head">
           <div class="dash-main">
-            <div class="muted" id="dash-id">загрузка…</div>
+            <div class="muted" id="dash-id">Загрузка…</div>
             <div class="dash-name" id="dash-host">—</div>
             <div class="muted dash-line" id="dash-sys">—</div>
             <div class="muted dash-line" id="dash-flow">—</div>
             <div class="muted dash-line" id="dash-peak">—</div>
           </div>
           <div class="dash-side">
-            <div id="dash-people">Клиентов —</div>
-            <div>обновление каждые 3 с</div>
+            <div id="dash-people">Клиентов: —</div>
+            <div>Обновляется каждые 3 секунды</div>
           </div>
         </div>
         <div class="metrics" id="metrics">
           <div class="metric" id="m-cpu">
-            <div class="metric-label">ЦП</div>
+            <div class="metric-label">Процессор</div>
             <div class="metric-value">—</div>
-            <div class="metric-sub">загрузка процессора</div>
+            <div class="metric-sub">Насколько занят процессор</div>
             <div class="bar"><i></i></div>
             <svg class="spark" viewBox="0 0 100 28" preserveAspectRatio="none" aria-hidden="true"><path class="spark-fill" d=""></path><path class="spark-line" d=""></path></svg>
           </div>
           <div class="metric" id="m-mem">
-            <div class="metric-label">ОЗУ</div>
+            <div class="metric-label">Память</div>
             <div class="metric-value">—</div>
             <div class="metric-sub">—</div>
             <div class="bar"><i></i></div>
@@ -237,7 +237,7 @@
           <div class="metric no-bar" id="m-chains">
             <div class="metric-label">Цепочки</div>
             <div class="metric-value">—</div>
-            <div class="metric-sub">активных</div>
+            <div class="metric-sub">Активных</div>
             <svg class="spark" viewBox="0 0 100 28" preserveAspectRatio="none" aria-hidden="true"><path class="spark-fill" d=""></path><path class="spark-line" d=""></path></svg>
           </div>
           <div class="metric no-bar" id="m-down">
@@ -254,15 +254,15 @@
           </div>
         </div>
         <div class="card">
-          <div class="chart-head"><h3>Скорость за 5 минут</h3><div class="chart-legend"><span class="leg down">входящая</span> · <span class="leg up">исходящая</span></div></div>
+          <div class="chart-head"><h3>Скорость за 5 минут</h3><div class="chart-legend"><span class="leg down">Входящая</span> · <span class="leg up">Исходящая</span></div></div>
           <canvas id="rate" width="900" height="210"></canvas>
-          <p class="muted chart-note">Окно 5 минут, справа — текущая скорость. Пока узел не накопил историю, здесь пусто.</p>
+          <p class="muted chart-note">Показаны последние 5 минут, справа — текущая скорость. Пока узел не накопил историю, здесь пусто.</p>
         </div>
         <div class="card">
           <div class="card-head"><h3>Цепочки</h3><span class="muted chains-count" id="chains-count"></span></div>
           <table id="dash-chains">
             <colgroup><col style="width:20%"/><col style="width:12%"/><col style="width:30%"/><col style="width:38%"/></colgroup>
-            <thead><tr><th>цепочка</th><th>роль</th><th>прошло</th><th>скорость</th></tr></thead>
+            <thead><tr><th>Цепочка</th><th>Роль</th><th>Прошло</th><th>Скорость</th></tr></thead>
             <tbody><tr id="chains-empty"><td colspan="4" class="muted">Нет активных цепочек</td></tr></tbody>
           </table>
         </div>
@@ -271,17 +271,18 @@
       <section id="tab-node" class="hidden">
         <div class="page-head"><h1>Узел</h1><span class="muted" id="node-version"></span></div>
         <div class="card" id="node-settings">
-          <div class="card-head"><h3>Основное</h3><span class="muted">server id: <b id="server_id">—</b></span></div>
+          <div class="card-head"><h3>Основное</h3><span class="muted">Код узла: <b id="server_id">—</b></span></div>
           <div class="form-cols">
-            <div><label for="display_name">Имя</label><input id="display_name"/></div>
-            <div><label for="public_port">Публичный порт</label><input id="public_port" inputmode="numeric"/></div>
-            <div><label for="domains">Домены через запятую</label><input id="domains"/></div>
-            <div><label for="ips">IP через запятую</label><input id="ips"/></div>
+            <div><label for="display_name">Название узла</label><input id="display_name"/></div>
+            <div><label for="public_port">Порт для клиентов</label><input id="public_port" inputmode="numeric"/></div>
+            <div><label for="domains">Домены для сертификата</label><input id="domains"/></div>
+            <div><label for="ips">IP-адреса узла</label><input id="ips"/></div>
             <div class="wide">
-              <label for="connect_ip">Адрес подключения клиентов</label><input id="connect_ip" placeholder="IP, если у узла нет домена"/>
-              <p class="hint">Если заполнено, в ключе слота появляется строка ip=, и клиенты подключаются по этому адресу, а TLS-имя и сертификат остаются от домена.</p>
+              <label for="connect_ip">Адрес для подключения клиентов</label><input id="connect_ip" placeholder="IP, если у узла нет своего домена"/>
+              <p class="hint">Если у узла нет своего домена, впишите сюда его IP. Тогда клиенты подключаются по IP, а сертификат остаётся на домен.</p>
             </div>
           </div>
+          <p class="hint">Домены нужны для сертификата. Если своего домена нет, здесь остаётся домен из сертификата, а клиенты подключаются по адресу ниже.</p>
 
           <h3 class="sub">Маскировка и заглушка</h3>
           <div class="form-cols">
@@ -295,26 +296,26 @@
                 <option value="off">Выключено</option>
               </select>
             </div>
-            <div><label for="cover_name">Название сервиса</label><input id="cover_name" maxlength="64" placeholder="необязательно"/></div>
-            <div><label for="redirect_host">Переадресация: IP</label><input id="redirect_host" placeholder="например 127.0.0.1 или 203.0.113.10"/></div>
+            <div><label for="cover_name">Название сервиса</label><input id="cover_name" maxlength="64" placeholder="Необязательно"/></div>
+            <div><label for="redirect_host">Переадресация: адрес</label><input id="redirect_host" placeholder="Например 127.0.0.1"/></div>
             <div><label for="redirect_port">Переадресация: порт</label><input id="redirect_port" placeholder="80" inputmode="numeric"/></div>
           </div>
-          <p class="hint" id="cover-hint">Пусто — работает встроенная заглушка по выбранному виду.</p>
-          <p class="hint">Если заданы IP и порт, весь нецепочечный трафик уходит HTTP-запросом на этот сервис, а встроенная заглушка не показывается. Проверить сервис из панели нельзя: отдельного API у узла нет.</p>
+          <p class="hint" id="cover-hint">Пусто — показывается встроенная заглушка выбранного вида.</p>
+          <p class="hint">Если заполнить адрес и порт, весь посторонний трафик уходит на этот сервис, а заглушка не показывается. Проверить сервис из панели нельзя.</p>
 
           <h3 class="sub">Профили трафика</h3>
           <div class="checks" id="profile-checks"></div>
-          <p class="hint">При каждом объявлении узел берёт следующий отмеченный профиль по кругу (кроме http3_site). game_launcher и audio_stream применяются, когда узел их поддерживает.</p>
+          <p class="hint">Узел берёт отмеченные профили по очереди. Снаружи от этого меняется только вид трафика.</p>
           <div class="checks single">
-            <label><input type="checkbox" id="allow_relay"/> может быть промежуточным</label>
-            <label><input type="checkbox" id="allow_exit"/> может быть выходным</label>
+            <label><input type="checkbox" id="allow_relay"/> Может быть промежуточным узлом</label>
+            <label><input type="checkbox" id="allow_exit"/> Может быть последним узлом</label>
           </div>
           <div class="actions"><button id="save-settings" type="button" onclick="saveSettings(this)">Сохранить</button><span id="saved" class="status"></span></div>
         </div>
 
         <div class="card">
           <h3>Пароль администратора</h3>
-          <p class="muted">Хранится только как PBKDF2-HMAC-SHA256. Открытая копия на диск не пишется.</p>
+          <p class="muted">Пароль хранится в защищённом виде и не записывается на диск открытым текстом.</p>
           <div class="form-cols">
             <div><label for="oldp">Текущий пароль</label><input id="oldp" type="password" autocomplete="current-password"/></div>
             <div><label for="newp">Новый пароль</label><input id="newp" type="password" autocomplete="new-password"/></div>
@@ -323,11 +324,13 @@
         </div>
 
         <div class="card">
-          <h3>ПО узла</h3>
-          <p class="muted">Текущая версия: <b id="ver-current">—</b> · у источника обновлений: <b id="ver-source">—</b></p>
-          <p class="muted">Обновление необязательное: база, ключи, слоты и настройки узла при нём сохраняются. Служба на несколько секунд останавливается.</p>
+          <h3>Версия программы</h3>
+          <p class="muted">Сейчас установлена версия: <b id="ver-current">—</b> · самая новая: <b id="ver-source">—</b></p>
+          <p class="muted">Обновление необязательное. Клиенты, ключи и настройки сохраняются, узел на несколько секунд перестанет отвечать.</p>
+          <p class="hint" id="ver-log"></p>
           <div class="actions">
             <button id="ver-update" class="hidden" type="button" onclick="doUpdate(this)">Обновить до <span id="ver-want"></span></button>
+            <button id="ver-check" class="ghost" type="button" onclick="refreshVersion(true)">Проверить ещё раз</button>
             <span id="ver-msg" class="status"></span>
           </div>
         </div>
@@ -347,11 +350,11 @@
         <div class="card keys-card hidden" id="newkeys-card">
           <div class="card-head"><h3>Новые ключи</h3><button class="ghost" type="button" id="copy-newkeys">Копировать все</button></div>
           <pre id="newkeys"></pre>
-          <p class="hint">Ключи показываются один раз. Если потеряли — выдайте новый слот.</p>
+          <p class="hint">Ключи показываются один раз. Если потеряли — выдайте новый.</p>
         </div>
         <div class="search-row">
           <label for="cfilter">Найти клиента</label>
-          <input id="cfilter" placeholder="логин или заметка" oninput="applyClientFilter()"/>
+          <input id="cfilter" placeholder="Логин или заметка" oninput="applyClientFilter()"/>
         </div>
         <div id="clients-skeleton" class="skeleton-wrap">
           <div class="skeleton-card"></div>
@@ -372,7 +375,7 @@
         </div>
         <p class="muted">По одному адресу на строку. example.com закрывает и его поддомены. Для сети можно написать маску, например 203.0.113.0/24. Строка с # — заметка, пустые строки сохраняются.</p>
         <div id="filter-pass">
-          <p>Соединение, которое этот узел передаёт дальше по цепочке. Адреса из списков до следующего узла не доходят.</p>
+          <p>Трафик, который этот узел передаёт дальше по цепочке. Адреса из списков дальше не уходят.</p>
           <div class="filter-cols">
             <div><label for="pass-domains">Домены</label><textarea id="pass-domains" placeholder="example.com"></textarea></div>
             <div><label for="pass-ips">IP</label><textarea id="pass-ips" placeholder="1.2.3.4"></textarea></div>
@@ -381,7 +384,7 @@
           <p class="muted filter-count" id="pass-count"></p>
         </div>
         <div id="filter-exit" class="hidden">
-          <p>Соединение, которое этот узел открывает сам. Адреса из списков не открываются. Если имя указывает на запрещённый IP, соединение тоже не открывается.</p>
+          <p>Трафик, который этот узел открывает сам. Адреса из списков не открываются.</p>
           <div class="filter-cols">
             <div><label for="exit-domains">Домены</label><textarea id="exit-domains" placeholder="example.com"></textarea></div>
             <div><label for="exit-ips">IP</label><textarea id="exit-ips" placeholder="1.2.3.4"></textarea></div>
@@ -393,9 +396,10 @@
 
       <section id="tab-log" class="hidden">
         <div class="page-head"><h1>Журнал</h1><span class="stamp muted" id="log-stamp"></span></div>
+        <p class="muted">Время показано по часам вашего устройства. Сам узел ведёт записи по всемирному времени (UTC).</p>
         <div class="search-row">
-          <label for="logfilter">Фильтр журнала</label>
-          <input id="logfilter" placeholder="часть сообщения" oninput="paintLog()"/>
+          <label for="logfilter">Поиск по журналу</label>
+          <input id="logfilter" placeholder="Часть сообщения" oninput="paintLog()"/>
         </div>
         <div class="card"><pre id="log"></pre></div>
       </section>
@@ -407,13 +411,13 @@
 const $ = (id) => document.getElementById(id);
 
 const PROFILES = [
-  ["http2_site", "http2_site — страницы и скрипты сайта"],
-  ["background_sync", "background_sync — фоновая синхронизация"],
-  ["video", "video — ровные крупные пакеты, как сегменты видео"],
-  ["api_chat", "api_chat — короткие частые запросы"],
-  ["game_launcher", "game_launcher — игровой лончер"],
-  ["audio_stream", "audio_stream — аудиопоток"],
-  ["http3_site", "http3_site — сохраняется в настройках, QUIC этот узел не поднимает"],
+  ["http2_site", "Страницы и скрипты сайта"],
+  ["background_sync", "Фоновая синхронизация"],
+  ["video", "Видео"],
+  ["api_chat", "Короткие частые запросы"],
+  ["game_launcher", "Игровой лончер"],
+  ["audio_stream", "Аудиопоток"],
+  ["http3_site", "Запасной профиль (этот узел его не использует)"],
 ];
 const COVER_KINDS = new Set(["site", "api", "game", "video", "off"]);
 const SECTION_IDS = ["dash", "node", "clients", "filter", "log"];
@@ -522,6 +526,22 @@ function nowClock() {
   }
 }
 
+/* Панель показывает время по часам устройства, а узел ведёт записи в UTC.
+   Подпись нужна, чтобы не путать одно с другим. */
+function localStamp() {
+  return "Обновлено в " + nowClock() + " (время местное)";
+}
+
+function logClock(e) {
+  const ts = Number(e && e.ts);
+  if (ts > 0) {
+    try {
+      return new Date(ts * 1000).toLocaleTimeString("ru-RU", { hour12: false });
+    } catch (err) {}
+  }
+  return String((e && e.t) || "");
+}
+
 async function keepScroll(fn) {
   const x = window.scrollX;
   const y = window.scrollY;
@@ -584,11 +604,11 @@ function fmtBytes(n) {
 function fmtRate(n) { return fmtBytes(n) + "/с"; }
 
 function flowCell(c) {
-  return "загрузка " + fmtBytes(c.down_bytes) + " · выгрузка " + fmtBytes(c.up_bytes);
+  return "Загрузка " + fmtBytes(c.down_bytes) + " · выгрузка " + fmtBytes(c.up_bytes);
 }
 
 function rateCell(c) {
-  return "загрузка " + fmtRate(c.down_bps) + " · выгрузка " + fmtRate(c.up_bps);
+  return "Загрузка " + fmtRate(c.down_bps) + " · выгрузка " + fmtRate(c.up_bps);
 }
 
 function pct(part, total) {
@@ -694,22 +714,32 @@ function paintDashboard(d) {
   pushChart("disk", diskPct);
   pushChart("chains", chains);
 
-  setText($("dash-id"), "server id " + (d.server_id || "—"));
+  setText($("dash-id"), "Код узла: " + (d.server_id || "—") + (d.version ? " · версия " + d.version : ""));
+  /* Своё у узла — название и адрес. Домен рядом с IP означает только имя
+     сертификата: так узел без своего домена честно показывает чужой. */
   const hostBits = [];
   if (d.display_name) hostBits.push(d.display_name);
-  if (d.domains) hostBits.push(d.domains);
-  if (d.ips) hostBits.push(d.ips);
+  const ownAddress = d.connect_ip || "";
+  if (ownAddress) {
+    hostBits.push(ownAddress);
+    if (d.ips && d.ips !== ownAddress) hostBits.push(d.ips);
+    if (d.domains) hostBits.push("сертификат " + d.domains);
+  } else {
+    if (d.domains) hostBits.push(d.domains);
+    if (d.ips) hostBits.push(d.ips);
+  }
   if (d.public_port) hostBits.push("порт " + d.public_port);
-  setText($("dash-host"), hostBits.join(" · ") || "—");
-  setTitle($("dash-host"), hostBits.join(" · ") || "");
+  const hostLine = hostBits.join(" · ") || "—";
+  setText($("dash-host"), hostLine);
+  setTitle($("dash-host"), hostLine);
 
-  const sysLine = "ЦП " + Math.round(cpuPct) + "% · ОЗУ " + Math.round(memPct) + "% (" +
+  const sysLine = "Процессор " + Math.round(cpuPct) + "% · память " + Math.round(memPct) + "% (" +
     kb(d.mem_used_kb) + " из " + kb(d.mem_total_kb) + ") · диск " + Math.round(diskPct) + "% (" +
     fmtBytes(d.disk_used) + " из " + fmtBytes(d.disk_total) + ")";
   setText($("dash-sys"), sysLine);
   setTitle($("dash-sys"), sysLine);
 
-  const flowLine = "Цепочек " + chains + " · загрузка " + fmtRate(d.down_bps) +
+  const flowLine = "Цепочек: " + chains + " · загрузка " + fmtRate(d.down_bps) +
     " · выгрузка " + fmtRate(d.up_bps) + " · всего прошло " +
     fmtBytes(d.down_bytes) + " / " + fmtBytes(d.up_bytes);
   setText($("dash-flow"), flowLine);
@@ -755,22 +785,22 @@ function paintDashboard(d) {
   });
   paintMetric("m-chains", {
     value: String(chains),
-    sub: "активных цепочек",
+    sub: "Активных цепочек",
     spark: state.chart.chains,
   });
   paintMetric("m-down", {
     value: fmtRate(d.down_bps),
-    sub: series.length ? "пик " + fmtRate(peakDown) : "истории пока нет",
+    sub: series.length ? "Пик " + fmtRate(peakDown) : "Истории пока нет",
     spark: downSpark,
   });
   paintMetric("m-up", {
     value: fmtRate(d.up_bps),
-    sub: series.length ? "пик " + fmtRate(peakUp) : "истории пока нет",
+    sub: series.length ? "Пик " + fmtRate(peakUp) : "Истории пока нет",
     spark: upSpark,
   });
 
   setText($("chains-count"), chains ? String(chains) : "");
-  setText($("dash-stamp"), nowClock());
+  setText($("dash-stamp"), localStamp());
   drawRates(series);
   paintChains(d.chains || []);
 }
@@ -794,7 +824,7 @@ function paintChains(chains) {
     }
     const cells = tr.children;
     setText(cells[0], id.slice(0, 12));
-    setText(cells[1], c.exit ? "выход" : "транзит");
+    setText(cells[1], c.exit ? "Выход" : "Транзит");
     setText(cells[2], flowCell(c));
     setText(cells[3], rateCell(c));
   }
@@ -855,7 +885,7 @@ function drawRates(series) {
   g.textAlign = "left";
   g.textBaseline = "bottom";
   g.fillStyle = muted;
-  const marks = [[N - 1, "сейчас"], [N - 1 - 60, "−1 мин"], [N - 1 - 120, "−2 мин"], [N - 1 - 180, "−3 мин"], [N - 1 - 240, "−4 мин"], [0, "−5 мин"]];
+  const marks = [[N - 1, "Сейчас"], [N - 1 - 60, "−1 мин"], [N - 1 - 120, "−2 мин"], [N - 1 - 180, "−3 мин"], [N - 1 - 240, "−4 мин"], [0, "−5 мин"]];
   g.strokeStyle = "rgba(147,160,174,.55)";
   for (let i = 0; i < marks.length; i++) {
     const slot = marks[i][0];
@@ -915,7 +945,7 @@ function stateClass(value) {
 }
 
 function agoText(unix) {
-  if (!unix) return "ещё не подключался";
+  if (!unix) return "Ещё не подключался";
   const s = Math.max(0, Math.round(Date.now() / 1000 - unix));
   if (s < 60) return s + " с назад";
   if (s < 3600) return Math.floor(s / 60) + " мин назад";
@@ -998,7 +1028,7 @@ function ensureMap(c) {
     return;
   }
   if (!known.place) {
-    setText(empty, "Место для " + c.ip + " не определилось");
+    setText(empty, "Не удалось определить место для " + c.ip);
     setClass(empty, "hidden", false);
     setClass(box, "hidden", true);
     return;
@@ -1158,7 +1188,7 @@ function renderSlots(container, c) {
     qr.className = "qr-box";
     const img = document.createElement("img");
     img.className = "qr";
-    img.alt = "QR конфигурации";
+    img.alt = "QR-код ключа";
     img.loading = "lazy";
     img.src = "/admin/api/qr?slot=" + encodeURIComponent(sl.public_id || "");
     const caption = document.createElement("div");
@@ -1173,7 +1203,7 @@ function renderSlots(container, c) {
   if (!slots.length) {
     const p = document.createElement("p");
     p.className = "muted";
-    p.textContent = "Слотов нет.";
+    p.textContent = "Слотов пока нет.";
     container.appendChild(p);
   }
 }
@@ -1195,8 +1225,8 @@ function paintClients(cs) {
     if (lastClients[i].state === "подключено") online++;
     else if (lastClients[i].state === "переподключается") back++;
   }
-  setText($("dash-people"), "Клиентов " + lastClients.length + " · подключено " + online + " · переподключается " + back);
-  setText($("clients-stamp"), nowClock());
+  setText($("dash-people"), "Клиентов: " + lastClients.length + " · на связи: " + online + " · переподключаются: " + back);
+  setText($("clients-stamp"), localStamp());
 
   if (!state.clientsLoaded) {
     state.clientsLoaded = true;
@@ -1211,7 +1241,7 @@ function paintClients(cs) {
     const row = ensureClientRow(c);
     row.dataset.username = c.username || "";
     setClass(row, "hidden", !clientMatches(c, q));
-    setText(row.querySelector(".client-name"), c.username || "без имени");
+    setText(row.querySelector(".client-name"), c.username || "Без имени");
     setText(row.querySelector(".client-note"), c.note || "");
 
     const slots = row.querySelector(".slots");
@@ -1225,13 +1255,13 @@ function paintClients(cs) {
     if (pill) {
       const cls = stateClass(c.state);
       if (pill.className !== cls) pill.className = cls;
-      setText(pill, c.state || "не подключено");
+      setText(pill, c.state ? (c.state.charAt(0).toUpperCase() + c.state.slice(1)) : "Не подключено");
     }
     const where = placeText(c.ip);
     const flow = "Загрузка " + fmtBytes(c.down_bytes) + " · " + fmtRate(c.down_bps) +
       "\nВыгрузка " + fmtBytes(c.up_bytes) + " · " + fmtRate(c.up_bps);
     setText(row.querySelector(".client-flow"), flow);
-    const meta = (c.ip ? c.ip : "адреса ещё нет") + (where ? " · " + where : "") + " · " + agoText(c.last_seen);
+    const meta = (c.ip ? c.ip : "Адреса ещё нет") + (where ? " · " + where : "") + " · " + agoText(c.last_seen);
     setText(row.querySelector(".client-meta"), meta);
     ensureMap(c);
   }
@@ -1310,12 +1340,15 @@ function paintLog() {
   let text;
   if (!lastLog.length) text = "Журнал пока пуст.";
   else if (!rows.length) text = "Ничего не найдено.";
-  else text = rows.map((e) => (e.t ? e.t + " " : "") + "[" + (e.level || "info") + "] " + (e.msg || "")).join("\n");
+  else text = rows.map((e) => {
+    const t = logClock(e);
+    return (t ? t + " " : "") + "[" + (e.level || "info") + "] " + (e.msg || "");
+  }).join("\n");
   if (pre.textContent === text) return;
   const pinned = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
   pre.textContent = text;
   if (pinned) pre.scrollTop = pre.scrollHeight;
-  setText($("log-stamp"), nowClock());
+  setText($("log-stamp"), localStamp());
 }
 
 async function loadLog() {
@@ -1356,9 +1389,9 @@ function paintFilterData(f) {
     if (state.filterDirty[id] || document.activeElement === el) continue;
     setVal(el, f[pairs[i][1]] || "");
   }
-  setText($("pass-count"), "С запуска узла заблокировано: " + (f.pass_blocked || 0) + " · правил: " + (f.pass_rules || 0));
-  setText($("exit-count"), "С запуска узла заблокировано: " + (f.exit_blocked || 0) + " · правил: " + (f.exit_rules || 0));
-  setText($("filter-stamp"), nowClock());
+  setText($("pass-count"), "Заблокировано с запуска узла: " + (f.pass_blocked || 0) + " · правил: " + (f.pass_rules || 0));
+  setText($("exit-count"), "Заблокировано с запуска узла: " + (f.exit_blocked || 0) + " · правил: " + (f.exit_rules || 0));
+  setText($("filter-stamp"), localStamp());
 }
 
 async function loadFilter() {
@@ -1444,8 +1477,8 @@ function updateCoverHint() {
   const option = select && select.options[select.selectedIndex];
   const label = option ? option.textContent : "Сайт-заглушка";
   setText(el, host
-    ? "Нецепочечный трафик уходит на " + host + ":" + port + ". Встроенная заглушка при этом не показывается."
-    : "Пусто — работает встроенная заглушка по выбранному виду: «" + label + "».");
+    ? "Посторонний трафик уходит на " + host + ":" + port + ". Встроенная заглушка при этом не показывается."
+    : "Пусто — показывается встроенная заглушка выбранного вида: «" + label + "».");
 }
 
 function fillNodeForm(s) {
@@ -1454,7 +1487,7 @@ function fillNodeForm(s) {
   setVal($("display_name"), s.display_name || "");
   setVal($("domains"), s.domains || "");
   setVal($("ips"), s.ips || "");
-  setVal($("public_port"), s.public_port || "443");
+  setVal($("public_port"), s.public_port || "18443");
   setVal($("connect_ip"), s.connect_ip || "");
   setVal($("redirect_host"), s.redirect_host || "");
   setVal($("redirect_port"), s.redirect_port || "80");
@@ -1470,7 +1503,7 @@ function fillNodeForm(s) {
 function paintNodeMeta(s) {
   if (!s) return;
   setText($("server_id"), s.server_id || "—");
-  setText($("node-version"), s.version ? "ПО " + s.version : "");
+  setText($("node-version"), s.version ? "Версия " + s.version : "");
 }
 
 function initNodeForm() {
@@ -1481,7 +1514,7 @@ function initNodeForm() {
     if (!t) return;
     if (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA") {
       state.nodeDirty = true;
-      setText($("saved"), "есть несохранённые изменения");
+      setText($("saved"), "Есть несохранённые изменения");
     }
   };
   form.addEventListener("input", markDirty);
@@ -1537,7 +1570,7 @@ async function saveSettings(btn) {
       }),
     });
     state.nodeDirty = false;
-    setText($("saved"), "сохранено");
+    setText($("saved"), "Сохранено");
     if (s) { state.settings = s; paintNodeMeta(s); }
     toast("Настройки сохранены", "ok");
   } catch (e) {
@@ -1565,7 +1598,7 @@ async function changePass(btn) {
     });
     $("oldp").value = "";
     $("newp").value = "";
-    setText($("passmsg"), "пароль сменён");
+    setText($("passmsg"), "Пароль сменён");
     toast("Пароль администратора сменён", "ok");
   } catch (e) {
     setText($("passmsg"), "");
@@ -1577,13 +1610,28 @@ async function changePass(btn) {
 
 /* ── версия и обновление ── */
 
-async function refreshVersion() {
-  if (versionBusy) return;
+function paintUpdateLog(lines) {
+  const el = $("ver-log");
+  if (!el) return;
+  const arr = Array.isArray(lines) ? lines : [];
+  if (!arr.length) {
+    setText(el, "Обновлений ещё не было.");
+    return;
+  }
+  setText(el, "Последнее обновление (всемирное время): " + arr[arr.length - 1]);
+}
+
+async function refreshVersion(force) {
+  if (versionBusy && !force) return;
   versionBusy = true;
   try {
     const v = await api("/admin/api/version");
-    setText($("ver-current"), v.current || "—");
-    setText($("ver-source"), v.source || "нет связи с источником");
+    /* текущая версия есть и в /admin/api/settings; показываем её, даже
+       если источник обновлений недоступен, чтобы не было прочерка. */
+    const cur = v.current || (state.settings && state.settings.version) || "Неизвестна";
+    setText($("ver-current"), cur);
+    setText($("ver-source"), v.source || "Нет связи с источником");
+    paintUpdateLog(v.update_log);
     const btn = $("ver-update");
     if (v.update_available) {
       setText($("ver-want"), v.source || "");
@@ -1592,7 +1640,11 @@ async function refreshVersion() {
       btn.classList.add("hidden");
     }
   } catch (e) {
-    /* источник обновлений может быть недоступен — не мешаем работе */
+    /* Не молчим: показываем хотя бы версию из настроек и причину. */
+    const cur = state.settings && state.settings.version;
+    setText($("ver-current"), cur || "Нет связи с узлом");
+    setText($("ver-source"), "Не удалось проверить");
+    setText($("ver-msg"), "Не удалось проверить версию: " + (e.message || "ошибка сети"));
   } finally {
     versionBusy = false;
   }
@@ -1601,14 +1653,15 @@ async function refreshVersion() {
 async function doUpdate(btn) {
   if (btn && btn.disabled) return;
   setBusy(btn, true);
-  setText($("ver-msg"), "запускаю обновление…");
+  setText($("ver-msg"), "Запускаю обновление…");
   try {
     await api("/admin/api/update", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-    setText($("ver-msg"), "обновление запущено, страница перезагрузится через 20 секунд");
+    setText($("ver-msg"), "Обновление запущено. Результат появится ниже.");
     toast("Обновление запущено", "ok");
-    setTimeout(() => location.reload(), 20000);
+    setTimeout(() => refreshVersion(true), 9000);
+    setTimeout(() => location.reload(), 22000);
   } catch (e) {
-    setText($("ver-msg"), "не удалось: " + e.message);
+    setText($("ver-msg"), "Не удалось: " + e.message);
     toast("Не удалось запустить обновление", "bad");
     setBusy(btn, false);
   }
@@ -1654,7 +1707,7 @@ async function createClient(btn) {
 
 async function deleteClient(id, name, btn) {
   if (btn && btn.disabled) return;
-  if (!confirm("Удалить пользователя " + (name || id) + " и все его слоты?")) return;
+  if (!confirm("Удалить клиента " + (name || id) + " и все его ключи?")) return;
   setBusy(btn, true);
   try {
     await api("/admin/api/clients/delete", {
@@ -1663,7 +1716,7 @@ async function deleteClient(id, name, btn) {
       body: JSON.stringify({ id: id }),
     });
     setClass($("newkeys-card"), "hidden", true);
-    toast("Пользователь удалён", "ok");
+    toast("Клиент удалён", "ok");
     await keepScroll(() => loadClients());
   } catch (e) {
     toast("Не удалось удалить пользователя: " + e.message, "bad");
@@ -1675,7 +1728,7 @@ async function deleteClient(id, name, btn) {
 async function deleteSlot(publicId, btn) {
   if (btn && btn.disabled) return;
   if (!publicId) return;
-  if (!confirm("Удалить слот " + publicId + "? Подключение с этим ключом перестанет работать.")) return;
+  if (!confirm("Удалить слот " + publicId + "? Ключ перестанет работать.")) return;
   setBusy(btn, true);
   try {
     await api("/admin/api/slots/delete", {

@@ -66,8 +66,22 @@ data class Chain(
     @Transient var ready: Boolean = false
 )
 
+/** Уровни журнала: подпись и цвет для показа на телефоне. */
+enum class LogLevel(val key: String, val short: String, val title: String) {
+    DEBUG("debug", "ОТЛ", "Отладка"),
+    INFO("info", "ИНФ", "Инфо"),
+    WARNING("warning", "ВНИМ", "Внимание"),
+    ERROR("error", "ОШИБ", "Ошибки");
+
+    companion object {
+        fun of(key: String): LogLevel = entries.firstOrNull { it.key == key } ?: INFO
+    }
+}
+
 /** Одна запись журнала. Время хранится в UTC (миллисекунды от 1970 года). */
-data class LogLine(val at: Long, val text: String)
+data class LogLine(val at: Long, val text: String, val level: String = LogLevel.INFO.key) {
+    val levelOf: LogLevel get() = LogLevel.of(level)
+}
 
 /** Местное время телефона с часовым поясом: «03:21:48 MSK». */
 fun localClock(at: Long): String {
@@ -85,7 +99,12 @@ object AppState {
     var bypass = true
     /** "dark" или "light". Выбор сохраняется в state.json. */
     var theme = "dark"
+    /** Пройдено ли обучение при первом запуске. Сохраняется в state.json. */
+    var tourDone = false
     var enabled = false
+    /** Какие уровни журнала показывать. Мультивыбор, по умолчанию все. */
+    val logLevels: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        .apply { addAll(LogLevel.entries.map { it.key }) }
     val pingMs = java.util.concurrent.ConcurrentHashMap<String, Int>()
     val country = java.util.concurrent.ConcurrentHashMap<String, String>()
     var gen = 0
@@ -94,10 +113,19 @@ object AppState {
     private var nextUid = 1
     @Volatile var crashedBefore = false
 
-    fun note(line: String) {
-        log.add(LogLine(System.currentTimeMillis(), line))
+    fun note(line: String) = add(LogLevel.INFO, line)
+    fun info(line: String) = add(LogLevel.INFO, line)
+    fun warn(line: String) = add(LogLevel.WARNING, line)
+    fun error(line: String) = add(LogLevel.ERROR, line)
+    fun debug(line: String) = add(LogLevel.DEBUG, line)
+
+    private fun add(level: LogLevel, line: String) {
+        log.add(LogLine(System.currentTimeMillis(), line, level.key))
         while (log.size > 200) log.removeAt(0)
     }
+
+    /** Записи журнала, прошедшие фильтр по уровням, в порядке поступления. */
+    fun logShown(): List<LogLine> = log.filter { it.level in logLevels }
 
     fun addChain(): Chain {
         val c = Chain(nextUid++, "Цепочка ${chains.size + 1}")
@@ -137,7 +165,8 @@ object AppState {
                 .put("ips", JSONArray(c.ips)).put("hops", hops))
         }
         root.put("servers", ss).put("chains", cc)
-            .put("reannounce", reannounce).put("bypass", bypass).put("theme", theme).put("next", nextUid)
+            .put("reannounce", reannounce).put("bypass", bypass).put("theme", theme)
+            .put("tour_done", tourDone).put("next", nextUid)
         File(ctx.filesDir, "state.json").writeText(root.toString())
     }
 
@@ -191,6 +220,7 @@ object AppState {
             reannounce = root.optInt("reannounce", 60).coerceIn(15, 600)
             bypass = root.optBoolean("bypass", true)
             theme = if (root.optString("theme", "dark") == "light") "light" else "dark"
+            tourDone = root.optBoolean("tour_done", false)
             nextUid = root.optInt("next", nextUid)
             gen++
         } catch (_: Exception) {

@@ -1,11 +1,15 @@
 package ru.lazeyka.app
 
 import android.Manifest
+import android.animation.ValueAnimator
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.VpnService
@@ -14,6 +18,10 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -22,6 +30,7 @@ import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ScrollView
@@ -39,8 +48,10 @@ class MainActivity : AppCompatActivity() {
     private enum class Page { CONNECT, SERVERS, CHAINS, SETTINGS, LOGS }
 
     private val ui = Handler(Looper.getMainLooper())
+    private lateinit var rootFrame: FrameLayout
     private lateinit var drawer: DrawerLayout
     private lateinit var pageRoot: LinearLayout
+    private lateinit var pageScroll: ScrollView
     private lateinit var heading: TextView
     private val navButtons = ArrayList<Button>()
     private var page = Page.CONNECT
@@ -52,11 +63,11 @@ class MainActivity : AppCompatActivity() {
         if (!addServers(text)) askServer(text)
     }
     private val askCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
-        if (ok) openScanner() else AppState.note("Камера не разрешена — QR-код прочитать не удалось.")
+        if (ok) openScanner() else AppState.warn("Камера не разрешена — QR-код прочитать не удалось.")
     }
     private val vpnAsk = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         if (it.resultCode == RESULT_OK) startService(Intent(this, TunnelService::class.java))
-        else AppState.note("Подключение не включено. Телефон остался в обычной сети.")
+        else AppState.warn("Подключение не включено. Телефон остался в обычной сети.")
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -69,8 +80,8 @@ class MainActivity : AppCompatActivity() {
         savedInstanceState?.let { page = Page.entries.getOrElse(it.getInt("page", 0)) { Page.CONNECT } }
         TunnelService.guardBackgroundThreads()
         Probe.start()
-        if (!Crypto.ready) AppState.note("Проверка шифрования не прошла. Подключение отключено.")
-        if (AppState.crashedBefore) AppState.note("Прошлое подключение оборвалось. Телефон уже в обычной сети.")
+        if (!Crypto.ready) AppState.error("Проверка шифрования не прошла. Подключение отключено.")
+        if (AppState.crashedBefore) AppState.warn("Прошлое подключение оборвалось. Телефон уже в обычной сети.")
         paintSystemBars()
 
         drawer = DrawerLayout(this)
@@ -81,6 +92,7 @@ class MainActivity : AppCompatActivity() {
         val bar = row()
         bar.setPadding(dp(12), dp(12), dp(12), dp(4))
         val menu = button("Меню", false)
+        menu.tag = "tour-menu"
         menu.layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
@@ -93,6 +105,7 @@ class MainActivity : AppCompatActivity() {
         content.addView(bar)
 
         val scroll = ScrollView(this)
+        pageScroll = scroll
         scroll.isFillViewport = true
         scroll.isVerticalScrollBarEnabled = true
         pageRoot = col()
@@ -122,9 +135,18 @@ class MainActivity : AppCompatActivity() {
 
         drawer.addView(content, DrawerLayout.LayoutParams(DrawerLayout.LayoutParams.MATCH_PARENT, DrawerLayout.LayoutParams.MATCH_PARENT))
         drawer.addView(side)
-        setContentView(drawer)
+        // Обёртка нужна обучению: подсветка и подписи ложатся поверх интерфейса.
+        rootFrame = FrameLayout(this)
+        rootFrame.addView(drawer, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        setContentView(rootFrame)
         show()
         ui.post(tick)
+        Tile.request(this)
+        // Тап по плитке в шторке, когда подключение не настроено.
+        if (intent?.getStringExtra(EXTRA_ACTION) == "connect") {
+            ui.post { if (!AppState.enabled) toggle() }
+        }
+        if (!AppState.tourDone) ui.postDelayed({ startTour() }, 700)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -134,6 +156,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         ui.removeCallbacks(tick)
+        tour?.close()
+        tour = null
         super.onDestroy()
     }
 
@@ -265,6 +289,7 @@ class MainActivity : AppCompatActivity() {
         pageRoot.addView(power)
 
         val check = button("Проверить подключение", false)
+        check.tag = "tour-check"
         check.layoutParams = fullLp(top = 12, bottom = 0)
         check.setOnClickListener { runChecks(check) }
         pageRoot.addView(check)
@@ -390,7 +415,7 @@ class MainActivity : AppCompatActivity() {
         checkAll.layoutParams = fullLp(top = 4, bottom = 0)
         checkAll.setOnClickListener {
             Probe.checkNow()
-            AppState.note("Проверяю все серверы заново.")
+            AppState.debug("Проверяю все серверы заново.")
         }
         pageRoot.addView(checkAll)
         val keys = row()
@@ -399,6 +424,7 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(12) }
         val paste = button("Вставить ключ", true)
+        paste.tag = "tour-paste"
         val qr = button("Сканировать QR-код", false)
         addWeighted(keys, paste, 0)
         addWeighted(keys, qr, 8)
@@ -420,6 +446,7 @@ class MainActivity : AppCompatActivity() {
         }
         for (c in AppState.chains.toList()) pageRoot.addView(chainBlock(c))
         val newer = button("Новая цепочка", true)
+        newer.tag = "tour-newchain"
         newer.layoutParams = fullLp(top = 4, bottom = 0)
         newer.setOnClickListener { AppState.addChain(); AppState.save(this); show() }
         pageRoot.addView(newer)
@@ -670,7 +697,7 @@ class MainActivity : AppCompatActivity() {
         if (index !in c.hops.indices) return
         val hop = c.hops[index]
         val pool = AppState.servers.toList()
-        if (pool.isEmpty()) { AppState.note("Сначала добавьте сервер."); return }
+        if (pool.isEmpty()) { AppState.warn("Сначала добавьте сервер."); return }
 
         // Работаем с копией: «Отмена» не должна менять звено.
         val choices = hop.choices.map { it.copy() }.toMutableList()
@@ -765,7 +792,7 @@ class MainActivity : AppCompatActivity() {
         }
         remove.setOnClickListener {
             if (choices.size <= 1) {
-                AppState.note("В звене должен остаться хотя бы один сервер.")
+                AppState.warn("В звене должен остаться хотя бы один сервер.")
                 return@setOnClickListener
             }
             choices.removeAt(pick.coerceIn(choices.indices))
@@ -882,7 +909,7 @@ class MainActivity : AppCompatActivity() {
             AppState.reannounce = sec.text.toString().toIntOrNull()?.coerceIn(15, 600) ?: 60
             sec.setText(AppState.reannounce.toString())
             AppState.save(this)
-            AppState.note("Настройки сохранены.")
+            AppState.debug("Настройки сохранены.")
         }
         main.addView(save)
         pageRoot.addView(card(main))
@@ -907,6 +934,17 @@ class MainActivity : AppCompatActivity() {
         status.setPadding(0, dp(10), 0, 0)
         up.addView(status)
         pageRoot.addView(card(up))
+
+        // --- обучение ---
+        val tour = plainCol()
+        tour.addView(section("Обучение"))
+        tour.addView(muted("Короткий тур по приложению: что за кнопки и вкладки, простыми словами. Его можно пройти сколько угодно раз."))
+        val tourBtn = button("Обучение", true)
+        tourBtn.tag = "tour-training"
+        tourBtn.layoutParams = fullLp(top = 12, bottom = 0)
+        tourBtn.setOnClickListener { startTour() }
+        tour.addView(tourBtn)
+        pageRoot.addView(card(tour))
 
         // --- справка ---
         val help = plainCol()
@@ -963,7 +1001,7 @@ class MainActivity : AppCompatActivity() {
                         updateState = "Открыт установщик. Подтвердите установку."
                     } catch (e: Exception) {
                         updateState = e.message ?: "Не удалось открыть установщик."
-                        AppState.note("Обновление: $updateState")
+                        AppState.error("Обновление: $updateState")
                     }
                     finishUpdate(btn)
                 }
@@ -971,7 +1009,7 @@ class MainActivity : AppCompatActivity() {
                 val msg = e.message ?: "Не удалось обновить приложение."
                 ui.post {
                     updateState = msg
-                    AppState.note("Обновление: $msg")
+                    AppState.error("Обновление: $msg")
                     finishUpdate(btn)
                 }
             }
@@ -992,16 +1030,69 @@ class MainActivity : AppCompatActivity() {
     private var logAtBottom = true
     private var logScrollY = 0
 
+    /** Цвет строки журнала по уровню: отладка — приглушённая, ошибки — красные. */
+    private fun levelColor(level: LogLevel): Int = when (level) {
+        LogLevel.DEBUG -> MUTED
+        LogLevel.INFO -> INK
+        LogLevel.WARNING -> AMBER
+        LogLevel.ERROR -> BAD
+    }
+
+    private fun logLineText(l: LogLine): String = "${localClock(l.at)} ${l.levelOf.short} ${l.text}"
+
     private fun logTextNow(): String =
-        AppState.log.joinToString("\n") { "${localClock(it.at)} ${it.text}" }.ifBlank { "Записей пока нет." }
+        AppState.logShown().joinToString("\n") { logLineText(it) }.ifBlank { "Записей пока нет." }
+
+    /** Тот же текст, но каждая строка раскрашена по уровню. */
+    private fun logSpanNow(): CharSequence {
+        val shown = AppState.logShown()
+        if (shown.isEmpty()) return "Записей пока нет."
+        val sb = SpannableStringBuilder()
+        for ((i, l) in shown.withIndex()) {
+            if (i > 0) sb.append('\n')
+            val start = sb.length
+            sb.append(logLineText(l))
+            sb.setSpan(
+                ForegroundColorSpan(levelColor(l.levelOf)),
+                start,
+                sb.length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+        }
+        return sb
+    }
 
     private fun pageLogs() {
         val box = plainCol()
         val zone = java.time.ZoneId.systemDefault().id
+        val shown = AppState.logShown().size
         box.addView(
-            muted("Записей: ${AppState.log.size}. Время показано по часам телефона ($zone).")
+            muted("Показано: $shown из ${AppState.log.size}. Время по часам телефона ($zone).")
                 .apply { setPadding(0, 0, 0, dp(8)) },
         )
+
+        // Фильтр по уровням: можно оставить один или несколько.
+        box.addView(section("Уровни"))
+        val chips = row()
+        chips.tag = "tour-logfilter"
+        for (lv in LogLevel.entries) {
+            val on = lv.key in AppState.logLevels
+            val chip = button(lv.title, false)
+            chip.textSize = 12f
+            chip.tag = "chip-${lv.key}"
+            chip.setPadding(dp(4), dp(8), dp(4), dp(8))
+            chip.background = round(if (on) levelColor(lv) else CARD2, if (on) 0 else STROKE)
+            chip.setTextColor(if (on) BG else INK)
+            chip.setOnClickListener {
+                if (!AppState.logLevels.add(lv.key)) AppState.logLevels.remove(lv.key)
+                // Совсем без уровней смотреть нечего — последний не выключаем.
+                if (AppState.logLevels.isEmpty()) AppState.logLevels.add(lv.key)
+                AppState.touch()
+                show()
+            }
+            addWeighted(chips, chip, 6)
+        }
+        box.addView(chips)
 
         val scroll = ScrollView(this)
         scroll.layoutParams = LinearLayout.LayoutParams(
@@ -1009,7 +1100,9 @@ class MainActivity : AppCompatActivity() {
             dp(420),
         )
         scroll.setBackgroundColor(FIELD)
-        val view = label(logTextNow(), 13, MUTED, false)
+        val view = TextView(this)
+        view.text = logSpanNow()
+        view.textSize = 13f
         view.typeface = Typeface.MONOSPACE
         view.tag = "log-view"
         view.setTextIsSelectable(true)
@@ -1055,7 +1148,7 @@ class MainActivity : AppCompatActivity() {
         val fresh = logTextNow()
         if (!force && view.text.toString() == fresh) return
         val keepAtBottom = !scroll.canScrollVertically(1)
-        view.text = fresh
+        view.text = logSpanNow()
         scroll.post {
             if (keepAtBottom) scroll.fullScroll(View.FOCUS_DOWN) else scroll.scrollTo(0, logScrollY)
         }
@@ -1111,17 +1204,19 @@ class MainActivity : AppCompatActivity() {
         if (AppState.enabled) {
             startService(Intent(this, TunnelService::class.java).setAction(TunnelService.ACTION_STOP))
             AppState.enabled = false
+            Tile.request(this)
             refreshLive()
             return
         }
         if (AppState.chains.none { it.hops.isNotEmpty() }) {
-            AppState.note("Сначала добавьте цепочку и звено.")
+            AppState.warn("Сначала добавьте цепочку и звено.")
             return
         }
         for (c in AppState.chains) if (c.hops.isNotEmpty()) {
             c.ready = false
             c.phase = "ожидает инициализации"
         }
+        AppState.info("Включаю подключение.")
         val prep = VpnService.prepare(this)
         if (prep != null) vpnAsk.launch(prep) else startService(Intent(this, TunnelService::class.java))
     }
@@ -1130,7 +1225,7 @@ class MainActivity : AppCompatActivity() {
         val clip = getSystemService(ClipboardManager::class.java).primaryClip
         val text = clip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty().trim()
         if (text.isEmpty()) {
-            AppState.note("Скопируйте ключ сервера на сайте — тогда его можно будет вставить сюда.")
+            AppState.warn("Скопируйте ключ сервера на сайте — тогда его можно будет вставить сюда.")
             askServer("")
             return
         }
@@ -1154,7 +1249,7 @@ class MainActivity : AppCompatActivity() {
     private fun addServers(text: String): Boolean {
         val list = AppState.parseServers(text)
         if (list.isEmpty()) {
-            AppState.note("В тексте нет ключа сервера.")
+            AppState.warn("В тексте нет ключа сервера.")
             return false
         }
         for (s in list) {
@@ -1176,7 +1271,7 @@ class MainActivity : AppCompatActivity() {
     private fun addHop(c: Chain) {
         val servers = AppState.servers.toList()
         if (servers.isEmpty()) {
-            AppState.note("Сначала добавьте сервер.")
+            AppState.warn("Сначала добавьте сервер.")
             return
         }
         builder()
@@ -1331,7 +1426,295 @@ class MainActivity : AppCompatActivity() {
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
+    // --- обучение при первом запуске -------------------------------------
+
+    private data class TourStep(val title: String, val text: String, val page: Page, val tag: String)
+
+    private var tour: Tour? = null
+
+    private val tourSteps = listOf(
+        TourStep(
+            "Меню",
+            "Слева — меню: подключение, серверы, цепочки, настройки и журнал. " +
+                "Обучение само переключает вкладки — просто нажимайте «Далее».",
+            Page.CONNECT, "tour-menu",
+        ),
+        TourStep(
+            "Главный экран",
+            "Это экран подключения. Здесь крупно видно состояние: не подключено, " +
+                "подключается, подключено или ошибка.",
+            Page.CONNECT, "conn-status",
+        ),
+        TourStep(
+            "Включить и выключить",
+            "Большая кнопка включает и выключает подключение. Пока она не нажата, " +
+                "телефон работает в обычной сети. То же самое можно сделать плиткой " +
+                "«Лазейка» в шторке быстрых настроек.",
+            Page.CONNECT, "conn-power",
+        ),
+        TourStep(
+            "Серверы",
+            "Серверы добавляют ключом из кабинета. Скопируйте ключ на сайте и нажмите " +
+                "«Вставить ключ». Кнопка с QR-кодом делает то же самое камерой.",
+            Page.SERVERS, "tour-paste",
+        ),
+        TourStep(
+            "Цепочки",
+            "Цепочка — это путь трафика: через какие серверы он идёт и что именно " +
+                "направлять. Начните с «Новая цепочка», внутри выберите звенья и " +
+                "приложения, домены или адреса.",
+            Page.CHAINS, "tour-newchain",
+        ),
+        TourStep(
+            "Настройки",
+            "Здесь тема, обход, смена сервера и обновление приложения. Кнопка «Обучение» " +
+                "запускает этот тур заново — если что-то забудете.",
+            Page.SETTINGS, "tour-training",
+        ),
+        TourStep(
+            "Журнал",
+            "Журнал показывает, что происходит. Уровни включаются и выключаются, строки " +
+                "раскрашены по важности. Если что-то не работает — скопируйте журнал.",
+            Page.LOGS, "tour-logfilter",
+        ),
+    )
+
+    private fun startTour() {
+        if (tour != null) return
+        val t = Tour()
+        tour = t
+        t.start()
+    }
+
+    private fun finishTour(markDone: Boolean) {
+        tour?.close()
+        tour = null
+        if (markDone) {
+            AppState.tourDone = true
+            AppState.save(this)
+            AppState.info("Обучение пройдено.")
+        }
+        AppState.touch()
+        show()
+    }
+
+    /** Подсветка с красной пульсацией и подписью поверх интерфейса. */
+    private inner class Tour {
+        private val overlay = FrameLayout(this@MainActivity)
+        private val spotlight = Spotlight(this@MainActivity)
+        private val card = LinearLayout(this@MainActivity)
+        private val counter = label("", 12, MUTED, false)
+        private val title = label("", 17, INK, true)
+        private val body = label("", 14, INK, false)
+        private val backBtn = button("Назад", false)
+        private val nextBtn = button("Далее", true)
+        private var index = 0
+
+        fun start() {
+            overlay.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+            overlay.isClickable = true
+            overlay.addView(
+                spotlight,
+                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
+            )
+
+            card.orientation = LinearLayout.VERTICAL
+            card.setPadding(dp(16), dp(12), dp(16), dp(12))
+            card.background = round(CARD, Color.parseColor(if (AppState.theme == "light") "#c23616" else "#ff5a5a"))
+            card.elevation = dp(8).toFloat()
+            card.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                leftMargin = dp(16)
+                rightMargin = dp(16)
+                topMargin = dp(120)
+            }
+            title.setTextColor(ACCENT)
+            body.setLineSpacing(0f, 1.15f)
+            card.addView(counter)
+            card.addView(title)
+            body.setPadding(0, dp(6), 0, dp(10))
+            card.addView(body)
+
+            val tools = row()
+            val skip = button("Пропустить", false)
+            skip.textSize = 13f
+            skip.setOnClickListener { finishTour(true) }
+            backBtn.textSize = 13f
+            backBtn.setOnClickListener {
+                if (index > 0) {
+                    index--
+                    drawStep()
+                }
+            }
+            nextBtn.textSize = 13f
+            nextBtn.setOnClickListener {
+                if (index + 1 >= tourSteps.size) finishTour(true)
+                else {
+                    index++
+                    drawStep()
+                }
+            }
+            tools.addView(skip)
+            tools.addView(View(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+            })
+            tools.addView(backBtn)
+            val gap = View(this@MainActivity).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) }
+            tools.addView(gap)
+            tools.addView(nextBtn)
+            card.addView(tools)
+
+            overlay.addView(card)
+            rootFrame.addView(overlay)
+            index = 0
+            drawStep()
+        }
+
+        fun close() {
+            try {
+                rootFrame.removeView(overlay)
+            } catch (_: Exception) {
+            }
+        }
+
+        private fun drawStep() {
+            val step = tourSteps[index]
+            counter.text = "Обучение · шаг ${index + 1} из ${tourSteps.size}"
+            title.text = step.title
+            body.text = step.text
+            backBtn.visibility = if (index == 0) View.GONE else View.VISIBLE
+            nextBtn.text = if (index + 1 >= tourSteps.size) "Готово" else "Далее"
+            spotlight.hole = RectF()
+            spotlight.invalidate()
+            // Сначала показываем нужную вкладку, затем ловим уже созданную цель.
+            if (page != step.page) {
+                page = step.page
+                drawn = -1
+                show()
+            }
+            ui.postDelayed({ locate(step) }, 140)
+        }
+
+        private fun locate(step: TourStep) {
+            val target = pageRoot.findViewWithTag<View>(step.tag)
+                ?: rootFrame.findViewWithTag<View>(step.tag)
+            if (target == null) {
+                placeCard(RectF())
+                return
+            }
+            // Прокручиваем страницу так, чтобы подсвеченный элемент был виден.
+            var y = 0
+            var v: View? = target
+            while (v != null && v !== pageRoot) {
+                y += v.top
+                v = v.parent as? View
+            }
+            pageScroll.smoothScrollTo(0, (y - dp(90)).coerceAtLeast(0))
+            ui.postDelayed({ highlight(target) }, 320)
+        }
+
+        private fun highlight(target: View) {
+            val t = IntArray(2)
+            target.getLocationInWindow(t)
+            val o = IntArray(2)
+            overlay.getLocationInWindow(o)
+            val pad = dp(4)
+            val r = RectF(
+                (t[0] - o[0] - pad).toFloat(),
+                (t[1] - o[1] - pad).toFloat(),
+                (t[0] - o[0] + target.width + pad).toFloat(),
+                (t[1] - o[1] + target.height + pad).toFloat(),
+            )
+            spotlight.hole = r
+            spotlight.invalidate()
+            placeCard(r)
+        }
+
+        /** Подпись ставится под элементом, а если места нет — над ним. */
+        private fun placeCard(r: RectF) {
+            val lp = card.layoutParams as FrameLayout.LayoutParams
+            card.post {
+                val below = if (r.isEmpty) overlay.height / 2 - card.height / 2
+                else (r.bottom + dp(12)).toInt()
+                val fitsBelow = !r.isEmpty &&
+                    r.bottom + dp(12) + card.height + dp(16) < overlay.height
+                lp.topMargin = when {
+                    r.isEmpty -> (overlay.height - card.height) / 2
+                    fitsBelow -> below
+                    else -> (r.top - dp(12) - card.height).coerceAtLeast(dp(8).toFloat()).toInt()
+                }.coerceIn(dp(8), (overlay.height - card.height - dp(8)).coerceAtLeast(dp(8)))
+                card.layoutParams = lp
+            }
+        }
+    }
+
+    /** Затемнение вокруг подсвеченного места и пульсирующая красная рамка. */
+    private inner class Spotlight(ctx: android.content.Context) : View(ctx) {
+        var hole = RectF()
+        private var pulse = 0f
+        private val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 850
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            addUpdateListener {
+                pulse = it.animatedValue as Float
+                invalidate()
+            }
+        }
+        private val dim = Paint().apply { color = Color.parseColor("#d0101319") }
+
+        init {
+            setWillNotDraw(false)
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            anim.start()
+        }
+
+        override fun onDetachedFromWindow() {
+            anim.cancel()
+            super.onDetachedFromWindow()
+        }
+
+        override fun onDraw(c: Canvas) {
+            if (hole.isEmpty) {
+                c.drawColor(Color.parseColor("#d0101319"))
+                return
+            }
+            c.drawRect(0f, 0f, width.toFloat(), hole.top, dim)
+            c.drawRect(0f, hole.bottom, width.toFloat(), height.toFloat(), dim)
+            c.drawRect(0f, hole.top, hole.left, hole.bottom, dim)
+            c.drawRect(hole.right, hole.top, width.toFloat(), hole.bottom, dim)
+            val radius = dp(14).toFloat()
+            val grow = dp(4).toFloat() + dp(10).toFloat() * pulse
+            val halo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = dp(2).toFloat()
+                color = Color.parseColor("#ff5a5a")
+                alpha = (60 + 80 * pulse).toInt()
+            }
+            c.drawRoundRect(
+                RectF(hole.left - grow, hole.top - grow, hole.right + grow, hole.bottom + grow),
+                radius + grow, radius + grow, halo,
+            )
+            val frame = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = dp(3).toFloat()
+                color = Color.parseColor("#ff5a5a")
+                alpha = (150 + 105 * pulse).toInt()
+            }
+            c.drawRoundRect(hole, radius, radius, frame)
+        }
+    }
+
     companion object {
+        const val EXTRA_ACTION = "action"
         // Цвета интерфейса: заполняются в applyTheme() под выбранную тему.
         @JvmField var BG = Color.parseColor("#12151c")
         @JvmField var CARD = Color.parseColor("#1c2230")

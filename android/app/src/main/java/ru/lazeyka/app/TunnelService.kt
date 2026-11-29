@@ -30,7 +30,7 @@ class TunnelService : VpnService() {
             try {
                 runTunnel()
             } catch (_: Exception) {
-                AppState.note("Подключение оборвалось. Телефон снова в обычной сети.")
+                AppState.warn("Подключение оборвалось. Телефон снова в обычной сети.")
             } finally {
                 shutdown()
             }
@@ -52,15 +52,17 @@ class TunnelService : VpnService() {
         val fd = b.establish()
         if (fd == null) {
             AppState.enabled = false
-            AppState.note("Система не разрешила подключение. Телефон остался в обычной сети.")
+            AppState.error("Система не разрешила подключение. Телефон остался в обычной сети.")
+            Tile.request(this)
             return
         }
         tun = fd
         AppState.enabled = true
+        Tile.request(this)
         val nat = TunNat(this, java.io.FileInputStream(fd.fileDescriptor), java.io.FileOutputStream(fd.fileDescriptor))
         this.nat = nat
         nat.start()
-        AppState.note("Подключение включено. Жду ответа цепочки.")
+        AppState.info("Подключение включено. Жду ответа цепочки.")
         while (AppState.enabled && nat.running) {
             Engine.tick()
             // Узел забывает цепочку через 150 секунд без объявлений, поэтому
@@ -79,7 +81,7 @@ class TunnelService : VpnService() {
     }
 
     override fun onRevoke() {
-        AppState.note("Система забрала подключение. Телефон снова в обычной сети.")
+        AppState.warn("Система забрала подключение. Телефон снова в обычной сети.")
         shutdown()
     }
 
@@ -100,6 +102,7 @@ class TunnelService : VpnService() {
             tun = null
             File(filesDir, "tunnel-armed").delete()
             File(filesDir, "tunnel-clean").writeText("1")
+            Tile.request(this)
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
         if (instance === this) instance = null
@@ -139,7 +142,7 @@ class TunnelService : VpnService() {
                     previous?.uncaughtException(t, e)
                 } else {
                     android.util.Log.e("Lazeyka", "сбой в потоке ${t.name}: ${e.javaClass.simpleName}", e)
-                    AppState.note("Произошёл сбой, но подключение продолжает работать.")
+                    AppState.error("Произошёл сбой, но подключение продолжает работать.")
                 }
             }
         }

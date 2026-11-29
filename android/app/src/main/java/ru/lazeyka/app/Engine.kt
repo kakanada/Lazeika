@@ -148,7 +148,7 @@ object Engine {
                 val cur = synchronized(lock) { live[c.uid] }
                 c.ready = cur?.ready == true
                 c.phase = if (c.ready) "меняет цепочку" else "ошибка подключения"
-                AppState.note("Цепочка «${c.name}» не подключилась.")
+                AppState.warn("Цепочка «${c.name}» не подключилась.")
                 fastRetry = true
             }
         }
@@ -161,7 +161,7 @@ object Engine {
     private fun failed(c: Chain, keep: Boolean, why: String) {
         c.ready = keep
         c.phase = if (keep) "меняет цепочку" else "ошибка подключения"
-        AppState.note("Цепочка «${c.name}» не подключилась: $why" + if (keep) " Прежняя цепочка продолжает работать." else "")
+        AppState.warn("Цепочка «${c.name}» не подключилась: $why" + if (keep) " Прежняя цепочка продолжает работать." else "")
     }
 
     @Volatile private var fastRetry = false
@@ -463,7 +463,8 @@ object Engine {
         c.ready = true
         c.phase = "работает"
         android.util.Log.i("Lazeyka", "цепочка «${c.name}»: протокол v$proto")
-        AppState.note("Цепочка «${c.name}» подключена через ${srv.title()}.")
+        AppState.debug("Цепочка «${c.name}»: протокол v$proto, путь ${cur.path}, TLS $sni:$port")
+        AppState.info("Цепочка «${c.name}» подключена через ${srv.title()}.")
     }
 
     private class LiveView(
@@ -657,7 +658,7 @@ object Engine {
             c.ready = false
             c.phase = "ожидает инициализации"
         }
-        AppState.note("Цепочка «${c.name}» подключается заново.")
+        AppState.info("Цепочка «${c.name}» подключается заново.")
         if (!AppState.enabled) return
         thread(name = "reannounce", isDaemon = true) {
             try {
@@ -666,7 +667,7 @@ object Engine {
                 val cur = synchronized(lock) { live[c.uid] }
                 c.ready = cur?.ready == true
                 c.phase = if (c.ready) "меняет цепочку" else "ошибка подключения"
-                AppState.note("Цепочка «${c.name}» не подключилась.")
+                AppState.warn("Цепочка «${c.name}» не подключилась.")
             }
         }
     }

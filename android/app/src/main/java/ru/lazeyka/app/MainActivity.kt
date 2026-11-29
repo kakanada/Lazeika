@@ -9,6 +9,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -28,6 +29,7 @@ import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.WindowCompat
 import androidx.drawerlayout.widget.DrawerLayout
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
@@ -40,6 +42,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var drawer: DrawerLayout
     private lateinit var pageRoot: LinearLayout
     private lateinit var heading: TextView
+    private val navButtons = ArrayList<Button>()
     private var page = Page.CONNECT
     private var drawn = -1
     private val openChains = HashSet<Int>()
@@ -49,52 +52,71 @@ class MainActivity : AppCompatActivity() {
         if (!addServers(text)) askServer(text)
     }
     private val askCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
-        if (ok) openScanner() else AppState.note("Камера не разрешена, QR не прочитать.")
+        if (ok) openScanner() else AppState.note("Камера не разрешена — QR-код прочитать не удалось.")
     }
     private val vpnAsk = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         if (it.resultCode == RESULT_OK) startService(Intent(this, TunnelService::class.java))
-        else AppState.note("Подключение не включено. Сеть телефона не менялась.")
+        else AppState.note("Подключение не включено. Телефон остался в обычной сети.")
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        TunnelService.guardBackgroundThreads()
+        // Тему и цвета надо выбрать до super.onCreate: дальше строится весь
+        // интерфейс. Выбор хранится в state.json.
         AppState.load(this)
+        applyTheme()
+        super.onCreate(savedInstanceState)
+        // При смене темы экран пересоздаётся; возвращаем ту же страницу.
+        savedInstanceState?.let { page = Page.entries.getOrElse(it.getInt("page", 0)) { Page.CONNECT } }
+        TunnelService.guardBackgroundThreads()
         Probe.start()
         if (!Crypto.ready) AppState.note("Проверка шифрования не прошла. Подключение отключено.")
-        if (AppState.crashedBefore) AppState.note("Прошлое подключение оборвалось. Сеть телефона уже обычная.")
+        if (AppState.crashedBefore) AppState.note("Прошлое подключение оборвалось. Телефон уже в обычной сети.")
+        paintSystemBars()
 
         drawer = DrawerLayout(this)
         val content = LinearLayout(this)
         content.orientation = LinearLayout.VERTICAL
         content.setBackgroundColor(BG)
+
         val bar = row()
-        bar.setPadding(dp(8), dp(12), dp(12), dp(8))
+        bar.setPadding(dp(12), dp(12), dp(12), dp(4))
         val menu = button("Меню", false)
+        menu.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { rightMargin = dp(12) }
         menu.setOnClickListener { drawer.openDrawer(Gravity.START) }
         bar.addView(menu)
         heading = label("Подключение", 20, INK, true)
-        heading.setPadding(dp(8), 0, 0, 0)
+        heading.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         bar.addView(heading)
         content.addView(bar)
+
         val scroll = ScrollView(this)
+        scroll.isFillViewport = true
+        scroll.isVerticalScrollBarEnabled = true
         pageRoot = col()
         scroll.addView(pageRoot)
         content.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
         val side = col()
         side.setBackgroundColor(CARD)
-        side.layoutParams = DrawerLayout.LayoutParams(dp(260), DrawerLayout.LayoutParams.MATCH_PARENT, Gravity.START)
+        side.layoutParams = DrawerLayout.LayoutParams(dp(280), DrawerLayout.LayoutParams.MATCH_PARENT, Gravity.START)
         side.addView(label("Лазейка", 22, ACCENT, true).apply { setPadding(0, dp(8), 0, dp(16)) })
         for (item in Page.entries) {
             val b = button(titleOf(item), false)
             b.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            b.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
             b.setOnClickListener {
                 page = item
                 drawer.closeDrawer(Gravity.START)
                 drawn = -1
                 show()
             }
+            navButtons.add(b)
             side.addView(b)
         }
 
@@ -105,9 +127,54 @@ class MainActivity : AppCompatActivity() {
         ui.post(tick)
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putInt("page", page.ordinal)
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onDestroy() {
         ui.removeCallbacks(tick)
         super.onDestroy()
+    }
+
+    private fun applyTheme() {
+        val light = AppState.theme == "light"
+        setTheme(if (light) R.style.AppThemeLight else R.style.AppTheme)
+        val dark = !light
+        BG = Color.parseColor(if (dark) "#12151c" else "#eef1f6")
+        CARD = Color.parseColor(if (dark) "#1c2230" else "#ffffff")
+        CARD2 = Color.parseColor(if (dark) "#2a3345" else "#e2e8f1")
+        FIELD = Color.parseColor(if (dark) "#10141c" else "#f7f9fc")
+        STROKE = Color.parseColor(if (dark) "#2c3648" else "#cfd8e3")
+        INK = Color.parseColor(if (dark) "#e8edf5" else "#17202e")
+        MUTED = Color.parseColor(if (dark) "#a9b4c4" else "#5b6a7e")
+        AMBER = Color.parseColor(if (dark) "#e0a15a" else "#a96416")
+        ACCENT = Color.parseColor(if (dark) "#e0a15a" else "#b26a1f")
+        ON_ACCENT = Color.parseColor(if (dark) "#24180d" else "#ffffff")
+        OK = Color.parseColor(if (dark) "#9ddeb6" else "#1c7a4c")
+        BAD = Color.parseColor(if (dark) "#f0b4b0" else "#b3261e")
+    }
+
+    private fun paintSystemBars() {
+        window.statusBarColor = BG
+        window.navigationBarColor = BG
+        val light = AppState.theme == "light"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility =
+                if (light) View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR else 0
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = window.decorView.systemUiVisibility or
+                (if (light) View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR else 0)
+        }
+        try {
+            val c = WindowCompat.getInsetsController(window, window.decorView)
+            c.isAppearanceLightStatusBars = light
+            c.isAppearanceLightNavigationBars = light
+        } catch (_: Exception) {
+        }
     }
 
     private val tick = object : Runnable {
@@ -120,6 +187,7 @@ class MainActivity : AppCompatActivity() {
     private fun show() {
         drawn = AppState.gen
         heading.text = titleOf(page)
+        paintNav()
         pageRoot.removeAllViews()
         when (page) {
             Page.CONNECT -> pageConnect()
@@ -130,17 +198,27 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** Текущая страница подсвечена в боковом меню. */
+    private fun paintNav() {
+        Page.entries.forEachIndexed { i, p ->
+            val b = navButtons.getOrNull(i) ?: return@forEachIndexed
+            val active = p == page
+            b.background = round(if (active) ACCENT else CARD2, if (active) 0 else STROKE)
+            b.setTextColor(if (active) ON_ACCENT else INK)
+        }
+    }
+
     private fun titleOf(p: Page) = when (p) {
         Page.CONNECT -> "Подключение"
         Page.SERVERS -> "Серверы"
         Page.CHAINS -> "Цепочки"
         Page.SETTINGS -> "Настройки"
-        Page.LOGS -> "Логи"
+        Page.LOGS -> "Журнал"
     }
 
     private fun stateColor(state: String) = when (state) {
-        "работает" -> OK
-        "ошибка подключения" -> BAD
+        "Подключено" -> OK
+        "Ошибка подключения" -> BAD
         else -> AMBER
     }
 
@@ -150,43 +228,56 @@ class MainActivity : AppCompatActivity() {
         else -> AMBER
     }
 
+    /** Понятное название состояния цепочки вместо внутреннего. */
+    private fun phaseText(phase: String) = when (phase) {
+        "не подключена" -> "Не подключена"
+        "ожидает инициализации" -> "Готовится"
+        "меняет цепочку" -> "Меняет сервер"
+        "ошибка подключения" -> "Ошибка подключения"
+        "работает" -> "Работает"
+        else -> phase.replaceFirstChar { it.uppercase() }
+    }
+
     private fun pageConnect() {
         val state = Engine.linkState()
         val st = label(state, 28, stateColor(state), true)
         st.tag = "conn-status"
         st.gravity = Gravity.CENTER
-        st.setPadding(0, dp(48), 0, dp(12))
+        st.setPadding(0, dp(24), 0, dp(8))
         pageRoot.addView(st)
         val detail = label(Engine.linkDetail(), 14, MUTED, false)
         detail.tag = "conn-detail"
         detail.gravity = Gravity.CENTER
-        detail.setPadding(dp(24), 0, dp(24), dp(8))
+        detail.setLineSpacing(0f, 1.15f)
+        detail.setPadding(dp(8), 0, dp(8), dp(8))
         pageRoot.addView(detail)
         val route = label(Engine.routeLine(), 15, INK, false)
         route.tag = "conn-route"
         route.gravity = Gravity.CENTER
-        route.setPadding(dp(24), 0, dp(24), dp(24))
+        route.setPadding(dp(8), 0, dp(8), dp(20))
         route.visibility = if (route.text.isBlank()) View.GONE else View.VISIBLE
         pageRoot.addView(route)
+
         val power = button(if (AppState.enabled) "Отключить" else "Подключить", true)
         power.tag = "conn-power"
+        power.layoutParams = fullLp(top = 8, bottom = 0)
         power.setOnClickListener { toggle() }
-        val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-        lp.leftMargin = dp(24); lp.rightMargin = dp(24)
-        power.layoutParams = lp
         pageRoot.addView(power)
-        val check = button("Проверить соединение", false)
-        check.textSize = 14f
-        check.layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { leftMargin = dp(24); rightMargin = dp(24); topMargin = dp(10) }
+
+        val check = button("Проверить подключение", false)
+        check.layoutParams = fullLp(top = 12, bottom = 0)
         check.setOnClickListener { runChecks(check) }
         pageRoot.addView(check)
+
         val report = label(checkReport, 13, MUTED, false)
         report.tag = "conn-check-result"
-        report.setPadding(dp(24), dp(16), dp(24), dp(8))
-        pageRoot.addView(report)
+        report.setLineSpacing(0f, 1.15f)
+        report.setPadding(0, dp(4), 0, dp(4))
+        val reportCard = card(report, top = 12)
+        reportCard.tag = "conn-check-card"
+        reportCard.visibility = if (checkReport.isBlank()) View.GONE else View.VISIBLE
+        pageRoot.addView(reportCard)
+        pageRoot.addView(space(8))
     }
 
     private var checking = false
@@ -195,19 +286,19 @@ class MainActivity : AppCompatActivity() {
     private fun runChecks(btn: Button) {
         if (checking) return
         if (!AppState.enabled) {
-            checkReport = "Сначала нажмите «Подключить»: проверка идёт через цепочки."
+            checkReport = "Сначала нажмите «Подключить»: проверка идёт через цепочку."
             refreshLive()
             return
         }
         val chains = synchronized(AppState) { AppState.chains.toList() }.filter { it.hops.isNotEmpty() }
         if (chains.isEmpty()) {
-            checkReport = "Нет ни одной цепочки со звеном."
+            checkReport = "Нет ни одной цепочки. Добавьте цепочку и звено."
             refreshLive()
             return
         }
         checking = true
         btn.isEnabled = false
-        checkReport = "Проверяю…"
+        checkReport = "Проверяю подключение…"
         refreshLive()
         thread(name = "check", isDaemon = true) {
             val blocks = ArrayList<String>()
@@ -220,7 +311,7 @@ class MainActivity : AppCompatActivity() {
                     ui.post { checkReport = done; refreshLive() }
                 }
             } catch (e: Exception) {
-                val failed = (blocks + "Проверка прервалась: ${e.javaClass.simpleName}.").joinToString("\n\n")
+                val failed = (blocks + "Проверка прервалась. Попробуйте ещё раз.").joinToString("\n\n")
                 ui.post { checkReport = failed; refreshLive() }
             } finally {
                 ui.post {
@@ -233,19 +324,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun formatCheck(r: Engine.ChainCheck): String = buildString {
-        append("«${r.name}» — ${r.state}")
-        if (r.exit.isNotBlank()) append("\nвыход: ${r.exit}")
-        append("\nping 8.8.8.8: ").append(if (r.ping >= 0) "${r.ping} мс" else "нет ответа")
+        append("«${r.name}» — ${phaseText(r.state)}")
+        if (r.exit.isNotBlank()) append("\nВыход: ${r.exit}")
+        append("\nЗадержка: ").append(if (r.ping >= 0) "${r.ping} мс" else "нет ответа")
         if (r.ip.isNotBlank()) {
-            append("\nIP: ").append(r.ip)
+            append("\nАдрес: ").append(r.ip)
             val place = listOf(r.country, r.region).filter { it.isNotBlank() }.joinToString(", ")
             if (place.isNotBlank()) append(" · ").append(place)
         }
-        if (r.note.isNotBlank()) append("\n").append(r.note)
+        if (r.note.isNotBlank()) append("\n").append(r.note.replaceFirstChar { it.uppercase() })
     }
 
     private fun pageServers() {
-        if (AppState.servers.isEmpty()) pageRoot.addView(muted("Серверов пока нет."))
+        if (AppState.servers.isEmpty()) {
+            pageRoot.addView(muted("Серверов пока нет.").apply { setPadding(0, dp(8), 0, dp(12)) })
+        }
         for (s in AppState.servers.toList()) {
             val box = plainCol()
             val key = Probe.key(s)
@@ -266,20 +359,17 @@ class MainActivity : AppCompatActivity() {
             box.addView(top)
 
             val actions = row()
+            actions.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
             val checkOne = button("Проверить", false)
-            checkOne.textSize = 12f
-            checkOne.layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { rightMargin = dp(6); topMargin = dp(8) }
-            checkOne.setOnClickListener { Probe.check(s) }
-            actions.addView(checkOne)
+            checkOne.textSize = 14f
             val del = button("Удалить", false)
-            del.textSize = 12f
-            del.layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
+            del.textSize = 14f
+            addWeighted(actions, checkOne, 0)
+            addWeighted(actions, del, 8)
+            checkOne.setOnClickListener { Probe.check(s) }
             del.setOnClickListener {
                 builder()
                     .setTitle("Удалить сервер?")
@@ -293,41 +383,47 @@ class MainActivity : AppCompatActivity() {
                     .setNegativeButton("Отмена", null)
                     .show()
             }
-            actions.addView(del)
             box.addView(actions)
             pageRoot.addView(card(box))
         }
         val checkAll = button("Проверить все серверы", false)
-        checkAll.layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(4) }
+        checkAll.layoutParams = fullLp(top = 4, bottom = 0)
         checkAll.setOnClickListener {
             Probe.checkNow()
             AppState.note("Проверяю все серверы заново.")
         }
         pageRoot.addView(checkAll)
-        val row = row()
+        val keys = row()
+        keys.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(12) }
         val paste = button("Вставить ключ", true)
+        val qr = button("Сканировать QR-код", false)
+        addWeighted(keys, paste, 0)
+        addWeighted(keys, qr, 8)
         paste.setOnClickListener { pasteKey() }
-        val qr = button("Сканировать QR", false)
         qr.setOnClickListener { scanKey() }
-        row.addView(paste); row.addView(qr)
-        pageRoot.addView(row)
+        pageRoot.addView(keys)
+        pageRoot.addView(space(8))
     }
 
     private fun serverLine(ping: Int?) = when {
-        ping == null -> "проверяю"
-        ping < 0 -> "нет связи"
-        else -> "на связи · $ping мс"
+        ping == null -> "Проверяю"
+        ping < 0 -> "Нет связи"
+        else -> "На связи · $ping мс"
     }
 
     private fun pageChains() {
-        if (AppState.chains.isEmpty()) pageRoot.addView(muted("Цепочек пока нет."))
+        if (AppState.chains.isEmpty()) {
+            pageRoot.addView(muted("Цепочек пока нет.").apply { setPadding(0, dp(8), 0, dp(12)) })
+        }
         for (c in AppState.chains.toList()) pageRoot.addView(chainBlock(c))
         val newer = button("Новая цепочка", true)
+        newer.layoutParams = fullLp(top = 4, bottom = 0)
         newer.setOnClickListener { AppState.addChain(); AppState.save(this); show() }
         pageRoot.addView(newer)
+        pageRoot.addView(space(8))
     }
 
     private fun chainBlock(c: Chain): View {
@@ -338,7 +434,7 @@ class MainActivity : AppCompatActivity() {
         val name = label(c.name, 16, INK, true)
         name.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         head.addView(name)
-        val phase = label(c.phase, 13, phaseColor(c.phase), false)
+        val phase = label(phaseText(c.phase), 13, phaseColor(c.phase), false)
         phase.tag = "phase-${c.uid}"
         head.addView(phase)
         head.setOnClickListener {
@@ -346,15 +442,18 @@ class MainActivity : AppCompatActivity() {
             show()
         }
         box.addView(head)
-        val again = button("Переподключить", false)
-        again.textSize = 12f
+        val again = button("Подключить заново", false)
+        again.textSize = 14f
         again.layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(6) }
+        ).apply { topMargin = dp(10) }
         again.setOnClickListener { Engine.reconnect(c) }
         box.addView(again)
-        if (open) box.addView(chainEditor(c))
+        if (open) {
+            box.addView(space(8))
+            box.addView(chainEditor(c))
+        }
         return card(box)
     }
 
@@ -362,6 +461,7 @@ class MainActivity : AppCompatActivity() {
         val box = plainCol()
         box.addView(section("Название"))
         val name = edit(c.name, "Название")
+        name.layoutParams = fullLp()
         name.setOnFocusChangeListener { _, has ->
             if (!has) {
                 val next = name.text.toString().trim()
@@ -371,33 +471,29 @@ class MainActivity : AppCompatActivity() {
         }
         box.addView(name)
 
-        box.addView(section("Что заворачивать"))
+        box.addView(section("Что направлять через цепочку"))
         val filters = row()
         fun filterButton(text: String, run: () -> Unit) {
             val b = button(text, false)
-            b.textSize = 12f
-            b.setPadding(dp(4), dp(6), dp(4), dp(6))
-            val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            lp.rightMargin = dp(6)
-            b.layoutParams = lp
+            b.textSize = 13f
+            addWeighted(filters, b, 0)
             b.setOnClickListener { run() }
-            filters.addView(b)
         }
         filterButton("Приложения") { editApps(c) }
         filterButton("Домены") { editLines(c, true) }
         filterButton("IP-адреса") { editLines(c, false) }
         box.addView(filters)
-        box.addView(muted(filterSummary(c)).apply { setPadding(0, dp(6), 0, 0) })
+        box.addView(muted(filterSummary(c)).apply { setPadding(0, dp(8), 0, 0) })
 
         box.addView(section("Звенья"))
         for ((index, h) in c.hops.withIndex()) {
             val line = row()
-            line.setPadding(dp(10), dp(10), dp(10), dp(10))
-            line.background = round(FIELD)
+            line.setPadding(dp(12), dp(12), dp(12), dp(12))
+            line.background = round(FIELD, STROKE)
             line.layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(6) }
+            ).apply { bottomMargin = dp(8) }
             val active = h.choices.getOrNull(h.pick)
             val sid = active?.serverId ?: h.serverId
             val slot = active?.slot ?: h.slot
@@ -422,25 +518,22 @@ class MainActivity : AppCompatActivity() {
         }
         val addHop = button("Добавить звено", false)
         addHop.layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
-        )
+        ).apply { topMargin = dp(2) }
         addHop.setOnClickListener { addHop(c) }
         box.addView(addHop)
         val rest = check(
-            "Весь остальной трафик, который не забрали цепочки выше",
+            "Весь остальной трафик, который не попал в цепочки выше",
             c.fallback
         ) { on -> c.fallback = on; AppState.save(this) }
         rest.layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(8) }
+        ).apply { topMargin = dp(12) }
         box.addView(rest)
         val del = button("Удалить цепочку", false)
-        del.layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(12) }
+        del.layoutParams = fullLp(top = 16, bottom = 0)
         del.setOnClickListener {
             builder()
                 .setTitle("Удалить цепочку?")
@@ -463,7 +556,7 @@ class MainActivity : AppCompatActivity() {
         val apps = c.apps.count { AppState.token(it).isNotEmpty() }
         val domains = c.domains.count { AppState.token(it).isNotEmpty() }
         val ips = c.ips.count { AppState.token(it).isNotEmpty() }
-        return "Приложений $apps · доменов $domains · адресов $ips"
+        return "Приложения: $apps · домены: $domains · адреса: $ips"
     }
 
     private data class AppRow(val pkg: String, val label: String, val system: Boolean, val dup: Boolean = false)
@@ -563,7 +656,7 @@ class MainActivity : AppCompatActivity() {
         val edit = edit(source.joinToString("\n"), if (domains) "example.com" else "1.2.3.4")
         edit.minLines = 8
         val box = col()
-        box.addView(muted("По одному значению на строку. Строка с # — заметка, она сохранится и в отбор не войдёт."))
+        box.addView(muted("По одному значению в строке. Всё после # — заметка: она сохранится, но в фильтр не попадёт."))
         box.addView(edit)
         dialog(if (domains) "Домены" else "IP-адреса", box) {
             val lines = edit.text.toString().split('\n').map { it.trim() }.toMutableList()
@@ -591,7 +684,7 @@ class MainActivity : AppCompatActivity() {
         fun serverOf(ch: Choice) = pool.firstOrNull { it.id == ch.serverId && (ch.slot.isEmpty() || it.slot == ch.slot) }
 
         val box = plainCol()
-        box.addView(muted("Цепочка идёт сверху вниз: верхнее звено — вход, нижнее — выход в интернет. Если серверов несколько, клиент переключится на следующий."))
+        box.addView(muted("Цепочка идёт сверху вниз: верхнее звено — вход, нижнее — выход в интернет. Если серверов несколько, приложение переключится на следующий."))
 
         box.addView(section("Серверы этого звена"))
         val variants = plainCol()
@@ -604,12 +697,12 @@ class MainActivity : AppCompatActivity() {
                 val srv = serverOf(ch)
                 val flag = if (srv == null) "" else Probe.flag(AppState.country[Probe.key(srv)])
                 val line = row()
-                line.setPadding(dp(10), dp(10), dp(10), dp(10))
-                line.background = round(if (i == pick) CARD2 else FIELD)
+                line.setPadding(dp(12), dp(12), dp(12), dp(12))
+                line.background = round(if (i == pick) CARD2 else FIELD, STROKE)
                 line.layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(6) }
+                ).apply { bottomMargin = dp(8) }
                 line.addView(label(if (i == pick) "◉" else "○", 16, if (i == pick) ACCENT else MUTED, false).apply {
                     setPadding(0, 0, dp(10), 0)
                 })
@@ -643,7 +736,14 @@ class MainActivity : AppCompatActivity() {
         val variantTools = row()
         val add = button("Добавить сервер", false)
         add.textSize = 13f
-        add.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) }
+        val remove = button("Убрать сервер", false)
+        remove.textSize = 13f
+        addWeighted(variantTools, add, 0)
+        addWeighted(variantTools, remove, 8)
+        variantTools.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(2) }
         add.setOnClickListener {
             val names = pool.map { srv ->
                 listOf(Probe.flag(AppState.country[Probe.key(srv)]), srv.title())
@@ -663,9 +763,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }.setNegativeButton("Отмена", null).show()
         }
-        val remove = button("Убрать сервер", false)
-        remove.textSize = 13f
-        remove.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         remove.setOnClickListener {
             if (choices.size <= 1) {
                 AppState.note("В звене должен остаться хотя бы один сервер.")
@@ -675,8 +772,6 @@ class MainActivity : AppCompatActivity() {
             if (pick >= choices.size) pick = choices.lastIndex
             paintVariants()
         }
-        variantTools.addView(add)
-        variantTools.addView(remove)
         box.addView(variantTools)
 
         if (c.hops.size > 1) {
@@ -686,19 +781,15 @@ class MainActivity : AppCompatActivity() {
             val down = button("Ниже", false)
             val posLabel = muted("")
             fun paintPosition() {
-                posLabel.text = "Это звено ${position + 1} из ${c.hops.size}. Новый порядок применится по «ОК»."
+                posLabel.text = "Это звено ${position + 1} из ${c.hops.size}. Новый порядок применится после нажатия «ОК»."
             }
             up.textSize = 13f
             down.textSize = 13f
-            up.layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { rightMargin = dp(6) }
+            addWeighted(order, up, 0)
+            addWeighted(order, down, 8)
             up.setOnClickListener { if (position > 0) { position--; paintPosition() } }
             down.setOnClickListener { if (position + 1 < c.hops.size) { position++; paintPosition() } }
             paintPosition()
-            order.addView(up)
-            order.addView(down)
             box.addView(order)
             box.addView(posLabel)
         }
@@ -752,7 +843,7 @@ class MainActivity : AppCompatActivity() {
             .setNeutralButton("Убрать звено") { _, _ ->
                 builder()
                     .setTitle("Убрать звено?")
-                    .setMessage("Звено выпадет из цепочки. Серверы и настройки других звеньев не изменятся.")
+                    .setMessage("Звено будет убрано из цепочки. Серверы и настройки других звеньев не изменятся.")
                     .setPositiveButton("Убрать") { _, _ ->
                         c.hops.removeAt(index); AppState.touch(); AppState.save(this); show()
                     }
@@ -762,31 +853,30 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun threadApps(done: (List<ApplicationInfo>) -> Unit) {
-        Thread {
-            val list = try {
-                packageManager.getInstalledApplications(0)
-            } catch (_: Exception) {
-                emptyList()
-            }
-            done(list)
-        }.start()
-    }
+    private var updateState = ""
+    private var updating = false
 
     private fun pageSettings() {
+        // --- внешний вид, обход, смена сервера ---
+        val main = plainCol()
+        main.addView(section("Тема"))
+        val light = check("Светлая тема", AppState.theme == "light") { on -> switchTheme(on) }
+        main.addView(light)
+        main.addView(muted("Выбор сохраняется и применяется сразу."))
+
+        main.addView(section("Обход"))
         val bypass = check("Разрешить обход", AppState.bypass) { }
-        pageRoot.addView(bypass)
-        pageRoot.addView(muted("Если сервер в звене не отвечает, соединение может пойти через следующий."))
-        pageRoot.addView(section("Смена сервера"))
+        main.addView(bypass)
+                main.addView(muted("Если сервер в звене не отвечает, подключение может пойти через следующий."))
+
+        main.addView(section("Смена сервера"))
         val sec = edit(AppState.reannounce.toString(), "60")
         sec.inputType = InputType.TYPE_CLASS_NUMBER
-        pageRoot.addView(sec)
-        pageRoot.addView(muted("Как часто переключаться на следующий сервер в звене, если их несколько. От 15 до 600 секунд. Объявление на узле повторяется не реже раза в минуту."))
+        sec.layoutParams = fullLp()
+        main.addView(sec)
+        main.addView(muted("Как часто переключаться на следующий сервер в звене, если их несколько. От 15 до 600 секунд. Приложение напоминает серверам о себе не реже раза в минуту."))
         val save = button("Сохранить", true)
-        save.layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(12) }
+        save.layoutParams = fullLp(top = 16, bottom = 0)
         save.setOnClickListener {
             AppState.bypass = bypass.isChecked
             AppState.reannounce = sec.text.toString().toIntOrNull()?.coerceIn(15, 600) ?: 60
@@ -794,19 +884,181 @@ class MainActivity : AppCompatActivity() {
             AppState.save(this)
             AppState.note("Настройки сохранены.")
         }
-        pageRoot.addView(save)
-        pageRoot.addView(section("Справка"))
-        pageRoot.addView(label("Лазейка", 20, INK, true))
-        pageRoot.addView(label("Версия ${BuildConfig.VERSION_NAME}", 15, INK, false))
-        pageRoot.addView(label("Автор Mechanic", 15, INK, false))
-        pageRoot.addView(muted("Телефон соединяется с вашими серверами. Если приложение закроется, интернет телефона остаётся обычным. Часы телефона не меняются."))
+        main.addView(save)
+        pageRoot.addView(card(main))
+
+        // --- обновление приложения ---
+        val up = plainCol()
+        up.addView(section("Обновление"))
+        up.addView(label("Установлена версия ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})", 15, INK, false))
+        up.addView(muted("Обновление скачивается с сервера обновлений и ставится поверх приложения."))
+        val updateBtn = button("Обновить", true)
+        updateBtn.layoutParams = fullLp(top = 12, bottom = 0)
+        updateBtn.setOnClickListener { runUpdate(updateBtn) }
+        up.addView(updateBtn)
+        val status = label(
+            updateState.ifBlank { "Нажмите «Обновить», чтобы проверить, есть ли новая версия." },
+            13,
+            MUTED,
+            false
+        )
+        status.tag = "update-status"
+        status.setLineSpacing(0f, 1.15f)
+        status.setPadding(0, dp(10), 0, 0)
+        up.addView(status)
+        pageRoot.addView(card(up))
+
+        // --- справка ---
+        val help = plainCol()
+        help.addView(section("Справка"))
+        help.addView(label("Лазейка", 20, INK, true))
+        help.addView(label("Версия ${BuildConfig.VERSION_NAME}", 15, INK, false))
+        help.addView(label("Автор Mechanic", 15, INK, false))
+        help.addView(muted("Телефон соединяется с вашими серверами. Если приложение закроется, интернет останется обычным. Часы телефона не меняются."))
+        pageRoot.addView(card(help))
+        pageRoot.addView(space(8))
     }
 
+    private fun switchTheme(light: Boolean) {
+        val next = if (light) "light" else "dark"
+        if (AppState.theme == next) return
+        AppState.theme = next
+        AppState.save(this)
+        AppState.touch()
+        // Все цвета и фон заданы кодом, поэтому проще пересоздать экран.
+        recreate()
+    }
+
+    private fun runUpdate(btn: Button) {
+        if (updating) return
+        updating = true
+        btn.isEnabled = false
+        updateState = "Проверяю версию на сервере…"
+        applyUpdateStatus()
+        thread(name = "update", isDaemon = true) {
+            try {
+                val info = Updater.check(BuildConfig.VERSION_CODE)
+                if (info == null) {
+                    ui.post {
+                        updateState = "Установлена последняя версия."
+                        finishUpdate(btn)
+                    }
+                    return@thread
+                }
+                ui.post {
+                    updateState = "Доступна версия ${info.versionName}. Скачиваю…"
+                    applyUpdateStatus()
+                }
+                val file = Updater.download(this, info) { pct, kb ->
+                    ui.post {
+                        updateState = if (pct >= 0) "Скачиваю обновление: $pct%" else "Скачиваю обновление: $kb КБ"
+                        applyUpdateStatus()
+                    }
+                }
+                ui.post {
+                    updateState = "Скачано. Открываю установщик…"
+                    applyUpdateStatus()
+                    try {
+                        Updater.install(this, file)
+                        updateState = "Открыт установщик. Подтвердите установку."
+                    } catch (e: Exception) {
+                        updateState = e.message ?: "Не удалось открыть установщик."
+                        AppState.note("Обновление: $updateState")
+                    }
+                    finishUpdate(btn)
+                }
+            } catch (e: Exception) {
+                val msg = e.message ?: "Не удалось обновить приложение."
+                ui.post {
+                    updateState = msg
+                    AppState.note("Обновление: $msg")
+                    finishUpdate(btn)
+                }
+            }
+        }
+    }
+
+    private fun finishUpdate(btn: Button) {
+        updating = false
+        btn.isEnabled = true
+        applyUpdateStatus()
+    }
+
+    private fun applyUpdateStatus() {
+        pageRoot.findViewWithTag<TextView>("update-status")?.text = updateState
+    }
+
+    private var logScroll: ScrollView? = null
+    private var logAtBottom = true
+    private var logScrollY = 0
+
+    private fun logTextNow(): String =
+        AppState.log.joinToString("\n") { "${localClock(it.at)} ${it.text}" }.ifBlank { "Записей пока нет." }
+
     private fun pageLogs() {
-        val view = label(AppState.log.takeLast(40).joinToString("\n").ifBlank { "Записей пока нет." }, 13, MUTED, false)
+        val box = plainCol()
+        val zone = java.time.ZoneId.systemDefault().id
+        box.addView(
+            muted("Записей: ${AppState.log.size}. Время показано по часам телефона ($zone).")
+                .apply { setPadding(0, 0, 0, dp(8)) },
+        )
+
+        val scroll = ScrollView(this)
+        scroll.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            dp(420),
+        )
+        scroll.setBackgroundColor(FIELD)
+        val view = label(logTextNow(), 13, MUTED, false)
         view.typeface = Typeface.MONOSPACE
         view.tag = "log-view"
-        pageRoot.addView(view)
+        view.setTextIsSelectable(true)
+        view.setLineSpacing(0f, 1.15f)
+        view.setPadding(dp(12), dp(12), dp(12), dp(12))
+        scroll.addView(view)
+        scroll.setOnScrollChangeListener { _, _, y, _, _ ->
+            logScrollY = y
+            logAtBottom = !scroll.canScrollVertically(1)
+        }
+        scroll.post {
+            if (logAtBottom) scroll.fullScroll(View.FOCUS_DOWN) else scroll.scrollTo(0, logScrollY)
+        }
+        box.addView(scroll)
+        logScroll = scroll
+
+        val tools = row()
+        tools.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(10) }
+        val refresh = button("Обновить", false)
+        refresh.textSize = 14f
+        val copy = button("Копировать", true)
+        copy.textSize = 14f
+        addWeighted(tools, refresh, 0)
+        addWeighted(tools, copy, 8)
+        refresh.setOnClickListener { applyLogText(force = true) }
+        copy.setOnClickListener {
+            val cm = getSystemService(ClipboardManager::class.java)
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("Журнал", logTextNow()))
+            android.widget.Toast.makeText(this, "Журнал скопирован.", android.widget.Toast.LENGTH_SHORT).show()
+        }
+        box.addView(tools)
+        pageRoot.addView(card(box))
+        pageRoot.addView(space(8))
+    }
+
+    /** Обновляет текст журнала, не сбрасывая позицию, если человек читает выше. */
+    private fun applyLogText(force: Boolean = false) {
+        val view = pageRoot.findViewWithTag<TextView>("log-view") ?: return
+        val scroll = logScroll ?: return
+        val fresh = logTextNow()
+        if (!force && view.text.toString() == fresh) return
+        val keepAtBottom = !scroll.canScrollVertically(1)
+        view.text = fresh
+        scroll.post {
+            if (keepAtBottom) scroll.fullScroll(View.FOCUS_DOWN) else scroll.scrollTo(0, logScrollY)
+        }
     }
 
     private fun refreshLive() {
@@ -824,11 +1076,13 @@ class MainActivity : AppCompatActivity() {
             it.visibility = if (it.text.isBlank()) View.GONE else View.VISIBLE
         }
         pageRoot.findViewWithTag<TextView>("conn-check-result")?.text = checkReport
+        pageRoot.findViewWithTag<View>("conn-check-card")?.visibility =
+            if (checkReport.isBlank()) View.GONE else View.VISIBLE
         val power = pageRoot.findViewWithTag<Button>("conn-power")
         if (power != null) power.text = if (AppState.enabled) "Отключить" else "Подключить"
         for (c in AppState.chains) {
             pageRoot.findViewWithTag<TextView>("phase-${c.uid}")?.let {
-                it.text = c.phase
+                it.text = phaseText(c.phase)
                 it.setTextColor(phaseColor(c.phase))
             }
             for ((index, h) in c.hops.withIndex()) {
@@ -846,7 +1100,9 @@ class MainActivity : AppCompatActivity() {
             val flag = Probe.flag(AppState.country[key])
             if (flag.isNotEmpty()) pageRoot.findViewWithTag<TextView>("flag-$key")?.text = flag
         }
-        pageRoot.findViewWithTag<TextView>("log-view")?.text = AppState.log.takeLast(40).joinToString("\n").ifBlank { "Записей пока нет." }
+        applyLogText()
+        pageRoot.findViewWithTag<TextView>("update-status")?.text =
+            updateState.ifBlank { "Нажмите «Обновить», чтобы проверить, есть ли новая версия." }
     }
 
     private fun toggle() {
@@ -859,7 +1115,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (AppState.chains.none { it.hops.isNotEmpty() }) {
-            AppState.note("Сначала соберите цепочку.")
+            AppState.note("Сначала добавьте цепочку и звено.")
             return
         }
         for (c in AppState.chains) if (c.hops.isNotEmpty()) {
@@ -874,7 +1130,7 @@ class MainActivity : AppCompatActivity() {
         val clip = getSystemService(ClipboardManager::class.java).primaryClip
         val text = clip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty().trim()
         if (text.isEmpty()) {
-            AppState.note("Буфер пуст. Скопируйте ключ на сайте.")
+            AppState.note("Скопируйте ключ сервера на сайте — тогда его можно будет вставить сюда.")
             askServer("")
             return
         }
@@ -889,7 +1145,7 @@ class MainActivity : AppCompatActivity() {
     private fun openScanner() {
         val opt = ScanOptions()
         opt.setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-        opt.setPrompt("Наведите на QR с сайта")
+        opt.setPrompt("Наведите камеру на QR-код с сайта")
         opt.setBeepEnabled(false)
         opt.setOrientationLocked(true)
         scanCode.launch(opt)
@@ -936,7 +1192,8 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun builder(): AlertDialog.Builder = AlertDialog.Builder(this, R.style.AppDialog)
+    private fun builder(): AlertDialog.Builder =
+        AlertDialog.Builder(this, if (AppState.theme == "light") R.style.AppDialogLight else R.style.AppDialog)
 
     private fun builder(title: String): AlertDialog.Builder = builder().setTitle(title)
 
@@ -956,22 +1213,43 @@ class MainActivity : AppCompatActivity() {
         return d
     }
 
-    private fun card(inner: View): View {
+    // --- общие элементы: отступы одинаковые на всех страницах --------------
+
+    private fun card(inner: View, top: Int = 0): View {
         val wrap = LinearLayout(this)
         wrap.orientation = LinearLayout.VERTICAL
-        wrap.setPadding(dp(12), dp(12), dp(12), dp(12))
-        wrap.background = round(CARD)
+        wrap.setPadding(dp(16), dp(16), dp(16), dp(16))
+        wrap.background = round(CARD, STROKE)
         val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-        lp.bottomMargin = dp(8)
+        lp.topMargin = dp(top)
+        lp.bottomMargin = dp(12)
         wrap.layoutParams = lp
-        wrap.addView(inner)
+        wrap.addView(inner, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         return wrap
+    }
+
+    private fun fullLp(top: Int = 0, bottom: Int = 0): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(top)
+            bottomMargin = dp(bottom)
+        }
+
+    /** Кнопка в общий ряд: делит ширину поровну, между кнопками зазор. */
+    private fun addWeighted(row: LinearLayout, b: Button, gap: Int) {
+        val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        if (row.childCount > 0) lp.leftMargin = dp(gap)
+        b.layoutParams = lp
+        row.addView(b)
+    }
+
+    private fun space(h: Int): View = View(this).apply {
+        layoutParams = LinearLayout.LayoutParams(1, dp(h))
     }
 
     private fun col(): LinearLayout {
         val v = LinearLayout(this)
         v.orientation = LinearLayout.VERTICAL
-        v.setPadding(dp(16), dp(8), dp(16), dp(28))
+        v.setPadding(dp(16), dp(12), dp(16), dp(28))
         return v
     }
 
@@ -982,7 +1260,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun section(text: String): TextView =
-        label(text, 14, INK, true).apply { setPadding(0, dp(14), 0, dp(4)) }
+        label(text, 15, INK, true).apply { setPadding(0, dp(16), 0, dp(6)) }
 
     private fun check(text: String, on: Boolean, changed: (Boolean) -> Unit): CheckBox {
         val c = CheckBox(this)
@@ -990,6 +1268,7 @@ class MainActivity : AppCompatActivity() {
         c.setTextColor(INK)
         c.isChecked = on
         c.buttonTintList = android.content.res.ColorStateList.valueOf(ACCENT)
+        c.setPadding(0, dp(6), 0, dp(6))
         c.setOnCheckedChangeListener { _, v -> changed(v) }
         return c
     }
@@ -1001,7 +1280,7 @@ class MainActivity : AppCompatActivity() {
         return v
     }
 
-    private fun muted(s: String) = label(s, 13, MUTED, false)
+    private fun muted(s: String) = label(s, 13, MUTED, false).apply { setLineSpacing(0f, 1.15f) }
 
     private fun label(s: String, sp: Int, color: Int, bold: Boolean): TextView {
         val t = TextView(this)
@@ -1018,8 +1297,10 @@ class MainActivity : AppCompatActivity() {
         e.hint = hint
         e.setHintTextColor(MUTED)
         e.setTextColor(INK)
-        e.setBackgroundColor(FIELD)
-        e.setPadding(dp(8), dp(8), dp(8), dp(8))
+        e.textSize = 15f
+        e.setBackground(round(FIELD, STROKE))
+        e.setPadding(dp(12), dp(12), dp(12), dp(12))
+        e.minHeight = dp(48)
         return e
     }
 
@@ -1027,35 +1308,42 @@ class MainActivity : AppCompatActivity() {
         val b = Button(this)
         b.text = text
         b.isAllCaps = false
-        b.setTextColor(if (primary) Color.parseColor("#24180d") else INK)
-        b.background = round(if (primary) ACCENT else CARD2)
+        b.textSize = 15f
+        b.setTextColor(if (primary) ON_ACCENT else INK)
+        b.background = round(if (primary) ACCENT else CARD2, if (primary) 0 else STROKE)
         b.stateListAnimator = null
         b.elevation = 0f
         b.minWidth = 0
         b.minimumWidth = 0
-        b.setPadding(dp(12), dp(6), dp(12), dp(6))
+        b.minHeight = dp(48)
+        b.minimumHeight = dp(48)
+        b.setPadding(dp(14), dp(10), dp(14), dp(10))
         return b
     }
 
-    private fun round(color: Int): GradientDrawable {
+    private fun round(color: Int, stroke: Int = 0): GradientDrawable {
         val d = GradientDrawable()
         d.setColor(color)
         d.cornerRadius = dp(12).toFloat()
+        if (stroke != 0) d.setStroke(dp(1), stroke)
         return d
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     companion object {
-        private val BG = Color.parseColor("#12151c")
-        private val CARD = Color.parseColor("#1c2230")
-        private val CARD2 = Color.parseColor("#2a3345")
-        private val FIELD = Color.parseColor("#10141c")
-        private val INK = Color.parseColor("#e8edf5")
-        private val MUTED = Color.parseColor("#a9b4c4")
-        private val AMBER = Color.parseColor("#e0a15a")
-        private val ACCENT = Color.parseColor("#e0a15a")
-        private val OK = Color.parseColor("#9ddeb6")
-        private val BAD = Color.parseColor("#f0b4b0")
+        // Цвета интерфейса: заполняются в applyTheme() под выбранную тему.
+        @JvmField var BG = Color.parseColor("#12151c")
+        @JvmField var CARD = Color.parseColor("#1c2230")
+        @JvmField var CARD2 = Color.parseColor("#2a3345")
+        @JvmField var FIELD = Color.parseColor("#10141c")
+        @JvmField var STROKE = Color.parseColor("#2c3648")
+        @JvmField var INK = Color.parseColor("#e8edf5")
+        @JvmField var MUTED = Color.parseColor("#a9b4c4")
+        @JvmField var AMBER = Color.parseColor("#e0a15a")
+        @JvmField var ACCENT = Color.parseColor("#e0a15a")
+        @JvmField var ON_ACCENT = Color.parseColor("#24180d")
+        @JvmField var OK = Color.parseColor("#9ddeb6")
+        @JvmField var BAD = Color.parseColor("#f0b4b0")
     }
 }

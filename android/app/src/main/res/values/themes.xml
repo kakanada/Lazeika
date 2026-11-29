@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- Тёмная тема (по умолчанию). Цвета интерфейса задаются кодом,
+         здесь — только системные полосы и цвета Material для диалогов. -->
     <style name="AppTheme" parent="Theme.MaterialComponents.DayNight.NoActionBar">
         <item name="android:statusBarColor">#12151c</item>
         <item name="android:navigationBarColor">#12151c</item>
@@ -7,6 +9,16 @@
         <item name="colorPrimary">#e0a15a</item>
         <item name="colorOnPrimary">#24180d</item>
         <item name="android:textColor">#e8edf5</item>
+    </style>
+
+    <!-- Светлая тема: выбирается переключателем в «Настройках». -->
+    <style name="AppThemeLight" parent="Theme.MaterialComponents.Light.NoActionBar">
+        <item name="android:statusBarColor">#eef1f6</item>
+        <item name="android:navigationBarColor">#eef1f6</item>
+        <item name="android:windowBackground">#eef1f6</item>
+        <item name="colorPrimary">#b26a1f</item>
+        <item name="colorOnPrimary">#ffffff</item>
+        <item name="android:textColor">#17202e</item>
     </style>
 
     <style name="AppDialog" parent="Theme.MaterialComponents.DayNight.Dialog.Alert">
@@ -21,8 +33,25 @@
         <item name="buttonBarNeutralButtonStyle">@style/AppDialogButton</item>
     </style>
 
+    <style name="AppDialogLight" parent="Theme.MaterialComponents.Light.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_bg_light</item>
+        <item name="colorPrimary">#b26a1f</item>
+        <item name="colorOnPrimary">#ffffff</item>
+        <item name="colorAccent">#b26a1f</item>
+        <item name="android:textColorPrimary">#17202e</item>
+        <item name="android:textColorSecondary">#5b6a7e</item>
+        <item name="buttonBarPositiveButtonStyle">@style/AppDialogButtonLight</item>
+        <item name="buttonBarNegativeButtonStyle">@style/AppDialogButtonLight</item>
+        <item name="buttonBarNeutralButtonStyle">@style/AppDialogButtonLight</item>
+    </style>
+
     <style name="AppDialogButton" parent="Widget.MaterialComponents.Button.TextButton.Dialog">
         <item name="android:textAllCaps">false</item>
         <item name="android:textColor">#e0a15a</item>
+    </style>
+
+    <style name="AppDialogButtonLight" parent="Widget.MaterialComponents.Button.TextButton.Dialog">
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textColor">#b26a1f</item>
     </style>
 </resources>

@@ -66,22 +66,36 @@ data class Chain(
     @Transient var ready: Boolean = false
 )
 
+/** Одна запись журнала. Время хранится в UTC (миллисекунды от 1970 года). */
+data class LogLine(val at: Long, val text: String)
+
+/** Местное время телефона с часовым поясом: «03:21:48 MSK». */
+fun localClock(at: Long): String {
+    val zone = java.time.ZoneId.systemDefault()
+    val moment = java.time.Instant.ofEpochMilli(at).atZone(zone)
+    val time = moment.format(java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss"))
+    val zoneName = moment.format(java.time.format.DateTimeFormatter.ofPattern("z", java.util.Locale.getDefault()))
+    return "$time $zoneName"
+}
+
 object AppState {
     val servers = mutableListOf<ServerInfo>()
     val chains = mutableListOf<Chain>()
     var reannounce = 60
     var bypass = true
+    /** "dark" или "light". Выбор сохраняется в state.json. */
+    var theme = "dark"
     var enabled = false
     val pingMs = java.util.concurrent.ConcurrentHashMap<String, Int>()
     val country = java.util.concurrent.ConcurrentHashMap<String, String>()
     var gen = 0
-    val log = CopyOnWriteArrayList<String>()
+    /** Время в UTC, показывается по часам телефона. */
+    val log = CopyOnWriteArrayList<LogLine>()
     private var nextUid = 1
     @Volatile var crashedBefore = false
 
     fun note(line: String) {
-        val stamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
-        log.add("$stamp $line")
+        log.add(LogLine(System.currentTimeMillis(), line))
         while (log.size > 200) log.removeAt(0)
     }
 
@@ -123,7 +137,7 @@ object AppState {
                 .put("ips", JSONArray(c.ips)).put("hops", hops))
         }
         root.put("servers", ss).put("chains", cc)
-            .put("reannounce", reannounce).put("bypass", bypass).put("next", nextUid)
+            .put("reannounce", reannounce).put("bypass", bypass).put("theme", theme).put("next", nextUid)
         File(ctx.filesDir, "state.json").writeText(root.toString())
     }
 
@@ -176,6 +190,7 @@ object AppState {
             }
             reannounce = root.optInt("reannounce", 60).coerceIn(15, 600)
             bypass = root.optBoolean("bypass", true)
+            theme = if (root.optString("theme", "dark") == "light") "light" else "dark"
             nextUid = root.optInt("next", nextUid)
             gen++
         } catch (_: Exception) {

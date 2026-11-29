@@ -43,6 +43,7 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSet>
 #include <QSignalBlocker>
 #include <QTimeZone>
@@ -242,15 +243,15 @@ struct ChainCfg {
     int fail_streak = 0;
     bool ready = false;
     bool degraded = false;
-    // Сервер подтвердил UDP-релей в ack ("udp":1). Пока false, TUN-режим
+    // Сервер подтвердил UDP-релей в ack ("udp":1). Пока false, туннель
     // возит DNS только TCP-путём, а UDP-потоки приложений не открывает.
     bool udp_ok = false;
     int force_gen = 0;
     int applied_gen = 0;
     Face face = Face::Off;
-    QString phase = "не подключена";
+    QString phase = "не подключён";
     std::chrono::steady_clock::time_point face_since{};
-    QString status = "Не объявлена";
+    QString status = "Ещё не запущен";
     mpx::Bytes session;
 };
 
@@ -317,6 +318,10 @@ struct State {
     bool enabled = false;
     QString status = "Выключено";
     QStringList log;
+    // Сколько строк журнала записано всего. Окно по этому счётчику понимает,
+    // какие строки уже показаны, — без сверки текста и без дублей, когда
+    // кольцо в памяти (400 строк) вытесняет старые записи.
+    quint64 log_written = 0;
 };
 
 State* S = nullptr;
@@ -419,13 +424,40 @@ qint64 activeLogMax() {
     return GSettings.logMaxBytes < 65536 ? 65536 : GSettings.logMaxBytes;
 }
 
+// Хранилище журнала — только UTC. На время подключения клиент меняет часовой
+// пояс ПК, поэтому метка, записанная «местным» временем, перестала бы совпадать
+// с реальным моментом. Местное время считаем при показе (utcStampToLocal).
+QString utcStampNow() {
+    return QDateTime::currentDateTimeUtc().toString("yyyy-MM-dd HH:mm:ss");
+}
+
+// Показать метку журнала в местном времени устройства. Длина строки не
+// меняется, поэтому позиции выделения при пересчёте не съезжают.
+QString utcStampToLocal(const QString& line) {
+    if (line.size() < 19) return line;
+    QDate d = QDate::fromString(line.left(10), "yyyy-MM-dd");
+    QTime t = QTime::fromString(line.mid(11, 8), "HH:mm:ss");
+    if (!d.isValid() || !t.isValid()) return line;
+    return QDateTime(d, t, QTimeZone::UTC).toLocalTime().toString("yyyy-MM-dd HH:mm:ss") + line.mid(19);
+}
+
+// Короткая метка «до минут» для сохранённых значений: в файле UTC,
+// на экране — местное время устройства.
+QString utcShortStampToLocal(const QString& stamp) {
+    QDate d = QDate::fromString(stamp.left(10), "yyyy-MM-dd");
+    QTime t = QTime::fromString(stamp.mid(11, 5), "HH:mm");
+    if (!d.isValid() || !t.isValid()) return stamp;
+    return QDateTime(d, t, QTimeZone::UTC).toLocalTime().toString("yyyy-MM-dd HH:mm");
+}
+
 void logm(const QString& m) {
-    QString line = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss") + "  " + m;
+    QString line = utcStampNow() + "  " + m;
     QString path = activeLogPath();
     qint64 maxBytes = activeLogMax();
     {
         std::lock_guard<std::mutex> g(S->mu);
         S->log << line;
+        S->log_written++;
         while (S->log.size() > 400) S->log.removeFirst();
     }
     QFileInfo info(path);
@@ -580,7 +612,12 @@ void load_state() {
             ChainCfg cfg;
             cfg.uid = S->next_uid++;
             cfg.name = QString::fromStdString(c.str("name"));
-            if (cfg.name.isEmpty()) cfg.name = "Цепочка " + QString::number(cfg.uid);
+            if (cfg.name.startsWith("Цепочка ")) {
+                bool num = false;
+                cfg.name.mid(8).toInt(&num);
+                if (num) cfg.name = "Маршрут " + cfg.name.mid(8);
+            }
+            if (cfg.name.isEmpty()) cfg.name = "Маршрут " + QString::number(cfg.uid);
             cfg.id_hex = QString::fromStdString(c.str("id"));
             mpx::Bytes raw = mpx::hex_decode(cfg.id_hex.toStdString());
             if (raw.size() == 16) {
@@ -923,7 +960,7 @@ void publish_hop_ips(std::vector<ChainCfg>& chains, const std::vector<ServerInfo
 }
 
 bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const QString& peer, bool insecure, bool bypass_global, int reannounce_sec) {
-    if (c.hops.empty()) { c.status = "Нет звеньев"; logm("«" + c.name + "»: нет звеньев, подключение пропущено."); return false; }
+    if (c.hops.empty()) { c.status = "Нет звеньев"; logm("«" + c.name + "»: в маршруте нет звеньев, подключение пропущено."); return false; }
     std::vector<int> old_picks;
     for (auto& h : c.hops) {
         h.sync();
@@ -998,9 +1035,9 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
         static const int kBackoffSec[] = {5, 15, 60};
         if (c.fail_streak < 3) c.fail_streak++;
         c.next_try = now2 + std::chrono::seconds(kBackoffSec[c.fail_streak - 1]);
-        markPhase(c, old_ready ? Face::Stale : Face::Off, old_ready ? "меняет цепочку" : "ошибка подключения");
-        c.status = old_ready ? "держу прежнюю: " + why : why;
-        logm(QString("«%1» не подключилась: %2").arg(c.name, why));
+        markPhase(c, old_ready ? Face::Stale : Face::Off, old_ready ? "меняет маршрут" : "не удалось подключиться");
+        c.status = old_ready ? "прежний маршрут работает: " + why : why;
+        logm(QString("«%1»: не удалось подключиться — %2").arg(c.name, why));
         return false;
     };
     if (rotate) {
@@ -1021,12 +1058,12 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
             srv = &s;
             break;
         }
-        if (!srv) return fail("Сервер звена не добавлен");
+        if (!srv) return fail("сервер не выбран");
         uint8_t sec[32];
-        if (!mpx::decode_key(srv->key.toStdString(), sec)) return fail("Ключ сервера не подошёл");
+        if (!mpx::decode_key(srv->key.toStdString(), sec)) return fail("ключ доступа не подошёл");
         QString domain = hop.domain;
         if (domain.isEmpty() && !srv->domains.isEmpty()) domain = srv->domains.first();
-        if (domain.isEmpty()) return fail("Не выбран адрес сервера");
+        if (domain.isEmpty()) return fail("не выбран адрес сервера");
         if (index == 0) {
             first = *srv;
             first_domain = domain;
@@ -1144,12 +1181,12 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
     };
 
     auto announceOverPool = [&](mpx::Frame& ack) -> bool {
-        if (!ensurePool()) { why = "не удалось поднять общее соединение"; return false; }
+        if (!ensurePool()) { why = "не удалось установить защищённое соединение"; return false; }
         int32_t sid = pool->openStream(face_path, face_type);
-        if (sid < 0) { why = "общее соединение не дало поток"; return false; }
+        if (sid < 0) { why = "сервер не открыл поток"; return false; }
         if (!pool->writeStream(sid, req.data(), req.size())) {
             pool->closeStream(sid);
-            why = "поток не принял объявление";
+            why = "сервер не принял подключение";
             return false;
         }
         mpx::Bytes resp;
@@ -1164,16 +1201,16 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
             else if (n == -1) break;
         }
         pool->closeStream(sid);
-        if (!got) why = "общее соединение не ответило";
+        if (!got) why = "сервер не ответил";
         return got;
     };
 
     // Прежний путь v1: отдельное соединение и один POST, как в клиенте 0.4.x.
     auto announceOverPost = [&](mpx::Frame& ack) -> bool {
         ClientPipe pipe;
-        if (!dialServer(pipe, first, first_domain, insecure)) { why = "Нет связи с первым сервером"; return false; }
+        if (!dialServer(pipe, first, first_domain, insecure)) { why = "нет связи с первым сервером"; return false; }
         mpx::H2Post post(&pipe);
-        if (!post.open(first_domain.toStdString(), face_path, face_type)) { why = "Сервер не принял цепочку"; return false; }
+        if (!post.open(first_domain.toStdString(), face_path, face_type)) { why = "сервер не принял маршрут"; return false; }
         if (!post.write(req.data(), req.size())) { why = "Связь оборвалась"; return false; }
         mpx::Bytes resp;
         uint8_t buf[4096];
@@ -1197,11 +1234,11 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
     }
     if (!announced) {
         if (!announceOverPost(ackf))
-            return fail(QString::fromStdString(why.empty() ? "Сервер не принял цепочку" : why));
+            return fail(QString::fromStdString(why.empty() ? "сервер не принял маршрут" : why));
     }
     bool ok = false;
     mpx::J ack = mpx::J::parse(std::string(ackf.payload.begin(), ackf.payload.end()), &ok);
-    if (!ok) return fail("Ответ сервера не разобран");
+    if (!ok) return fail("не удалось прочитать ответ сервера");
     if (!ack.str("error").empty()) return fail(QString::fromStdString(ack.str("error")));
 
     // Мультиплекс включаем, только если сервер прямо подтвердил версию 2.
@@ -1228,19 +1265,19 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
     }
 
     uint8_t sec[32];
-    if (!mpx::decode_key(first.key.toStdString(), sec)) return fail("Ключ сервера не подошёл");
+    if (!mpx::decode_key(first.key.toStdString(), sec)) return fail("ключ доступа не подошёл");
     mpx::Bytes raw = mpx::b64_decode(ack.str("session"));
     mpx::Bytes sk = mpx::hkdf_sha3(sec, 32, "sess:" + mpx::hex_encode(c.live.data(), 16));
     uint8_t k[32];
     std::memcpy(k, sk.data(), 32);
     mpx::Bytes sess = mpx::open_aead(k, c.live.data(), 16, raw.data(), raw.size());
-    if (sess.size() != 32) return fail("Не удалось получить ключ соединения");
+    if (sess.size() != 32) return fail("не удалось установить защищённое соединение");
     c.session = sess;
     c.degraded = ack.flag("degraded");
     // Сервер 0.5.1+ умеет UDP-релей (kControl proto=udp). Старые узлы поле не
-    // присылают: TUN-режим тогда не открывает UDP-потоки, DNS идёт TCP-путём.
+    // присылают: туннель тогда не открывает UDP-потоки, DNS идёт TCP-путём.
     c.udp_ok = ack.flag("udp");
-    logm(QString("«%1» объявлена через %2%3.").arg(c.name, first_domain,
+    logm(QString("«%1»: подключён через %2%3.").arg(c.name, first_domain,
                                                    c.proto == 2 ? " (общее соединение)" : QString()));
     if (rotate) {
         // Проба новой цепочки: открываем поток, шлём kControl и убеждаемся, что
@@ -1288,7 +1325,7 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
         }
         if (started) logm(QString("Проверка «%1» %2.").arg(c.name, probeOk ? "прошла" : "не прошла"));
         else logm(QString("Проверка «%1» не началась.").arg(c.name));
-        if (!probeOk) return fail("Новая цепочка не прошла проверку, трафик остаётся на прежней");
+        if (!probeOk) return fail("новый маршрут не прошёл проверку, трафик остаётся на прежнем");
     }
     if (!c.hops.empty()) {
         QString ip = firstPeerIp;
@@ -1327,8 +1364,8 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
     c.applied_gen = c.force_gen;
     markPhase(c, Face::Live, "работает");
     c.prev_hex.clear();
-    c.status = c.degraded ? "Деградирована" : "Готова";
-    logm(QString("«%1» %2.").arg(c.name, c.status == "Готова" ? "работает" : c.status));
+    c.status = c.degraded ? "Работает нестабильно" : "Готов";
+    logm(QString("«%1» %2.").arg(c.name, c.status == "Готов" ? "работает" : c.status));
     return true;
 }
 
@@ -1357,7 +1394,7 @@ void announce_all() {
     if (chains.empty()) {
         muxCloseAll();
         std::lock_guard<std::mutex> g(S->mu);
-        S->status = "Соберите цепочку";
+        S->status = "Соберите маршрут";
         return;
     }
     auto now = std::chrono::steady_clock::now();
@@ -1382,10 +1419,10 @@ void announce_all() {
             for (auto& dst : S->chains)
                 if (dst.uid == c.uid) {
                     if (!c.ready) {
-                        markPhase(dst, Face::Init, "ожидает инициализации");
+                        markPhase(dst, Face::Init, "готовится к запуску");
                         dst.status = "Запуск";
                     } else {
-                        markPhase(dst, Face::Stale, "меняет цепочку");
+                        markPhase(dst, Face::Stale, "меняет маршрут");
                         dst.status = "Пересоздание";
                     }
                 }
@@ -1427,8 +1464,8 @@ void announce_all() {
             if (src.degraded) deg = true;
             if (!src.ready) bad = true;
         }
-        if (any && deg) S->status = "Деградирована";
-        else if (any) S->status = "Цепочка готова";
+        if (any && deg) S->status = "Работает нестабильно";
+        else if (any) S->status = "Маршрут готов";
         else if (bad) S->status = "Ошибка";
         // Удалённые и выключенные цепочки больше не держат общее соединение.
         std::lock_guard<std::mutex> gm(g_mux.mu);
@@ -1529,7 +1566,7 @@ void proxyLog(const QString& m) {
     }
     QFile f(dataDir() + "/qt.log");
     if (f.open(QIODevice::Append | QIODevice::Text))
-        f.write((QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss") + "  " + m + "\n").toUtf8());
+        f.write((utcStampNow() + "  " + m + "\n").toUtf8());
 }
 
 QString regString(HKEY key, const wchar_t* name) {
@@ -1923,7 +1960,7 @@ void undoFirefoxOverride() {
 }
 
 // ---------------------------------------------------------------------------
-// TUN-режим: служба LazeykaTun + userspace-стек + цепочка.
+// туннель: служба LazeykaTun + userspace-стек + цепочка.
 //
 // Здесь связываются три готовых части: lazeyka_tun::Client (named pipe к
 // myproxy-tun.exe), lazeyka_tun::Stack (TCP/UDP/DNS на lwIP) и обычный пул
@@ -2135,7 +2172,7 @@ void tunStateError(const QString& text) {
         g_tunRun.adapter.clear();
         g_tunRun.error = text;
     }
-    logm("TUN: " + text);
+    logm("Туннель: " + text);
 }
 
 void tunStateCounters(uint64_t in, uint64_t out) {
@@ -2264,48 +2301,10 @@ void tunDiagPacket(const std::vector<uint8_t>& pkt) {
     } else {
         g_tun.inShort.fetch_add(1, std::memory_order_relaxed);
     }
+    // Счётчики ведутся всегда; в журнал — одна понятная строка, что трафик
+    // действительно пошёл через туннель.
     const int no = g_tun.samplesLogged.fetch_add(1, std::memory_order_relaxed);
-    if (no >= 30) return;
-    if (version == 4) {
-        const int ihl = (int)(pkt[0] & 0x0F) * 4;
-        const uint8_t proto = pkt[9];
-        QString protoText;
-        QString ports;
-        if (proto == 6 && ihl >= 20 && pkt.size() >= (size_t)ihl + 20) {
-            protoText = "TCP";
-            const int sp = (pkt[ihl] << 8) | pkt[ihl + 1];
-            const int dp = (pkt[ihl + 2] << 8) | pkt[ihl + 3];
-            ports = QString(" %1 → %2").arg(sp).arg(dp);
-        } else if (proto == 17 && ihl >= 20 && pkt.size() >= (size_t)ihl + 8) {
-            protoText = "UDP";
-            const int sp = (pkt[ihl] << 8) | pkt[ihl + 1];
-            const int dp = (pkt[ihl + 2] << 8) | pkt[ihl + 3];
-            ports = QString(" %1 → %2").arg(sp).arg(dp);
-        } else if (proto == 1) {
-            protoText = "ICMP";
-        } else {
-            protoText = QString("протокол %1").arg((int)proto);
-        }
-        logm(QString("TUN: пакет #%1: IPv4 %2%3 %4 → %5, %6 байт.")
-                 .arg(no + 1)
-                 .arg(protoText)
-                 .arg(ports)
-                 .arg(tunIpText(pkt.data() + 12))
-                 .arg(tunIpText(pkt.data() + 16))
-                 .arg(pkt.size()));
-    } else if (version == 6) {
-        const int next = pkt.size() >= 7 ? (int)pkt[6] : 0;
-        logm(QString("TUN: пакет #%1: IPv6 (стек IPv6 не поддерживает), "
-                     "следующий заголовок %2, %3 байт.")
-                 .arg(no + 1)
-                 .arg(next)
-                 .arg(pkt.size()));
-    } else {
-        logm(QString("TUN: пакет #%1: неизвестная версия IP %2, %3 байт.")
-                 .arg(no + 1)
-                 .arg((int)version)
-                 .arg(pkt.size()));
-    }
+    if (no == 0) logm("Туннель: трафик пошёл.");
 }
 
 // ---- клиентская проверка фактической сети TUN ----------------------------
@@ -2403,8 +2402,8 @@ bool tunVerifyNetwork(const QString& adapterName, QString* failText,
     TunAdapterView a;
     if (!tunAdapterView(adapterName, &a)) {
         if (failText) {
-            *failText = "TUN-адаптер не найден в системе после включения "
-                        "режима — маршруты не могут вести в него трафик";
+            *failText = "Сетевой адаптер туннеля не найден после включения "
+                        "туннеля. Трафик не сможет идти через туннель.";
         }
         return false;
     }
@@ -2415,26 +2414,18 @@ bool tunVerifyNetwork(const QString& adapterName, QString* failText,
     const bool has0 = tunRouteOnLuid(kZero, 1, a.luid, &r0);
     const bool has128 = tunRouteOnLuid(kHigh, 1, a.luid, &r128);
     if (summary) {
-        *summary =
-            QString("TUN: проверка сети: адаптер «%1», ifIndex=%2, "
-                    "OperStatus=%3, Media=%4, admin=%5; 0.0.0.0/1 — %6, "
-                    "128.0.0.0/1 — %7.")
-                .arg(a.alias)
-                .arg((qulonglong)a.index)
-                .arg(tunOperText(a.oper))
-                .arg(tunMediaText(a.media))
-                .arg(a.admin == NET_IF_ADMIN_STATUS_UP ? "Up" : "Down")
-                .arg(has0 ? QString("на TUN (metric %1)")
-                                .arg((qulonglong)r0.Metric)
-                          : QString("НЕ на TUN"))
-                .arg(has128 ? QString("на TUN (metric %1)")
-                                  .arg((qulonglong)r128.Metric)
-                            : QString("НЕ на TUN"));
+        // В журнал — одна понятная строка: включился ли адаптер и направлен
+        // ли в него трафик по умолчанию. Коды Windows пользователю не нужны.
+        const bool routed = has0 && has128;
+        *summary = QString("Туннель: сетевой адаптер «%1» %2, трафик по умолчанию %3.")
+                       .arg(a.alias)
+                       .arg(a.oper == IfOperStatusUp ? "включён" : "не включён")
+                       .arg(routed ? "идёт в туннель" : "идёт мимо туннеля");
     }
     if (a.oper != IfOperStatusUp) {
         if (failText) {
-            *failText = QString("TUN-адаптер «%1» не поднялся (OperStatus=%2) — "
-                                "маршруты трафик не притянут")
+            *failText = QString("Сетевой адаптер туннеля «%1» не включился (состояние: %2) — "
+                                "трафик пойдёт мимо туннеля.")
                             .arg(a.alias)
                             .arg(tunOperText(a.oper));
         }
@@ -2443,8 +2434,8 @@ bool tunVerifyNetwork(const QString& adapterName, QString* failText,
     if (a.admin == NET_IF_ADMIN_STATUS_DOWN ||
         a.media == MediaConnectStateDisconnected) {
         if (failText) {
-            *failText = QString("TUN-адаптер «%1» выключен (Media=%2) — "
-                                "маршруты трафик не притянут")
+            *failText = QString("Сетевой адаптер туннеля «%1» отключён (состояние: %2) — "
+                                "трафик пойдёт мимо туннеля.")
                             .arg(a.alias)
                             .arg(tunMediaText(a.media));
         }
@@ -2452,9 +2443,9 @@ bool tunVerifyNetwork(const QString& adapterName, QString* failText,
     }
     if (!has0 || !has128) {
         if (failText) {
-            *failText = QString("маршруты 0/1 и 128/1 не на TUN "
-                                "(0.0.0.0/1: %1, 128.0.0.0/1: %2) — трафик "
-                                "ПК идёт мимо туннеля")
+            *failText = QString("Настройки сети не направляют трафик в туннель "
+                                "(%1, %2) — трафик "
+                                "компьютера идёт мимо туннеля")
                             .arg(has0 ? "есть" : "нет")
                             .arg(has128 ? "есть" : "нет");
         }
@@ -2483,16 +2474,15 @@ struct TunCbScope {
         g_tun.cbId.store(-1);
         if (dt >= 5000) {
             g_tun.cbSlow.fetch_add(1, std::memory_order_relaxed);
-            logm(QString("TUN: колбэк %1 занял %2 мс — цепочка отвечает слишком "
+            logm(QString("Туннель: обработка заняла %1 мс — маршрут отвечает слишком "
                          "медленно.")
-                     .arg(QString::fromUtf8(tunCbName(id_)))
                      .arg(dt));
         }
         tunBeat();
     }
 };
 
-// Поток TUN-режима: нужен, чтобы сторож мог отменить его блокирующий
+// Поток туннеля: нужен, чтобы сторож мог отменить его блокирующий
 // ReadFile/WriteFile на pipe (CancelSynchronousIo).
 std::atomic<HANDLE> g_tunThreadHandle{nullptr};
 
@@ -2507,11 +2497,11 @@ void tunEmergencyRestore() {
     lazeyka_tun::Status st;
     if (!lazeyka_tun::QueryStatus(&st)) return;
     if (!st.dirty && !st.tunnel_active) return;
-    logm("TUN: сеть могла остаться изменённой, запускаю аварийное восстановление (UAC).");
+    logm("Туннель: настройки сети могли остаться изменёнными — возвращаю их автоматически.");
     std::wstring err;
     int rc = runHelperElevated({"--restore"}, &err);
-    if (rc == 0) logm("TUN: аварийное восстановление сети выполнено.");
-    else logm("TUN: аварийное восстановление не выполнено: " +
+    if (rc == 0) logm("Туннель: настройки сети восстановлены.");
+    else logm("Туннель: не удалось восстановить настройки сети: " +
               QString::fromStdWString(err.empty() ? L"неизвестная ошибка" : err));
 }
 
@@ -2519,7 +2509,7 @@ void tunEmergencyRestore() {
 // обязан показать её вместо «выключено», иначе пользователь не поймёт, что
 // сеть вернули принудительно.
 const char kTunWatchdogError[] =
-    "TUN-поток завис: сеть возвращена аварийно. Проверьте журнал и повторите включение.";
+    "Туннель завис: обычные настройки сети возвращены. Посмотрите журнал и попробуйте включить ещё раз.";
 std::atomic<bool> g_tunForcedError{false};
 
 // Системный прокси снят на время TUN — вернуть его после выключения.
@@ -2536,6 +2526,14 @@ struct TunChainRef {
     mpx::Bytes session;
     std::shared_ptr<mpx::H2Mux> pool;
     bool udp_ok = false;
+    // Параметры первого узла: нужны, чтобы поднять отдельное соединение для
+    // DNS (см. tunDnsPoolFor) — общий пул занят пользовательским трафиком.
+    ServerInfo srv;
+    QString domain;
+    bool insecure = true;
+    // Отдельное H2-соединение только для DNS. Пустой, если поднять не удалось:
+    // тогда resolveDns работает через общий пул, как раньше.
+    std::shared_ptr<mpx::H2Mux> dnsPool;
 };
 
 bool tunChainReady(const ChainCfg& c) {
@@ -2548,9 +2546,11 @@ bool tunPickChain(TunChainRef* out) {
     std::vector<ChainCfg> chains;
     std::vector<ServerInfo> servers;
     bool on = false;
+    bool insecure = true;
     {
         std::lock_guard<std::mutex> g(S->mu);
         on = S->enabled;
+        insecure = S->insecure;
         chains = S->chains;
         servers = S->servers;
     }
@@ -2580,9 +2580,95 @@ bool tunPickChain(TunChainRef* out) {
         out->session = pick->session;
         out->pool = pool;
         out->udp_ok = pick->udp_ok;
+        out->srv = *srv;
+        out->domain = domain;
+        out->insecure = insecure;
         return true;
     }
     return false;
+}
+
+// ---- отдельное соединение для DNS -----------------------------------------
+// Почему отдельное: DNS-запрос — это kControl + kData в общем H2-соединении
+// цепочки, и они встают в очередь сокета за пользовательским трафиком. При
+// старте клиента (и при включении TUN) прокси одновременно заливает всплеск
+// данных; первый DNS-запрос после старта ждал 0,5–1,2 с и упирался в бюджет
+// 1200 мс (UDP) + 700 мс (TCP) — приложение получало SERVFAIL, TUN-
+// самодиагностика падала. Отдельное H2-соединение к тому же первому узлу
+// цепочки везёт только DNS: цепочка на узле уже объявлена, и потоки с её
+// идентификатором принимаются на любом соединении (сервер ищет цепочку по
+// кадру, а не по соединению).
+std::mutex g_tunDnsMu;
+struct TunDnsPoolState {
+    int uid = -1;
+    std::array<uint8_t, 16> chain{};
+    QString domain;
+    std::shared_ptr<mpx::H2Mux> mux;
+    std::chrono::steady_clock::time_point nextTry{};
+};
+TunDnsPoolState g_tunDnsPool;
+
+std::shared_ptr<mpx::H2Mux> tunDnsPoolCreateLocked(const TunChainRef& ref) {
+    if (!ref.ok || ref.domain.isEmpty() || ref.srv.id.isEmpty()) return {};
+    auto mux = std::make_shared<mpx::H2Mux>();
+    ServerInfo s = ref.srv;
+    QString domain = ref.domain;
+    bool insecure = ref.insecure;
+    mpx::H2Mux::DialFn dial = [s, domain, insecure]() -> mpx::BytePipe* {
+        auto* p = new ClientPipe;
+        if (!dialServer(*p, s, domain, insecure)) {
+            delete p;
+            return nullptr;
+        }
+        return p;
+    };
+    if (!mux->open(dial, domain.toStdString(), "/api/v1/sync", "application/json")) {
+        mux->close();
+        return {};
+    }
+    return mux;
+}
+
+// Живое DNS-соединение для этой цепочки; при смене цепочки или смерти
+// соединения — новое (не чаще раза в 5 с, чтобы недоступный узел не дёргать
+// TLS-хендшейком каждый круг TUN-потока).
+std::shared_ptr<mpx::H2Mux> tunDnsPoolFor(const TunChainRef& ref) {
+    if (!ref.ok) return {};
+    {
+        std::lock_guard<std::mutex> g(g_tunDnsMu);
+        if (g_tunDnsPool.mux && g_tunDnsPool.uid == ref.uid &&
+            g_tunDnsPool.chain == ref.chain && g_tunDnsPool.mux->alive())
+            return g_tunDnsPool.mux;
+    }
+    std::shared_ptr<mpx::H2Mux> fresh;
+    {
+        std::lock_guard<std::mutex> g(g_tunDnsMu);
+        auto now = tunNow();
+        if (g_tunDnsPool.nextTry.time_since_epoch().count() != 0 &&
+            now < g_tunDnsPool.nextTry)
+            return {};
+        fresh = tunDnsPoolCreateLocked(ref);
+        std::shared_ptr<mpx::H2Mux> old = std::move(g_tunDnsPool.mux);
+        g_tunDnsPool.mux = fresh;
+        g_tunDnsPool.uid = fresh ? ref.uid : -1;
+        g_tunDnsPool.chain = ref.chain;
+        g_tunDnsPool.domain = fresh ? ref.domain : QString();
+        g_tunDnsPool.nextTry = fresh ? std::chrono::steady_clock::time_point{}
+                                     : now + std::chrono::seconds(5);
+        if (old && old != fresh) old->close();
+    }
+    return fresh;
+}
+
+// Закрыть DNS-соединение (выключение TUN, ошибка самодиагностики).
+void tunDnsPoolReset() {
+    std::shared_ptr<mpx::H2Mux> old;
+    {
+        std::lock_guard<std::mutex> g(g_tunDnsMu);
+        old = std::move(g_tunDnsPool.mux);
+        g_tunDnsPool = TunDnsPoolState{};
+    }
+    if (old) old->close();
 }
 
 // Подсказки для Client::start: службе нужны постоянные /32-маршруты мимо TUN
@@ -2613,7 +2699,7 @@ bool tunChainHints(std::vector<TunServerHint>* out, QString* why) {
         servers = S->servers;
     }
     if (!on) {
-        *why = "Сначала нажмите «Подключить»: TUN-режим работает через цепочку.";
+        *why = "Сначала нажмите «Подключить»: туннель работает через маршрут.";
         return false;
     }
     bool ready = false;
@@ -2621,8 +2707,8 @@ bool tunChainHints(std::vector<TunServerHint>* out, QString* why) {
         if (tunChainReady(c)) { ready = true; break; }
     if (!ready) {
         *why = chains.empty()
-                   ? QString("Цепочки нет. Сначала нажмите «Подключить» и дождитесь статуса «Цепочка готова».")
-                   : QString("Цепочка ещё не готова. Дождитесь статуса «Цепочка готова» и повторите.");
+                   ? QString("Маршрута нет. Сначала нажмите «Подключить» и дождитесь надписи «Маршрут готов».")
+                   : QString("Маршрут ещё не готов. Дождитесь надписи «Маршрут готов» и повторите.");
         return false;
     }
     auto serverFor = [&](const QString& id, const QString& slot) -> const ServerInfo* {
@@ -2679,7 +2765,7 @@ bool tunChainHints(std::vector<TunServerHint>* out, QString* why) {
         }
     }
     if (out->empty()) {
-        *why = "В конфиге нет серверов с известным адресом или доменом.";
+        *why = "В настройках нет серверов с известным адресом.";
         return false;
     }
     return true;
@@ -2719,20 +2805,20 @@ bool tunResolveHints(const std::vector<TunServerHint>& hints,
             ++skipped;
             QString label = !h.domain.isEmpty() ? h.domain
                           : !h.connect_ip.isEmpty() ? h.connect_ip : h.live_ip;
-            logm(QString("TUN: не удалось определить IPv4 для «%1» — пропускаю "
-                         "(обход туннеля для этого узла не добавлен).")
+            logm(QString("Туннель: не удалось определить адрес «%1» — пропускаю "
+                         "(соединение с ним пойдёт через туннель).")
                      .arg(label));
             continue;
         }
         addIp(ip);
     }
     if (ips->empty()) {
-        *why = "не удалось определить IPv4-адреса серверов цепочки";
+        *why = "не удалось определить адреса серверов маршрута";
         return false;
     }
     if (skipped > 0) {
-        logm(QString("TUN: %1 адрес(ов) серверов не удалось определить — "
-                     "они не попадут в обход туннеля.")
+        logm(QString("Туннель: не удалось определить адреса %1 серверов — "
+                     "их соединения пойдут через туннель.")
                  .arg(skipped));
     }
     return true;
@@ -2806,15 +2892,26 @@ bool tunSendData(const TunChainRef& ref, int32_t sid, const uint8_t* data, size_
 
 // DNS через UDP-релей цепочки (kControl proto=udp, кадр = датаграмма).
 // Возвращает ответ; truncated=true — сервер пометил ответ как обрезанный,
-// значит нужен TCP-путь.
+// значит нужен TCP-путь. why — понятная причина отказа для журнала.
 bool dnsOverUdp(const TunChainRef& ref, const uint8_t* query, int len,
-                mpx::Bytes* resp, bool* truncated, int timeout_ms) {
+                mpx::Bytes* resp, bool* truncated, int timeout_ms,
+                QString* why = nullptr) {
+    auto setWhy = [why](const QString& text) {
+        if (why) *why = text;
+    };
     int32_t sid = -1;
     if (!tunOpenControl(ref, QByteArray("{\"proto\":\"udp\",\"target\":\"") +
-                                 QByteArray(kDnsTarget) + QByteArray("\"}"), &sid))
+                                 QByteArray(kDnsTarget) + QByteArray("\"}"), &sid)) {
+        setWhy("не удалось открыть UDP-соединение через маршрут");
         return false;
+    }
     bool got = false;
-    if (tunSendData(ref, sid, query, (size_t)len)) {
+    if (!tunSendData(ref, sid, query, (size_t)len)) {
+        setWhy("не удалось отправить UDP-запрос");
+        ref.pool->closeStream(sid);
+        return false;
+    }
+    {
         mpx::Bytes raw;
         auto deadline = tunNow() + std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : kDnsUdpTimeoutMs);
         for (;;) {
@@ -2829,7 +2926,15 @@ bool dnsOverUdp(const TunChainRef& ref, const uint8_t* query, int len,
             bool stop = false;
             while (mpx::take_frame(raw, fr)) {
                 if (fr.type == mpx::kPad) continue;
-                if (fr.type == mpx::kError) { stop = true; break; }
+                if (fr.type == mpx::kError) {
+                    // Сервер отказал (blocked target / udp resolve / udp
+                    // unreachable / unknown chain): без этого текста в журнале
+                    // отказ выглядел как молчаливый таймаут.
+                    std::string js(fr.payload.begin(), fr.payload.end());
+                    setWhy("сервер отклонил запрос");
+                    stop = true;
+                    break;
+                }
                 if (fr.type != mpx::kData) continue;
                 mpx::Bytes plain = mpx::open_aead(ref.session.data(), ref.chain.data(), 16,
                                                   fr.payload.data(), fr.payload.size());
@@ -2843,27 +2948,43 @@ bool dnsOverUdp(const TunChainRef& ref, const uint8_t* query, int len,
                 break;
             }
             if (stop) break;
-            if (n == 0 || n == -1) break;
+            if (n == 0 || n == -1) {
+                if (n == 0) setWhy("сервер закрыл соединение без ответа");
+                break;
+            }
         }
     }
     ref.pool->closeStream(sid);
+    if (!got && why && why->isEmpty())
+        setWhy(QString("нет ответа за %1 мс (UDP)")
+                   .arg(timeout_ms > 0 ? timeout_ms : kDnsUdpTimeoutMs));
     return got;
 }
 
 // DNS через обычный TCP-поток цепочки (2-байтовый префикс длины, как в RFC).
 bool dnsOverTcp(const TunChainRef& ref, const uint8_t* query, int len,
-                mpx::Bytes* resp, int timeout_ms) {
+                mpx::Bytes* resp, int timeout_ms, QString* why = nullptr) {
+    auto setWhy = [why](const QString& text) {
+        if (why) *why = text;
+    };
     int32_t sid = -1;
     if (!tunOpenControl(ref, QByteArray("{\"proto\":\"tcp\",\"target\":\"") +
-                                 QByteArray(kDnsTarget) + QByteArray("\"}"), &sid))
+                                 QByteArray(kDnsTarget) + QByteArray("\"}"), &sid)) {
+        setWhy("не удалось открыть соединение через маршрут");
         return false;
+    }
     bool got = false;
     mpx::Bytes msg;
     msg.reserve((size_t)len + 2);
     msg.push_back((uint8_t)((len >> 8) & 0xFF));
     msg.push_back((uint8_t)(len & 0xFF));
     msg.insert(msg.end(), query, query + len);
-    if (tunSendData(ref, sid, msg.data(), msg.size())) {
+    if (!tunSendData(ref, sid, msg.data(), msg.size())) {
+        setWhy("не удалось отправить запрос");
+        ref.pool->closeStream(sid);
+        return false;
+    }
+    {
         mpx::Bytes raw;
         mpx::Bytes stream;
         auto deadline = tunNow() + std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : kDnsTcpTimeoutMs);
@@ -2879,7 +3000,12 @@ bool dnsOverTcp(const TunChainRef& ref, const uint8_t* query, int len,
             bool stop = false;
             while (mpx::take_frame(raw, fr)) {
                 if (fr.type == mpx::kPad) continue;
-                if (fr.type == mpx::kError) { stop = true; break; }
+                if (fr.type == mpx::kError) {
+                    std::string js(fr.payload.begin(), fr.payload.end());
+                    setWhy("сервер отклонил запрос");
+                    stop = true;
+                    break;
+                }
                 if (fr.type != mpx::kData) continue;
                 mpx::Bytes plain = mpx::open_aead(ref.session.data(), ref.chain.data(), 16,
                                                   fr.payload.data(), fr.payload.size());
@@ -2887,18 +3013,27 @@ bool dnsOverTcp(const TunChainRef& ref, const uint8_t* query, int len,
             }
             if (stream.size() >= 2) {
                 size_t need = ((size_t)stream[0] << 8) | stream[1];
-                if (need < 12) stop = true;
-                else if (stream.size() >= 2 + need) {
+                if (need < 12) {
+                    setWhy("сервер вернул непонятный ответ (длина " +
+                           QString::number((qulonglong)need) + ")");
+                    stop = true;
+                } else if (stream.size() >= 2 + need) {
                     resp->assign(stream.begin() + 2, stream.begin() + 2 + (ptrdiff_t)need);
                     got = true;
                     stop = true;
                 }
             }
             if (stop) break;
-            if (n == 0 || n == -1) break;
+            if (n == 0 || n == -1) {
+                if (n == 0) setWhy("сервер закрыл соединение без ответа");
+                break;
+            }
         }
     }
     ref.pool->closeStream(sid);
+    if (!got && why && why->isEmpty())
+        setWhy(QString("нет ответа за %1 мс (TCP)")
+                   .arg(timeout_ms > 0 ? timeout_ms : kDnsTcpTimeoutMs));
     return got;
 }
 
@@ -3071,6 +3206,12 @@ public:
         TunChainRef ref = ref_;
         // Нет живого пула — сразу SERVFAIL, без единого ожидания.
         if (!ref.ok || !ref.pool || !usable() || ref.session.size() != 32) return 0;
+        // DNS идёт через отдельное соединение, если оно поднято: в общем пуле
+        // запрос встаёт в очередь за пользовательским трафиком (см.
+        // tunDnsPoolFor). Если отдельного соединения нет — общий пул, как
+        // раньше.
+        TunChainRef dnsRef = ref;
+        if (ref.dnsPool && ref.dnsPool->alive()) dnsRef.pool = ref.dnsPool;
         const auto started = tunNow();
         auto elapsedMs = [&] {
             return (int)std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -3084,28 +3225,39 @@ public:
         mpx::Bytes resp;
         bool truncated = false;
         bool got = false;
+        QString why;
         if (ref.udp_ok && remainMs() > 0) {
             int udpMs = std::min(quick ? kDnsQuickBudgetMs : kDnsUdpTimeoutMs, remainMs());
-            if (udpMs > 0)
-                got = dnsOverUdp(ref, query, len, &resp, &truncated, udpMs);
+            if (udpMs > 0) {
+                QString udpWhy;
+                got = dnsOverUdp(dnsRef, query, len, &resp, &truncated, udpMs, &udpWhy);
+                if (!got) why = udpWhy;
+            }
+        } else if (!ref.udp_ok) {
+            why = "узел не подтвердил UDP-релей (ack без udp)";
         }
         // Обрезанный/пустой UDP-ответ повторяем TCP-путём: там DNS без лимита
         // датаграммы. Остаток строгого бюджета (всего ≤2 с) — на TCP.
         if ((!got || truncated || resp.size() < 12) && remainMs() > 50) {
             int tcpMs = std::min(quick ? kDnsQuickBudgetMs : kDnsTcpTimeoutMs, remainMs());
             mpx::Bytes tcp;
-            if (tcpMs > 0 && dnsOverTcp(ref, query, len, &tcp, tcpMs) && !tcp.empty()) {
+            QString tcpWhy;
+            if (tcpMs > 0 && dnsOverTcp(dnsRef, query, len, &tcp, tcpMs, &tcpWhy) &&
+                !tcp.empty()) {
                 resp = std::move(tcp);
                 got = true;
+            } else if (!tcpWhy.isEmpty()) {
+                why = why.isEmpty() ? tcpWhy : (why + "; " + tcpWhy);
             }
         }
         if (!got || resp.size() < 12) {
             ++dnsFails_;
             if (tunNow() - lastDnsLog_ > std::chrono::seconds(30)) {
                 lastDnsLog_ = tunNow();
-                logm(QString("TUN: DNS-запрос через цепочку не удался за %1 мс, "
-                             "приложение получит SERVFAIL.")
-                         .arg(elapsedMs()));
+                logm(QString("Туннель: DNS-запрос через маршрут не удался за %1 мс, "
+                             "программа получит ошибку DNS. Причина: %2")
+                         .arg(elapsedMs())
+                         .arg(why.isEmpty() ? QString("ответа нет") : why));
             }
             return 0;
         }
@@ -3122,8 +3274,8 @@ private:
         auto now = tunNow();
         if (now - lastFailLog_ < std::chrono::seconds(10)) return;
         lastFailLog_ = now;
-        logm(ref_.ok ? "TUN: поток не открылся — общее соединение цепочки недоступно."
-                     : "TUN: поток не открылся — цепочка не готова.");
+        logm(ref_.ok ? "Туннель: соединение не открылось — связь с маршрутом недоступна."
+                     : "Туннель: соединение не открылось — маршрут ещё не готов.");
     }
 
     template <typename T>
@@ -3197,8 +3349,58 @@ private:
     std::chrono::steady_clock::time_point lastDnsLog_{};
 };
 
+// Живая проверка DNS через цепочку без включения TUN: прогоняет ровно ту же
+// самодиагностику стека, что и туннель (синтетический UDP DNS example.com
+// через цепочку, TCP openTcp, ICMP), с настоящими колбэками и пулом цепочки.
+// Запускается по LZ_DNS_PROBE=1; в обычной работе не активна.
+void tunDnsProbeStart() {
+    QThread* t = QThread::create([] {
+        TunChainRef ref;
+        for (int i = 0; i < 300 && !ref.ok; i++) {
+            tunPickChain(&ref);
+            if (!ref.ok) QThread::msleep(200);
+        }
+        if (!ref.ok) {
+            logm("Проверка DNS: готового маршрута нет.");
+            return;
+        }
+        for (int k = 0; k < 5; k++) {
+            TunChainRef cur;
+            if (!tunPickChain(&cur)) {
+                logm("Проверка DNS: маршрут перестал работать.");
+                break;
+            }
+            cur.dnsPool = tunDnsPoolFor(cur);
+            if (k == 0)
+                logm(cur.dnsPool ? "Проверка DNS: идёт через отдельное соединение."
+                                 : "Проверка DNS: отдельное соединение не поднялось — проверяю через общее.");
+            TunCallbacks cb;
+            cb.setRef(cur);
+            lazeyka_tun::Stack stack;
+            lazeyka_tun::StackConfig cfg;
+            if (!stack.init(&cb, (int)lazeyka_tun::kTunMtu, cfg)) {
+                logm("Проверка DNS: сетевой стек не запустился.");
+                break;
+            }
+            lazeyka_tun::Stack::SelfTestReport r = stack.selfTest();
+            stack.shutdown();
+            logm(QString("Проверка DNS %1: DNS %2 (%3 мс), соединение %4, пинг %5; %6")
+                     .arg(k)
+                     .arg(r.dns ? "ок" : "ОШИБКА")
+                     .arg(r.dns_ms)
+                     .arg(r.tcp ? "ок" : "ОШИБКА")
+                     .arg(r.icmp ? "ок" : "ОШИБКА")
+                     .arg(QString::fromStdString(r.detail)));
+            QThread::msleep(3000);
+        }
+        tunDnsPoolReset();
+        logm("Проверка DNS завершена.");
+    });
+    t->start();
+}
+
 // ---- фоновый поток TUN ----------------------------------------------------
-// Сколько секунд TUN-режим может работать без общего соединения цепочки,
+// Сколько секунд туннель может работать без общего соединения цепочки,
 // прежде чем режим выключится и вернёт сеть. Раньше было 30 с: при сломанной
 // ротации ПК оставался без сети непозволительно долго, а аварийный откат
 // службы успевал сработать только к концу этого срока. 10 с хватает на
@@ -3210,7 +3412,7 @@ constexpr int kTunNoPoolGraceSecs = 10;
 // нельзя: гасим режим, возвращаем сеть и делаем одну повторную попытку.
 constexpr int kTunFirstPacketGraceSecs = 10;
 
-// Итог одной попытки включения TUN-режима.
+// Итог одной попытки включения туннеля.
 enum class TunAttemptOutcome {
     kStopped,      // режим выключен штатно (кнопкой/сторожем); состояние уже в UI
     kFailedFinal,  // ошибка, повторять нельзя (например, не прошла самодиагностика)
@@ -3240,12 +3442,12 @@ public:
         QString why;
         std::vector<std::wstring> ips;
         if (!tunResolveHints(hints_, &ips, &why)) {
-            tunStateError("не удалось определить IP серверов: " + why);
+            tunStateError("не удалось определить адреса серверов: " + why);
             return;
         }
         QStringList ipText;
         for (const auto& w : ips) ipText << QString::fromStdWString(w);
-        logm(QString("TUN: службе передаю %1 IPv4-адрес(ов) серверов: %2")
+        logm(QString("Туннель: передаю службе адреса серверов (%1): %2")
                  .arg(ips.size())
                  .arg(ipText.join(", ")));
 
@@ -3257,7 +3459,7 @@ public:
         for (int attempt = 1; attempt <= 2; ++attempt) {
             if (stopFlag_.load()) break;
             if (attempt > 1) {
-                logm("TUN: повторная попытка включения (сессия пересоздаётся).");
+                logm("Туннель: пробую включить ещё раз.");
                 tunStateStarting();
                 tunBeat();
                 Sleep(300);
@@ -3267,8 +3469,7 @@ public:
             if (outcome == TunAttemptOutcome::kStopped) return;
             if (outcome == TunAttemptOutcome::kFailedRetry && attempt < 2 &&
                 !stopFlag_.load()) {
-                logm("TUN: " + failText +
-                     " Сеть возвращена; повторяю включение один раз автоматически.");
+                logm("Туннель: " + failText + " Пробую включить ещё раз автоматически.");
                 tunStateStarting();
                 continue;
             }
@@ -3281,12 +3482,12 @@ public:
                     tunStateError(kTunWatchdogError);
                 } else {
                     tunStateOff();
-                    logm("TUN-режим выключен, сеть возвращена службой.");
+                    logm("Туннель выключен, обычные настройки сети возвращены.");
                 }
                 return;
             }
             tunStateError(failText);
-            logm("TUN: режим не включён: " + failText);
+            logm("Туннель не включился: " + failText);
             return;
         }
         // Остановка пришла между попытками: сеть уже возвращена службой.
@@ -3294,7 +3495,7 @@ public:
             tunStateError(kTunWatchdogError);
         } else {
             tunStateOff();
-            logm("TUN-режим выключен, сеть возвращена службой.");
+            logm("Туннель выключен, обычные настройки сети возвращены.");
         }
     }
 
@@ -3322,13 +3523,13 @@ private:
 
         lazeyka_tun::Client cli;
         if (!cli.connect(5000)) {
-            return fail("служба не отвечает: " +
+            return fail("Служба туннеля не отвечает: " +
                         QString::fromStdWString(cli.last_error()));
         }
         std::wstring err;
         if (!cli.start(ips, &err, 45000)) {
             cli.close();
-            return fail("служба не включила режим: " +
+            return fail("Служба туннеля не включила режим: " +
                         QString::fromStdWString(err.empty() ? L"неизвестная ошибка"
                                                             : err));
         }
@@ -3344,7 +3545,7 @@ private:
                 Sleep(100);
         }
         tunStateRunning(adapter);
-        logm("TUN: служба включила режим" +
+        logm("Туннель: включён" +
              (adapter.isEmpty() ? QString()
                                 : ", адаптер «" + adapter + "»") +
              ".");
@@ -3359,7 +3560,7 @@ private:
             if (!netSummary.isEmpty()) logm(netSummary);
             if (!netOk) {
                 stopService(&cli);
-                return fail(netFail + ". Сеть возвращена, режим выключен");
+                return fail(netFail + " Обычные настройки сети возвращены.");
             }
         }
 
@@ -3368,8 +3569,15 @@ private:
         TunChainRef ref;
         if (!tunPickChain(&ref)) {
             stopService(&cli);
-            return fail("нет готового общего соединения цепочки — TUN не включаю");
+            return fail("Нет готового соединения по маршруту — туннель не включаю.");
         }
+        // DNS — отдельным соединением к тому же узлу, чтобы первый же запрос
+        // не стоял в очереди за всплеском пользовательского трафика общего
+        // пула (иначе UDP-бюджет 1200 мс не выдерживается и самодиагностика
+        // падает). Если поднять не вышло — resolveDns останется на общем пуле.
+        ref.dnsPool = tunDnsPoolFor(ref);
+        if (!ref.dnsPool)
+            logm("Туннель: отдельное соединение для DNS не поднялось — DNS пойдёт по общему соединению.");
         TunCallbacks cb;
         cb.setRef(ref);
         g_tun.pool.store(1, std::memory_order_relaxed);
@@ -3378,22 +3586,22 @@ private:
         lazeyka_tun::StackConfig cfg;
         if (!stack.init(&cb, (int)lazeyka_tun::kTunMtu, cfg)) {
             cb.setRef(TunChainRef{});
+            tunDnsPoolReset();
             g_tun.pool.store(0, std::memory_order_relaxed);
             stopService(&cli);
-            return fail("не удалось поднять встроенный TCP/IP-стек (lwIP)");
+            return fail("не удалось запустить сетевой стек туннеля");
         }
-        logm("TUN: стек запущен (MTU " +
-             QString::number((int)lazeyka_tun::kTunMtu) + ").");
+        logm("Туннель: сетевой стек запущен.");
         tunBeat();
 
         // Встроенная самодиагностика: синтетический UDP DNS через цепочку,
         // TCP SYN/ACK с вызовом openTcp и локальный ICMP echo. Если она не
         // прошла — режим сразу выключается службой, ждать от пользователя
         // «Восстановить» нечего.
-        logm("TUN: самодиагностика: UDP DNS через цепочку, TCP openTcp, ICMP...");
+        logm("Туннель: проверяю, что через маршрут проходят DNS-запросы, обычные соединения и пинг.");
         lazeyka_tun::Stack::SelfTestReport test = stack.selfTest();
-        logm(QString("TUN: самодиагностика: DNS %1 (%2 мс), TCP %3 (%4 мс), "
-                     "ICMP %5 (%6 мс); %7.")
+        logm(QString("Туннель: проверка: DNS %1 (%2 мс), соединение %3 (%4 мс), "
+                     "пинг %5 (%6 мс); %7.")
                  .arg(test.dns ? "ок" : "ОШИБКА")
                  .arg(test.dns_ms)
                  .arg(test.tcp ? "ок" : "ОШИБКА")
@@ -3406,11 +3614,12 @@ private:
         tunResetCallbackCounters();
         if (!test.ok) {
             cb.setRef(TunChainRef{});
+            tunDnsPoolReset();
             stack.shutdown();
             g_tun.pool.store(0, std::memory_order_relaxed);
             stopService(&cli);
             if (failText) {
-                *failText = "самодиагностика TUN не прошла (" +
+                *failText = "проверка туннеля не прошла (" +
                             QString::fromStdString(test.detail) +
                             "). Сеть возвращена, режим выключен.";
             }
@@ -3455,6 +3664,7 @@ private:
                 bool ok = tunPickChain(&poolRef);
                 havePool = ok;
                 g_tun.pool.store(ok ? 1 : 0, std::memory_order_relaxed);
+                if (ok) poolRef.dnsPool = tunDnsPoolFor(poolRef);
                 cb.setRef(ok ? poolRef : TunChainRef{});
                 if (ok) {
                     hadPool = true;
@@ -3470,13 +3680,13 @@ private:
                 if (!ok && noPoolSince.time_since_epoch().count() != 0 &&
                     now - noPoolSince > std::chrono::seconds(kTunNoPoolGraceSecs)) {
                     lostReason = hadPool
-                        ? QString("цепочка перестала работать: общее соединение "
-                                  "потеряно дольше %1 с")
+                        ? QString("маршрут перестал работать: связь "
+                                  "потеряна дольше %1 с")
                               .arg(kTunNoPoolGraceSecs)
-                        : QString("после включения TUN ни одно общее соединение "
-                                  "цепочки не поднялось за %1 с")
+                        : QString("после включения туннеля ни одно соединение "
+                                  "маршрута не поднялось за %1 с")
                               .arg(kTunNoPoolGraceSecs);
-                    logm("TUN: " + lostReason + " — выключаю режим, сеть возвращается.");
+                    logm("Туннель: " + lostReason + " — выключаю туннель, обычные настройки сети возвращаются.");
                     break;
                 }
                 // Пакеты из адаптера есть, но до цепочки за отведённое время
@@ -3495,14 +3705,14 @@ private:
                         usefulTrafficSeen = true;
                     } else {
                         lostReason =
-                            QString("за %1 с из TUN пришло %2 пакет(ов), но ни "
-                                    "один не дошёл до цепочки (колбэков 0): в "
-                                    "туннель идёт только IPv6/битый трафик, "
-                                    "IPv4 — мимо")
+                            QString("за %1 с из туннеля пришло %2 пакет(ов), но ни "
+                                    "один не дошёл до маршрута: в "
+                                    "туннель идёт только служебный или битый трафик, "
+                                    "обычный — мимо")
                                 .arg(kTunFirstPacketGraceSecs)
                                 .arg(packetsIn);
-                        logm("TUN: " + lostReason +
-                             " — выключаю режим, сеть возвращается.");
+                        logm("Туннель: " + lostReason +
+                             " — выключаю туннель, обычные настройки сети возвращаются.");
                         break;
                     }
                 }
@@ -3513,11 +3723,11 @@ private:
             // выключаем режим, возвращаем сеть (одна повторная попытка будет
             // в run()).
             if (!sawAnyPacket && now - runStart > std::chrono::seconds(kTunFirstPacketGraceSecs)) {
-                lostReason = QString("за %1 с из TUN-адаптера не пришло ни одного "
-                                     "пакета: маршруты 0/1+128/1 или состояние "
+                lostReason = QString("за %1 с из туннеля не пришло ни одного "
+                                     "пакета: настройки сети или состояние "
                                      "адаптера не пропускают трафик")
                                  .arg(kTunFirstPacketGraceSecs);
-                logm("TUN: " + lostReason + " — выключаю режим, сеть возвращается.");
+                logm("Туннель: " + lostReason + " — выключаю туннель, обычные настройки сети возвращаются.");
                 break;
             }
             // Heartbeat и счётчики пакетов. Пока идёт цикл, beat обновляется
@@ -3546,66 +3756,14 @@ private:
                 lazeyka_tun::Stack::Stats ss = stack.stats();
                 g_tun.stackTcp.store((int)ss.tcp_flows, std::memory_order_relaxed);
                 g_tun.stackUdp.store((int)ss.udp_flows, std::memory_order_relaxed);
-                const qulonglong in4 = (qulonglong)g_tun.inIpv4.load(std::memory_order_relaxed);
-                const qulonglong in6 = (qulonglong)g_tun.inIpv6.load(std::memory_order_relaxed);
-                const qulonglong inTcp = (qulonglong)g_tun.inTcp.load(std::memory_order_relaxed);
-                const qulonglong inUdp = (qulonglong)g_tun.inUdp.load(std::memory_order_relaxed);
-                const qulonglong inIcmp = (qulonglong)g_tun.inIcmp.load(std::memory_order_relaxed);
-                const qulonglong inOther = (qulonglong)g_tun.inIpv4Other.load(std::memory_order_relaxed);
-                const qulonglong inShort = (qulonglong)g_tun.inShort.load(std::memory_order_relaxed);
-                logm(QString("TUN: heartbeat %1 с: из TUN %2 (IPv4 %3, IPv6 %4; "
-                             "TCP %5, UDP %6, ICMP %7, прочее %8, коротких %9), "
-                             "в TUN %10, цепочка %11, TCP-потоков %12, "
-                             "UDP-потоков %13, служба %14.")
+                // В журнал — только понятная сводка; подробная диагностика
+                // остаётся в счётчиках и в экране «Скорость».
+                logm(QString("Туннель работает %1 с: принято пакетов %2, "
+                             "отправлено %3, открытых соединений %4.")
                          .arg((int)runSecs)
                          .arg(packetsIn)
-                         .arg(in4)
-                         .arg(in6)
-                         .arg(inTcp)
-                         .arg(inUdp)
-                         .arg(inIcmp)
-                         .arg(inOther)
-                         .arg(inShort)
                          .arg(packetsOut)
-                         .arg(havePool ? "да" : "нет")
-                         .arg(ss.tcp_flows)
-                         .arg(ss.udp_flows)
-                         .arg(svc.isEmpty() ? QString("неизвестно") : svc));
-                logm(QString("TUN: стек: вход %1 (self-test %2; IPv4 %3, "
-                             "IPv6 %4; TCP %5, UDP %6, ICMP %7, прочее %8), "
-                             "выброшено %9 (битых %10), DNS %11 (ок %12), "
-                             "openTcp %13 (ок %14), openUdp %15 (ок %16).")
-                         .arg((qulonglong)ss.packets_in)
-                         .arg((qulonglong)ss.selftest_in)
-                         .arg((qulonglong)ss.ipv4_in)
-                         .arg((qulonglong)ss.ipv6_in)
-                         .arg((qulonglong)ss.proto_tcp)
-                         .arg((qulonglong)ss.proto_udp)
-                         .arg((qulonglong)ss.proto_icmp)
-                         .arg((qulonglong)ss.proto_other)
-                         .arg((qulonglong)ss.dropped_in)
-                         .arg((qulonglong)ss.dropped_bad)
-                         .arg((qulonglong)ss.cb_dns)
-                         .arg((qulonglong)ss.cb_dns_ok)
-                         .arg((qulonglong)ss.cb_open_tcp)
-                         .arg((qulonglong)ss.cb_open_tcp_ok)
-                         .arg((qulonglong)ss.cb_open_udp)
-                         .arg((qulonglong)ss.cb_open_udp_ok));
-                logm(QString("TUN: колбэки: openTcp %1, tcpRead %2, tcpWrite %3, "
-                             "tcpClose %4, openUdp %5, udpRead %6, udpWrite %7, "
-                             "udpClose %8, resolveDns %9 (медленных %10, "
-                             "макс. %11 мс).")
-                         .arg((qulonglong)g_tun.cbBy[kCbOpenTcp].load(std::memory_order_relaxed))
-                         .arg((qulonglong)g_tun.cbBy[kCbTcpRead].load(std::memory_order_relaxed))
-                         .arg((qulonglong)g_tun.cbBy[kCbTcpWrite].load(std::memory_order_relaxed))
-                         .arg((qulonglong)g_tun.cbBy[kCbTcpClose].load(std::memory_order_relaxed))
-                         .arg((qulonglong)g_tun.cbBy[kCbOpenUdp].load(std::memory_order_relaxed))
-                         .arg((qulonglong)g_tun.cbBy[kCbUdpRead].load(std::memory_order_relaxed))
-                         .arg((qulonglong)g_tun.cbBy[kCbUdpWrite].load(std::memory_order_relaxed))
-                         .arg((qulonglong)g_tun.cbBy[kCbUdpClose].load(std::memory_order_relaxed))
-                         .arg((qulonglong)g_tun.cbBy[kCbDns].load(std::memory_order_relaxed))
-                         .arg(cbSlow)
-                         .arg((qulonglong)g_tun.cbMaxMs.load(std::memory_order_relaxed)));
+                         .arg((qulonglong)ss.tcp_flows + (qulonglong)ss.udp_flows));
                 lastBeatLog = now;
                 lastPoolLogged = havePool;
                 lastSvcLogged = svc;
@@ -3648,7 +3806,7 @@ private:
             // разрыв отличается текстом last_error у Client.
             if (cli.last_error() == L"соединение со службой разорвано") {
                 pipeLost = true;
-                lostReason = "служба закрыла соединение";
+                lostReason = "туннель закрыл соединение";
                 break;
             }
             if (lastStats.time_since_epoch().count() == 0 ||
@@ -3662,6 +3820,7 @@ private:
         // (вернёт маршруты/DNS). Штатное выключение и обрыв идут одним путём.
         g_tun.pool.store(0, std::memory_order_relaxed);
         cb.setRef(TunChainRef{});
+        tunDnsPoolReset();
         stack.shutdown();
         std::wstring serr;
         bool stopOk = cli.stop(&serr, 15000);
@@ -3676,13 +3835,13 @@ private:
                     tunStateError(kTunWatchdogError);
                 } else {
                     tunStateOff();
-                    logm("TUN-режим выключен, сеть возвращена службой.");
+                    logm("Туннель выключен, обычные настройки сети возвращены.");
                 }
                 return TunAttemptOutcome::kStopped;
             }
             if (failText) {
                 *failText = lostReason.isEmpty()
-                                ? "служба не подтвердила остановку: " +
+                                ? "туннель не подтвердил остановку: " +
                                       QString::fromStdWString(serr)
                                 : lostReason +
                                       " (остановка службы не подтверждена)";
@@ -3692,7 +3851,7 @@ private:
         {
             lazeyka_tun::Status st;
             if (lazeyka_tun::QueryStatus(&st))
-                logm("TUN: служба вернула сеть, состояние — " +
+                logm("Туннель: обычные настройки сети возвращены, состояние — " +
                      QString::fromStdWString(st.service_state_text) + ".");
         }
         if (stopFlag_.load()) {
@@ -3703,7 +3862,7 @@ private:
                 tunStateError(kTunWatchdogError);
             } else {
                 tunStateOff();
-                logm("TUN-режим выключен, сеть возвращена службой.");
+                logm("Туннель выключен, обычные настройки сети возвращены.");
             }
             return TunAttemptOutcome::kStopped;
         }
@@ -3719,7 +3878,7 @@ private:
         // финальная ошибка.
         const bool retryable =
             lostReason.contains("не пришло ни одного пакета") ||
-            lostReason.contains("ни один не дошёл до цепочки") ||
+            lostReason.contains("один не дошёл до маршрута") ||
             lostReason.contains("общее соединение") ||
             lostReason.contains("не подтвердила остановку");
         return retryable ? TunAttemptOutcome::kFailedRetry
@@ -3745,7 +3904,7 @@ bool tunStopAsync() {
     if (!th->isRunning()) return false;
     tunStateStopping();
     th->requestStop();
-    logm("TUN: выключаю по кнопке.");
+    logm("Туннель: выключаю по кнопке.");
     return true;
 }
 
@@ -3761,7 +3920,7 @@ void tunStopSync(int timeoutMs) {
     tunCancelThreadIo();
     if (!th->wait(timeoutMs)) {
         tunCancelThreadIo();
-        if (!th->wait(3000)) logm("TUN: поток не завершился за отведённое время.");
+        if (!th->wait(3000)) logm("Туннель: остановка заняла слишком много времени.");
     }
     if (g_tunThread == th) g_tunThread = nullptr;
 }
@@ -3778,9 +3937,9 @@ void tunMaybeRestoreProxy() {
     }
     if (!on) return;
     if (installCaptureProxy())
-        logm("TUN: системный прокси 127.0.0.1:1080 возвращён.");
+        logm("Туннель: системный прокси возвращён.");
     else
-        logm("TUN: не удалось вернуть системный прокси; сеть пока идёт напрямую.");
+        logm("Туннель: не удалось вернуть системный прокси; интернет пока идёт напрямую.");
 }
 
 }  // namespace
@@ -3928,7 +4087,7 @@ bool saveLocaleSnapshot() {
     if (QFile::exists(localeBackupPath())) return true;  // прежнее состояние уже снято
     HKEY key;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\International", 0, KEY_READ, &key) != ERROR_SUCCESS) {
-        maskLog("Маскировка: ключ языка и региона Windows не открылся, снимок не сохранён.");
+        maskLog("Маскировка: не удалось сохранить прежние язык и регион — они могут не вернуться.");
         return false;
     }
     std::vector<LocaleSnapshotEntry> entries;
@@ -3939,7 +4098,7 @@ bool saveLocaleSnapshot() {
         if (rc == ERROR_NO_MORE_ITEMS) break;
         if (rc != ERROR_SUCCESS) continue;
         if (nameLen == 0 || nameLen >= 64) {
-            maskLog(QString("Маскировка: значение «%1» не помещается в снимок, пропускаю.").arg(QString::fromWCharArray(name)));
+            maskLog(QString("Маскировка: не удалось сохранить значение «%1», пропускаю.").arg(QString::fromWCharArray(name)));
             continue;
         }
         LocaleSnapshotEntry e{};
@@ -3955,14 +4114,14 @@ bool saveLocaleSnapshot() {
     QDir().mkpath(dataDir());
     QSaveFile f(localeBackupPath());
     if (!f.open(QIODevice::WriteOnly)) {
-        maskLog("Маскировка: снимок языка не открылся для записи.");
+        maskLog("Маскировка: не удалось сохранить прежний язык — он может не вернуться.");
         return false;
     }
     f.write(reinterpret_cast<const char*>(&h), (qint64)sizeof(h));
     if (!entries.empty())
         f.write(reinterpret_cast<const char*>(entries.data()), (qint64)(entries.size() * sizeof(LocaleSnapshotEntry)));
     if (!f.commit()) {
-        maskLog("Маскировка: снимок языка не записался.");
+        maskLog("Маскировка: не удалось сохранить прежний язык — он может не вернуться.");
         return false;
     }
     return true;
@@ -4020,11 +4179,11 @@ bool writeLocaleValue(HKEY key, const LocaleFieldValue& v) {
 bool applyMaskedLocale(const QString& cc, QString* appliedTag = nullptr) {
     QString tag = bcp47ForCountry(cc);
     if (!localeIsAvailable(tag)) {
-        maskLog(QString("Маскировка: локаль %1 недоступна в Windows, пробую en-US.").arg(tag));
+        maskLog(QString("Маскировка: язык %1 недоступен в Windows, пробую английский.").arg(tag));
         tag = "en-US";
     }
     if (!localeIsAvailable(tag)) {
-        maskLog("Маскировка: локаль en-US недоступна, язык и регион Windows не меняю.");
+        maskLog("Маскировка: английский язык недоступен, язык и регион Windows не меняю.");
         return false;
     }
     if (appliedTag) *appliedTag = tag;
@@ -4035,7 +4194,7 @@ bool applyMaskedLocale(const QString& cc, QString* appliedTag = nullptr) {
     HKEY key;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\International", 0, KEY_READ | KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
         QFile::remove(localeBackupPath());  // ничего не изменили — снимок не нужен
-        maskLog("Маскировка: ключ языка и региона не открылся на запись, язык не меняю.");
+        maskLog("Маскировка: не удалось изменить язык и регион Windows.");
         return false;
     }
     int bad = 0;
@@ -4043,7 +4202,7 @@ bool applyMaskedLocale(const QString& cc, QString* appliedTag = nullptr) {
         if (!writeLocaleValue(key, v)) bad++;
     RegCloseKey(key);
     SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"intl", SMTO_ABORTIFHUNG, 200, nullptr);
-    if (bad) maskLog(QString("Маскировка: %1 значений языка не записались.").arg(bad));
+    if (bad) maskLog(QString("Маскировка: часть настроек языка не применилась (%1).").arg(bad));
     return true;
 }
 
@@ -4064,7 +4223,7 @@ bool restoreMaskedLocale() {
     f.close();
     if (!ok) {
         QFile::remove(localeBackupPath());
-        maskLog("Маскировка: снимок языка повреждён, убрал его.");
+        maskLog("Маскировка: сохранённые настройки языка повреждены — убрал их.");
         return false;
     }
     HKEY key;
@@ -4242,7 +4401,7 @@ bool loadMaskBackup(QJsonObject& out) {
     QJsonParseError err{};
     QJsonDocument doc = QJsonDocument::fromJson(raw, &err);
     if (err.error != QJsonParseError::NoError || !doc.isObject()) {
-        maskLog("Маскировка: снимок браузеров повреждён, убираю его.");
+        maskLog("Маскировка: сохранённые настройки браузеров повреждены — убираю их.");
         QFile::remove(maskBackupPath());
         return false;
     }
@@ -4254,12 +4413,12 @@ bool saveMaskBackup(const QJsonObject& obj) {
     QDir().mkpath(dataDir());
     QSaveFile f(maskBackupPath());
     if (!f.open(QIODevice::WriteOnly)) {
-        maskLog("Маскировка: снимок браузеров не открылся для записи.");
+        maskLog("Маскировка: не удалось сохранить прежние настройки браузеров.");
         return false;
     }
     f.write(QJsonDocument(obj).toJson(QJsonDocument::Compact));
     if (!f.commit()) {
-        maskLog("Маскировка: снимок браузеров не записался.");
+        maskLog("Маскировка: не удалось сохранить прежние настройки браузеров.");
         return false;
     }
     return true;
@@ -4362,7 +4521,7 @@ bool maskJsonIntlFile(const BrowserProfileFile& file, QJsonArray& entries,
     QJsonParseError err{};
     QJsonDocument doc = QJsonDocument::fromJson(raw, &err);
     if (err.error != QJsonParseError::NoError || !doc.isObject()) {
-        maskLog(QString("Маскировка: %1 не разобрался как JSON, пропускаю.").arg(file.path));
+        maskLog(QString("Маскировка: файл %1 не удалось прочитать, пропускаю.").arg(file.path));
         return false;
     }
     QJsonObject root = doc.object();
@@ -4371,7 +4530,7 @@ bool maskJsonIntlFile(const BrowserProfileFile& file, QJsonArray& entries,
     root["intl"] = intl;
     if (!ensureMaskSnapshot(file.path, file.exe, file.label, entries)) return false;
     if (!writeMaskJson(file.path, root)) {
-        maskLog(QString("Маскировка: %1 не записался (запущен браузер?).").arg(file.path));
+        maskLog(QString("Маскировка: файл %1 не сохранился (возможно, браузер запущен).").arg(file.path));
         return false;
     }
     return true;
@@ -4428,7 +4587,7 @@ bool applyMaskedBrowsers(const QString& tag, bool onlyIdle = false) {
         if (!next.isEmpty() && !next.endsWith('\n')) next += '\n';
         next += block;
         if (!writeMaskText(jsPath, next)) {
-            maskLog(QString("Маскировка: user.js %1 не записался.").arg(jsPath));
+            maskLog(QString("Маскировка: файл браузера %1 не сохранился.").arg(jsPath));
             continue;
         }
         changed++;
@@ -4476,7 +4635,7 @@ bool applyMaskedEnv() {
     for (const QJsonValue& v : env) known.insert(v.toObject().value("name").toString());
     HKEY key;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Environment", 0, KEY_READ | KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
-        maskLog("Маскировка: ключ переменных среды HKCU не открылся, прокси для программ не меняю.");
+        maskLog("Маскировка: не удалось изменить настройки прокси для программ.");
         return false;
     }
     const QString proxy = "http://127.0.0.1:1080";
@@ -4513,7 +4672,7 @@ bool applyMaskedEnv() {
     }
     RegCloseKey(key);
     SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"Environment", SMTO_ABORTIFHUNG, 200, nullptr);
-    if (bad) maskLog(QString("Маскировка: %1 переменных среды не записались.").arg(bad));
+    if (bad) maskLog(QString("Маскировка: часть настроек прокси для программ не применилась (%1).").arg(bad));
     backup["version"] = 2;
     backup["env"] = env;
     saveMaskBackup(backup);
@@ -4547,7 +4706,7 @@ bool restoreMaskedBrowserFiles() {
             maskLog(QString("Маскировка: %1 запущен — закройте его, чтобы прежний язык вернулся.").arg(label));
         }
         if (!restoreOriginalFile(path, rec.value("orig").toString(), rec.value("existed").toBool())) {
-            maskLog(QString("Маскировка: %1 не восстановился из снимка.").arg(path));
+            maskLog(QString("Маскировка: не удалось вернуть прежние настройки %1.").arg(path));
             failed++;
             remaining.append(rec);
             continue;
@@ -4555,7 +4714,7 @@ bool restoreMaskedBrowserFiles() {
         changed = true;
         if (busy) remaining.append(rec);
     }
-    if (failed) maskLog(QString("Маскировка: %1 браузерных файлов не вернулись, снимок оставлен.").arg(failed));
+    if (failed) maskLog(QString("Маскировка: часть настроек браузеров не вернулась (%1 файлов), прежние данные сохранены.").arg(failed));
     if (!remaining.isEmpty()) {
         backup["files"] = remaining;
         backup["version"] = 2;
@@ -4578,7 +4737,7 @@ int restoreMaskedEnvEntries(const QJsonArray& env, bool& changed) {
     if (env.isEmpty()) return 0;
     HKEY key;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Environment", 0, KEY_READ | KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
-        maskLog("Маскировка: ключ переменных среды HKCU не открылся для восстановления.");
+        maskLog("Маскировка: не удалось вернуть прежние настройки прокси для программ.");
         return (int)env.size();
     }
     int failed = 0, done = 0;
@@ -4614,7 +4773,7 @@ bool restoreMaskedEnv() {
     bool changed = false;
     int failed = restoreMaskedEnvEntries(env, changed);
     if (failed) {
-        maskLog(QString("Маскировка: %1 переменных среды не вернулись, снимок оставлен.").arg(failed));
+        maskLog(QString("Маскировка: часть настроек прокси для программ не вернулась (%1), прежние данные сохранены.").arg(failed));
         return changed;
     }
     backup["env"] = QJsonArray();
@@ -5114,7 +5273,7 @@ ServerInfo info_from_json(const mpx::J& s) {
 
 int importLoose(const QString& text, QString& why) {
     QString t = text.trimmed();
-    if (t.isEmpty()) { why = "Пусто"; return 0; }
+    if (t.isEmpty()) { why = "Поле пустое"; return 0; }
     int n = 0;
     auto take = [&](ServerInfo info) {
         if (info.id.isEmpty() || info.key.isEmpty()) return;
@@ -5125,7 +5284,7 @@ int importLoose(const QString& text, QString& why) {
     if (t.startsWith("{") || t.startsWith("[")) {
         bool ok = false;
         mpx::J j = mpx::J::parse(t.toStdString(), &ok);
-        if (!ok) { why = "Текст не распознан"; return 0; }
+        if (!ok) { why = "Не удалось прочитать текст"; return 0; }
         if (j.type == mpx::J::ARR) {
             for (auto& s : j.a) take(info_from_json(s));
         } else if (const mpx::J* arr = j.get("servers")) {
@@ -5143,7 +5302,7 @@ int importLoose(const QString& text, QString& why) {
             chunks << t;
         }
         for (const QString& chunk : chunks) take(server_from_text(chunk));
-        if (!n) { why = "Ключ не распознан"; return 0; }
+        if (!n) { why = "Ключ не подошёл"; return 0; }
     }
     save_state();
     { std::lock_guard<std::mutex> g(S->mu); S->api_touch = true; }
@@ -5257,7 +5416,7 @@ public:
                 else {
                     std::lock_guard<std::mutex> g(S->mu);
                     S->enabled = false;
-                    S->status = "Ошибка: системный прокси не включён";
+                    S->status = "Ошибка: не удалось включить системный прокси";
                 }
             } else releaseCaptureProxy();
             if (!captured) {
@@ -5532,7 +5691,7 @@ public:
             local->write("HTTP/1.1 502 Chain down\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             local->waitForBytesWritten(1000);
             local->disconnectFromHost();
-            logm(target + " пока не открывается: цепочка не готова.");
+            logm(target + " пока не открывается: маршрут ещё не готов.");
             return;
         }
         QString domain = srv.domains.isEmpty() ? QString() : srv.domains.first();
@@ -5626,7 +5785,7 @@ public:
             return;
         }
         g_localProxyListening = true;
-        logm("Подключение готово. Сайты из правил цепочек пойдут через них.");
+        logm("Подключение готово. Трафик из ваших маршрутов пойдёт через них.");
         while (!isInterruptionRequested()) {
             if (!srv.waitForNewConnection(200)) continue;
             while (srv.hasPendingConnections()) {
@@ -5654,7 +5813,7 @@ public:
     Face kind = Face::Off;
     explicit Mark(QWidget* parent = nullptr) : QWidget(parent) {
         setFixedSize(22, 22);
-        setToolTip("состояние цепочки");
+        setToolTip("Состояние маршрута");
     }
     void paintEvent(QPaintEvent*) override {
         QPainter p(this);
@@ -6063,8 +6222,8 @@ protected:
             p.setBrush(Qt::NoBrush);
             p.drawText(x + 14, 13, text);
         };
-        legend(left, QColor("#2f9e62"), "загрузка");
-        legend(left + 110, QColor("#e0a15a"), "выгрузка");
+        legend(left, QColor("#2f9e62"), "входящий");
+        legend(left + 110, QColor("#e0a15a"), "исходящий");
     }
 
 private:
@@ -6211,6 +6370,15 @@ public:
 
 class Win : public QMainWindow {
 public:
+    // Автотест: включить TUN после старта (--tun-on), только если режим доступен.
+    void tunAutoEnable() {
+        if (!tunToggle) return;
+        if (!tunToggle->isEnabled()) {
+            QTimer::singleShot(2000, this, [this] { tunAutoEnable(); });
+            return;
+        }
+        onTunToggle(true);
+    }
     Win() {
         setWindowTitle("Лазейка");
         resize(1180, 820);
@@ -6224,7 +6392,7 @@ public:
         auto* titles = new QVBoxLayout;
         auto* brand = new QLabel("Лазейка");
         brand->setObjectName("brand");
-        brand->setToolTip("Серверы слева, цепочки справа. Сервер попадает в цепочку только когда вы сами добавляете звено.");
+        brand->setToolTip("Слева серверы, справа маршруты. Сервер попадает в маршрут только тогда, когда вы сами добавите его звеном.");
         titles->addWidget(brand);
         top->addLayout(titles, 0);
         auto makeMenu = [&](const QString& kind, const QString& tip) {
@@ -6236,8 +6404,8 @@ public:
             return b;
         };
         menuGear = makeMenu("gear", "Настройки приложения");
-        menuList = makeMenu("list", "Конфигурации цепочек");
-        menuHelp = makeMenu("help", "Справка");
+        menuList = makeMenu("list", "Сохранённые маршруты");
+        menuHelp = makeMenu("help", "Краткая справка");
         top->addSpacing(10);
         top->addWidget(menuGear, 0, Qt::AlignVCenter);
         top->addWidget(menuList, 0, Qt::AlignVCenter);
@@ -6245,13 +6413,13 @@ public:
         top->addStretch(1);
         themeBtn = new QPushButton("Светлая тема");
         themeBtn->setObjectName("ghost");
-        themeBtn->setToolTip("Переключить светлую и тёмную тему окна.");
+        themeBtn->setToolTip("Сменить оформление окна на светлое или тёмное.");
         mapBtn = new QPushButton("Карта");
         mapBtn->setObjectName("ghost");
-        mapBtn->setToolTip("Открыть отдельное окно с картой конечных серверов. Точка ставится по месту регистрации IP.");
+        mapBtn->setToolTip("Открыть карту: где находятся серверы, через которые выходит трафик.");
         connectBtn = new QPushButton("Подключить");
         connectBtn->setObjectName("primary");
-        connectBtn->setToolTip("Включить обход по собранным цепочкам или остановить его и вернуть прямой выход.");
+        connectBtn->setToolTip("Включить обход по вашим маршрутам или выключить его и вернуться к обычному интернету.");
         top->addWidget(themeBtn, 0, Qt::AlignTop);
         top->addWidget(mapBtn, 0, Qt::AlignTop);
         top->addWidget(connectBtn, 0, Qt::AlignTop);
@@ -6263,7 +6431,7 @@ public:
         statusLay->setSpacing(2);
         state = new QLabel("Выключено");
         state->setObjectName("statusIdle");
-        serverLine = new QLabel("Серверы слева, цепочки справа.");
+        serverLine = new QLabel("Слева серверы, справа маршруты.");
         serverLine->setObjectName("muted");
         serverLine->setWordWrap(false);
         statusLay->addWidget(state);
@@ -6273,33 +6441,33 @@ public:
         auto* left = new QVBoxLayout;
         left->addWidget(statusCard);
 
-        // TUN-режим: отдельная небольшая карточка, чтобы не перегружать
+        // туннель: отдельная небольшая карточка, чтобы не перегружать
         // главную. Выключатель активен только при установленной службе.
         tunCard = card();
         auto* tunLay = new QVBoxLayout(tunCard);
         tunLay->setContentsMargins(10, 8, 10, 8);
         tunLay->setSpacing(4);
         auto* tunHead = new QHBoxLayout;
-        auto* tunTitle = new QLabel("TUN-режим");
+        auto* tunTitle = new QLabel("Туннель для всех программ");
         tunTitle->setObjectName("cardTitle");
-        tunTitle->setToolTip("Прозрачный туннель для всего трафика компьютера: без системного прокси и переменных среды. Включается только по кнопке и только поверх готовой цепочки.");
-        tunToggle = new QCheckBox("TUN-режим");
-        tunToggle->setToolTip("Включить или выключить TUN-режим. Для установки службы нужен администратор Windows (UAC).");
+        tunTitle->setToolTip("Направить весь трафик компьютера через маршрут, не настраивая прокси в каждой программе. Включается по кнопке и только когда маршрут уже работает.");
+        tunToggle = new QCheckBox("Туннель");
+        tunToggle->setToolTip("Включить или выключить туннель для всех программ. Для установки сетевого компонента Windows запросит права администратора.");
         tunHead->addWidget(tunTitle);
         tunHead->addStretch(1);
         tunHead->addWidget(tunToggle);
-        tunState = new QLabel("Проверяю службу…");
+        tunState = new QLabel("Проверяю туннель…");
         tunState->setObjectName("muted");
-        tunHint = new QLabel("Служба TUN ещё не установлена.");
+        tunHint = new QLabel("Туннель ещё не установлен.");
         tunHint->setObjectName("muted");
         tunHint->setWordWrap(true);
         auto* tunBtns = new QHBoxLayout;
-        tunInstallBtn = new QPushButton("Установить службу (нужен администратор)");
+        tunInstallBtn = new QPushButton("Установить туннель (нужен администратор)");
         tunInstallBtn->setObjectName("ghost");
-        tunInstallBtn->setToolTip("Установить службу LazeykaTun и драйвер Wintun. Windows запросит подтверждение администратора.");
+        tunInstallBtn->setToolTip("Установить сетевой компонент туннеля. Windows запросит разрешение администратора.");
         tunRestoreBtn = new QPushButton("Восстановить сеть");
         tunRestoreBtn->setObjectName("ghost");
-        tunRestoreBtn->setToolTip("Аварийно вернуть маршруты и DNS из снимка службы (нужен администратор).");
+        tunRestoreBtn->setToolTip("Вернуть обычные настройки сети из резервной копии (нужен администратор).");
         tunBtns->addWidget(tunInstallBtn);
         tunBtns->addWidget(tunRestoreBtn);
         tunBtns->addStretch(1);
@@ -6318,11 +6486,11 @@ public:
         serverLay->setSpacing(6);
         auto* serverTitle = new QLabel("Серверы");
         serverTitle->setObjectName("cardTitle");
-        serverTitle->setToolTip("Серверы, из которых собираются звенья. Правый щелчок добавляет или удаляет сервер. Список сам по себе цепочку не меняет.");
+        serverTitle->setToolTip("Серверы, из которых собираются звенья маршрутов. Правый щелчок добавляет или удаляет сервер. Сам список маршрут не меняет.");
         servers = new QTableWidget(0, 4);
         servers->setObjectName("servers");
         servers->setAttribute(Qt::WA_StyledBackground, true);
-        servers->setHorizontalHeaderLabels({"Флаг", "Название", "Состояние", "Пинг"});
+        servers->setHorizontalHeaderLabels({"Флаг", "Название", "Состояние", "Отклик"});
         servers->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
         servers->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
         servers->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Fixed);
@@ -6340,7 +6508,7 @@ public:
         servers->setTextElideMode(Qt::ElideRight);
         servers->setIconSize(QSize(28, 20));
         servers->setContextMenuPolicy(Qt::CustomContextMenu);
-        servers->setToolTip("Правый щелчок: добавить сервер из буфера, файла или текста, либо удалить выделенный.");
+        servers->setToolTip("Правый щелчок: добавить сервер из буфера обмена, файла или текста либо удалить выбранный.");
         if (auto* flagHead = servers->horizontalHeaderItem(0)) flagHead->setToolTip("Страна, где находится сервер");
         if (auto* stateHead = servers->horizontalHeaderItem(2)) stateHead->setToolTip("Зелёный — сервер отвечает, красный — нет ответа");
         if (auto* pingHead = servers->horizontalHeaderItem(3)) pingHead->setToolTip("Проверка связи раз в 10 секунд");
@@ -6349,7 +6517,7 @@ public:
         timeZoneBox = new QComboBox;
         timeZoneBox->setObjectName("field");
         timeZoneBox->setIconSize(QSize(22, 16));
-        timeZoneBox->setToolTip("На время подключения компьютер переходит на время и страну выбранного сервера. «Родное» ничего не меняет.");
+        timeZoneBox->setToolTip("Пока компьютер подключён, он показывает время и страну выбранного сервера. Пункт «Местное время» ничего не меняет.");
         serverLay->addWidget(timeZoneBox);
         left->addWidget(serverCard, 1);
         body->addLayout(left, 2);
@@ -6359,15 +6527,15 @@ public:
         chainOuter->setContentsMargins(10, 8, 10, 8);
         chainOuter->setSpacing(6);
         auto* chainHead = new QHBoxLayout;
-        auto* chainTitle = new QLabel("Цепочки");
+        auto* chainTitle = new QLabel("Маршруты");
         chainTitle->setObjectName("cardTitle");
-        auto* addChain = new QPushButton("Новая цепочка");
+        auto* addChain = new QPushButton("Новый маршрут");
         addChain->setObjectName("ghost");
-        addChain->setToolTip("Добавить пустую цепочку. Серверы появятся в ней, когда вы сами добавите звенья.");
+        addChain->setToolTip("Добавить пустой маршрут. Серверы появятся в нём, когда вы сами добавите звенья.");
         chainHead->addWidget(chainTitle);
         chainHead->addStretch(1);
         chainHead->addWidget(addChain);
-        chainTitle->setToolTip("Цепочки идут сверху вниз. Внутри ход слева направо. Верхняя проверяется первой. Двойной щелчок по звену открывает настройки.");
+        chainTitle->setToolTip("Маршруты идут сверху вниз: верхний используется первым. Внутри — звенья слева направо. Двойной щелчок по звену открывает его настройки.");
         auto* scroll = new QScrollArea;
         scroll->setWidgetResizable(true);
         scroll->setFrameShape(QFrame::NoFrame);
@@ -6388,12 +6556,21 @@ public:
         logBox = new QPlainTextEdit;
         logBox->setObjectName("field");
         logBox->setReadOnly(true);
+        logBox->setToolTip("Ход работы: что происходит и что пошло не так. Время показано по часам этого компьютера; выделять и копировать текст можно в любой момент.");
+        logCopy = new QPushButton("Копировать");
+        logCopy->setObjectName("ghost");
+        logCopy->setToolTip("Скопировать выделенный текст, а если ничего не выделено — весь журнал.");
         rateChart = new RateChart;
+        auto* logTools = new QHBoxLayout;
+        logTools->setContentsMargins(0, 0, 0, 0);
+        logTools->addWidget(logCopy);
+        logTools->addStretch(1);
         auto* tabs = new QTabWidget;
         tabs->setAttribute(Qt::WA_StyledBackground, true);
         tabs->addTab(logBox, "Журнал");
         tabs->addTab(rateChart, "Скорость");
         tabs->setDocumentMode(true);
+        logLay->addLayout(logTools);
         logLay->addWidget(tabs);
         logCard->setMinimumHeight(200);
         lay->addWidget(logCard);
@@ -6404,7 +6581,7 @@ public:
         mapDlg->setAttribute(Qt::WA_StyledBackground, true);
         auto* mapLay = new QVBoxLayout(mapDlg);
         mapLay->setContentsMargins(10, 8, 10, 8);
-        auto* mapHint = new QLabel("Конечные серверы текущих цепочек. Точка показывает, где зарегистрирован адрес сервера. Карту можно двигать и масштабировать колесом.");
+        auto* mapHint = new QLabel("На карте — серверы, через которые выходит трафик ваших маршрутов. Карту можно двигать мышью и менять масштаб колесом.");
         mapHint->setObjectName("muted");
         mapHint->setWordWrap(true);
         serverMap = new ServerMap;
@@ -6477,6 +6654,7 @@ public:
         connect(menuGear, &QPushButton::clicked, this, [this] { openSettings(); });
         connect(menuList, &QPushButton::clicked, this, [this] { openPresets(); });
         connect(menuHelp, &QPushButton::clicked, this, [this] { openHelp(); });
+        connect(logCopy, &QPushButton::clicked, this, [this] { copyLog(); });
         connect(connectBtn, &QPushButton::clicked, this, [this] { toggleConnect(); });
         ann = new AnnThread;
         ann->start();
@@ -6489,8 +6667,8 @@ public:
             if (!installCaptureProxy()) {
                 std::lock_guard<std::mutex> g(S->mu);
                 S->enabled = false;
-                S->status = "Ошибка: системный прокси не включён";
-                for (auto& c : S->chains) markPhase(c, Face::Off, "не подключена");
+                S->status = "Ошибка: не удалось включить системный прокси";
+                for (auto& c : S->chains) markPhase(c, Face::Off, "не подключён");
             } else syncRegionTime(true);
         } else repairCaptureProxy();
         undoFirefoxOverride();
@@ -6529,7 +6707,7 @@ public:
                         setAutoMaskProfile(want);
                         syncRegionTime(true);
                         maskNotified = false;
-                        logm(QString("Маскировка: профиль переключён на текущий сервер (%1).").arg(cc));
+                        logm(QString("Маскировка: включена под текущий сервер (%1).").arg(cc));
                     }
                 }
             }
@@ -6559,15 +6737,15 @@ public:
         }
         setupTray();
         setAutostart(GSettings.autostart);
-        // TUN-режим не включается сам: показываем только состояние службы.
+        // туннель не включается сам: показываем только состояние службы.
         refreshTunUi(true);
         {
             lazeyka_tun::Status tst;
             if (tunServiceStatus(&tst, false)) {
                 if (tst.dirty)
-                    logm("TUN: найден грязный флаг службы — сеть могла остаться перенаправлена; нужно «Восстановить сеть».");
+                    logm("Туннель: прошлый сеанс мог не вернуть обычные настройки сети. Нажмите «Восстановить сеть».");
                 else if (tst.tunnel_active)
-                    logm("TUN: служба сообщает о включённом режиме, но клиент к ней не подключён; служба откатит сеть.");
+                    logm("Туннель: он ещё включён, а приложение уже нет. Обычные настройки сети вернутся автоматически.");
             }
         }
         startTimer(400);
@@ -6584,10 +6762,10 @@ public:
             S->announce_now = on;
             if (!on) {
                 S->status = "Выключено";
-                for (auto& c : S->chains) markPhase(c, Face::Off, "не подключена");
+                for (auto& c : S->chains) markPhase(c, Face::Off, "не подключён");
             } else {
                 for (auto& c : S->chains) {
-                    if (!c.ready) markPhase(c, Face::Init, "ожидает инициализации");
+                    if (!c.ready) markPhase(c, Face::Init, "готовится к запуску");
                     // Включили — объявляем сразу, интервалы сбрасываем.
                     c.last_announce = {};
                     c.next_try = {};
@@ -6600,15 +6778,15 @@ public:
         // TUN живёт на цепочке: выключая обычный режим, сначала гасим TUN,
         // иначе маршруты всего ПК остались бы без транспорта.
         if (!on && (g_tunThread != nullptr || tunRunView().on)) {
-            logm("TUN: выключаю вместе с общим режимом — цепочка больше не работает.");
+            logm("Туннель: выключаю вместе с подключением — маршрут больше не работает.");
             tunStopSync(20000);
         }
         if (on) {
             if (!installCaptureProxy()) {
                 std::lock_guard<std::mutex> g(S->mu);
                 S->enabled = false;
-                S->status = "Ошибка: системный прокси не включён";
-                for (auto& c : S->chains) markPhase(c, Face::Off, "не подключена");
+                S->status = "Ошибка: не удалось включить системный прокси";
+                for (auto& c : S->chains) markPhase(c, Face::Off, "не подключён");
                 on = false;
             } else {
                 syncRegionTime(true);
@@ -6622,7 +6800,7 @@ public:
 #endif
     }
 
-    // ---- TUN-режим: карточка на главной ----------------------------------
+    // ---- туннель: карточка на главной ----------------------------------
     // Сторож TUN-потока (вызывается из timerEvent ~4 раза в секунду).
     // Если режим включён, а heartbeat не растёт >10 с — поток встал в
     // синхронном колбэке или на блокирующем pipe-I/O. Сначала пытаемся
@@ -6647,9 +6825,8 @@ public:
             const uint64_t cbStart = g_tun.cbStartMs.load(std::memory_order_relaxed);
             if (cbStart && now - cbStart > 5000) {
                 tunWatchCbLogged_ = true;
-                logm(QString("TUN: колбэк %1 занят дольше 5 с (%2 с) — цепочка "
-                             "отвечает слишком медленно.")
-                         .arg(QString::fromUtf8(tunCbName(cb)))
+                logm(QString("Туннель: обработка данных идёт дольше 5 с (%1 с) — "
+                             "маршрут отвечает слишком медленно.")
                          .arg((now - cbStart) / 1000.0, 0, 'f', 1));
             }
         }
@@ -6658,10 +6835,9 @@ public:
             if (age < 10000) return;
             tunWatchActive_ = true;
             tunWatchSince_ = std::chrono::steady_clock::now();
-            logm(QString("TUN: нет прогресса %1 с (колбэк: %2) — штатно выключаю "
-                         "режим без UAC.")
-                     .arg(age / 1000)
-                     .arg(cb >= 0 ? QString::fromUtf8(tunCbName(cb)) : QString("нет")));
+            logm(QString("Туннель: нет движения данных %1 с — выключаю туннель и "
+                         "возвращаю обычные настройки сети.")
+                     .arg(age / 1000));
             tunCancelThreadIo();
             tunStopAsync();
             return;
@@ -6670,7 +6846,7 @@ public:
         // режима сброшено) не дольше 10 с.
         bool threadDone = (g_tunThread == nullptr || !g_tunThread->isRunning());
         if (threadDone && !tunRunView().on && !tunRunView().stopping) {
-            logm("TUN: штатное выключение после зависания подтверждено, аварийный UAC не нужен.");
+            logm("Туннель: штатное выключение подтвердилось, аварийное восстановление не нужно.");
             tunWatchActive_ = false;
             return;
         }
@@ -6678,7 +6854,7 @@ public:
             std::chrono::steady_clock::now() - tunWatchSince_ >= std::chrono::seconds(10)) {
             tunEmergencyStarted_ = true;
             g_tunForcedError.store(true);
-            logm("TUN: STOP не подтверждён за 10 с — аварийное восстановление сети (UAC).");
+            logm("Туннель: за 10 секунд выключить штатно не удалось — аварийно возвращаю настройки сети.");
             tunEmergencyRestore();
             // Сеть вернули принудительно: обновляем карточку и список серверов,
             // чтобы интерфейс не остался с устаревшими статусами/пингами.
@@ -6709,38 +6885,38 @@ public:
         if (run.on && onConfirmed) {
             text = "Включён";
             hint = run.adapter.isEmpty()
-                       ? QString("Весь трафик ПК идёт через цепочку.")
-                       : QString("Адаптер «%1». Весь трафик ПК идёт через цепочку.").arg(run.adapter);
+                       ? QString("Весь трафик компьютера идёт через маршрут.")
+                       : QString("Сетевой адаптер «%1». Весь трафик компьютера идёт через маршрут.").arg(run.adapter);
         } else if (run.starting) {
             text = "Включается…";
-            hint = "Служба поднимает адаптер, маршруты и DNS.";
+            hint = "Включаю сетевой адаптер и настройки сети.";
         } else if (run.stopping) {
             text = "Выключается…";
             hint = "Сеть возвращается в обычное состояние.";
         } else if (run.on && !onConfirmed) {
             text = "Ошибка";
-            hint = dirty ? QString("Служба сообщает, что TUN-режим выключен, сеть "
-                                   "нужно восстановить.")
-                         : QString("Служба сообщает, что TUN-режим уже выключен: "
-                                   "маршруты и DNS возвращены. Включите режим заново.");
+            hint = dirty ? QString("Туннель выключен, обычные настройки сети "
+                                   "надо восстановить.")
+                         : QString("Туннель уже выключен: "
+                                   "обычные настройки сети вернулись. Включите туннель заново.");
         } else if (!run.error.isEmpty()) {
             text = "Ошибка";
             hint = run.error;
         } else if (!valid) {
-            text = "Служба недоступна";
-            hint = "Не удалось прочитать состояние службы TUN.";
+            text = "Туннель недоступен";
+            hint = "Не удалось узнать, как работает туннель. Попробуйте ещё раз.";
         } else if (dirty) {
             text = "Нужно восстановить сеть";
-            hint = "Прошлый сеанс не вернул маршруты/DNS. Нажмите «Восстановить сеть» (нужен администратор).";
+            hint = "Прошлый сеанс не вернул обычные настройки сети. Нажмите «Восстановить сеть» (нужен администратор).";
         } else if (!installed) {
-            text = "Служба не установлена";
-            hint = "Понадобится установить службу один раз (нужен администратор).";
+            text = "Туннель не установлен";
+            hint = "Туннель устанавливается один раз (нужен администратор).";
         } else if (!running) {
-            text = "Служба остановлена";
-            hint = "Служба установлена, но не запущена. Включение запустит её (нужен администратор).";
+            text = "Туннель остановлен";
+            hint = "Туннель установлен, но не запущен. При включении он запустится (нужен администратор).";
         } else {
             text = "Выключен";
-            hint = "Нужна готовая цепочка: сначала «Подключить», затем выключатель TUN.";
+            hint = "Сначала подключитесь: туннель работает поверх готового маршрута.";
         }
         if (tunState->text() != text) tunState->setText(text);
         if (tunHint->text() != hint) tunHint->setText(hint);
@@ -6752,9 +6928,9 @@ public:
             QSignalBlocker block(tunToggle);
             tunToggle->setChecked((run.on && onConfirmed) || run.starting || run.stopping);
         }
-        QString tip = "Весь трафик компьютера пойдёт через выбранную цепочку. При выключении сеть вернётся.";
+        QString tip = "Весь трафик компьютера пойдёт через выбранный маршрут. При выключении сеть вернётся в обычное состояние.";
         if (run.on && onConfirmed && run.pktIn + run.pktOut > 0)
-            tip += QString("\nПакетов: из TUN %1, в TUN %2.").arg(run.pktIn).arg(run.pktOut);
+            tip += QString("\nПакетов принято: %1, отправлено: %2.").arg(run.pktIn).arg(run.pktOut);
         if (!run.error.isEmpty()) tip += "\n" + run.error;
         if (tunCard) tunCard->setToolTip(tip);
     }
@@ -6801,13 +6977,13 @@ public:
         int rc = runHelperElevated({"--install"}, &err);
         QApplication::restoreOverrideCursor();
         if (rc == 0) {
-            logm("TUN: служба установлена.");
+            logm("Туннель: компонент установлен.");
         } else if (rc == 5) {
-            logm("TUN: установка службы отменена пользователем.");
+            logm("Туннель: установку отменил пользователь.");
         } else {
-            QString msg = "Не удалось установить службу TUN: " +
+            QString msg = "Не удалось установить туннель: " +
                           QString::fromStdWString(err.empty() ? L"неизвестная ошибка" : err);
-            logm("TUN: " + msg);
+            logm("Туннель: " + msg);
             tell(msg);
         }
         refreshTunUi(true);
@@ -6820,12 +6996,12 @@ public:
         int rc = runHelperElevated({"--restore"}, &err);
         QApplication::restoreOverrideCursor();
         if (rc == 0) {
-            logm("TUN: сеть восстановлена из снимка службы.");
+            logm("Туннель: обычные настройки сети восстановлены.");
         } else if (rc != 5) {
             tell("Не удалось восстановить сеть: " +
                  QString::fromStdWString(err.empty() ? L"неизвестная ошибка" : err));
         } else {
-            logm("TUN: восстановление сети отменено пользователем.");
+            logm("Туннель: восстановление отменил пользователь.");
         }
         uiAfterTunOff();
     }
@@ -6840,12 +7016,12 @@ public:
         }
         lazeyka_tun::Status st;
         if (!tunServiceStatus(&st, true) || !st.installed) {
-            tell("Служба TUN-режима не установлена. Нажмите «Установить службу (нужен администратор)».");
+            tell("Туннель ещё не установлен. Нажмите «Установить туннель (нужен администратор)».");
             refreshTunUi(true);
             return;
         }
         if (st.dirty) {
-            tell("Прошлый сеанс TUN не вернул сеть. Сначала нажмите «Восстановить сеть» (нужен администратор).");
+            tell("Прошлый сеанс не вернул обычные настройки сети. Сначала нажмите «Восстановить сеть» (нужен администратор).");
             refreshTunUi(true);
             return;
         }
@@ -6856,16 +7032,16 @@ public:
             QApplication::restoreOverrideCursor();
             if (rc != 0) {
                 if (rc != 5) {
-                    tell("Не удалось запустить службу TUN: " +
+                    tell("Не удалось запустить туннель: " +
                          QString::fromStdWString(err.empty() ? L"неизвестная ошибка" : err));
                 } else {
-                    logm("TUN: запуск службы отменён пользователем.");
+                    logm("Туннель: запуск отменил пользователь.");
                 }
                 refreshTunUi(true);
                 return;
             }
             if (!tunServiceStatus(&st, true) || !st.running) {
-                tell("Служба TUN установлена, но не запустилась. Подробности — в журнале помощника.");
+                tell("Туннель установлен, но не запустился. Подробности — в журнале помощника.");
                 refreshTunUi(true);
                 return;
             }
@@ -6880,12 +7056,12 @@ public:
         QMessageBox box(this);
         box.setWindowTitle("Лазейка");
         box.setIcon(QMessageBox::Warning);
-        box.setText("Включить TUN-режим?");
+        box.setText("Включить туннель для всех программ?");
         box.setInformativeText(
-            "Весь трафик компьютера пойдёт через выбранную цепочку.\n\n"
-            "• Системный прокси 127.0.0.1:1080 на это время будет снят, чтобы не было двойного туннеля.\n"
-            "• Виртуальный сетевой адаптер будет виден локальным программам.\n"
-            "• При выключении TUN и при выходе из приложения сеть вернётся, маршруты и DNS служба откатит.");
+            "Весь трафик компьютера пойдёт через выбранный маршрут.\n\n"
+            "• Системный прокси на это время будет отключён, чтобы трафик не пошёл по кругу.\n"
+            "• В системе появится виртуальный сетевой адаптер — его увидят программы.\n"
+            "• При выключении туннеля или выходе из приложения обычные настройки сети вернутся.");
         box.setStandardButtons(QMessageBox::Ok | QMessageBox::Cancel);
         box.setDefaultButton(QMessageBox::Cancel);
         if (auto* ok = box.button(QMessageBox::Ok)) ok->setText("Включить");
@@ -6901,7 +7077,7 @@ public:
             restoreSystemProxy(true);
             dropOurProxyIfAny();
             g_tunProxyRemoved = true;
-            logm("TUN: системный прокси 127.0.0.1:1080 снят на время режима.");
+            logm("Туннель: системный прокси отключён на время работы.");
         }
         auto* th = new TunThread(hints);
         g_tunThread = th;
@@ -6921,14 +7097,14 @@ public:
             // службой, принудительно обновляем серверы/флаги/пинги.
             uiAfterTunOff();
         }, Qt::QueuedConnection);
-        logm("TUN: включаю TUN-режим.");
+        logm("Туннель: включаю.");
         th->start();
         refreshTunUi(true);
     }
 
     void setupTray() {
         tray = new QSystemTrayIcon(QIcon(":/myproxy.ico"), this);
-        tray->setToolTip("Лазейка работает в фоне");
+        tray->setToolTip("Лазейка работает: окно можно открыть из этой иконки.");
         auto* menu = new QMenu(this);
         actPower = menu->addAction("Подключить");
         connect(actPower, &QAction::triggered, this, [this] { toggleConnect(); });
@@ -6954,13 +7130,117 @@ public:
         }
         event->ignore();
         hide();
-        tray->showMessage("Лазейка", "Работает в панели задач. Полное закрытие — пункт «Закрыть» у иконки.", QSystemTrayIcon::Information, 2500);
+        tray->showMessage("Лазейка", "Свёрнуто в трей. Чтобы выйти совсем, выберите «Закрыть» в меню иконки.", QSystemTrayIcon::Information, 2500);
     }
 
     void dress(QWidget* w) {
         w->setObjectName("root");
         w->setAttribute(Qt::WA_StyledBackground, true);
         w->setStyleSheet(styleSheet());
+    }
+
+    // ---- журнал в окне -----------------------------------------------------
+    // Сырые строки храним как есть: в них время записано в UTC. На экран
+    // выводим местное время устройства и пересчитываем его при каждой
+    // перерисовке. Дописываем только новые строки, поэтому выделение и
+    // прокрутка пользователя не сбрасываются; вниз едем лишь тогда, когда он
+    // и так стоял внизу.
+    static constexpr int kLogShownMax = 3000;
+
+    void appendLogRaw(const QStringList& raw) {
+        if (raw.isEmpty()) return;
+        QScrollBar* sb = logBox->verticalScrollBar();
+        const bool atBottom = sb->value() >= sb->maximum() - 4;
+        const int keepValue = sb->value();
+        QTextCursor sel = logBox->textCursor();
+        const bool hadSel = sel.hasSelection();
+        const int selStart = sel.selectionStart();
+        const int selEnd = sel.selectionEnd();
+        QTextCursor cur(logBox->document());
+        cur.movePosition(QTextCursor::End);
+        for (const QString& line : raw) {
+            logRaw << line;
+            if (!cur.atStart()) cur.insertText("\n");
+            cur.insertText(utcStampToLocal(line));
+        }
+        if (hadSel) {
+            QTextCursor restore(logBox->document());
+            restore.setPosition(selStart);
+            restore.setPosition(selEnd, QTextCursor::KeepAnchor);
+            logBox->setTextCursor(restore);
+        }
+        if (atBottom) sb->setValue(sb->maximum());
+        else sb->setValue(qMin(keepValue, sb->maximum()));
+        trimLogShown();
+    }
+
+    void trimLogShown() {
+        const int over = logRaw.size() - kLogShownMax;
+        if (over <= 0 || logBox->textCursor().hasSelection()) return;
+        logRaw = logRaw.mid(over);
+        QTextCursor c(logBox->document());
+        c.movePosition(QTextCursor::Start);
+        c.movePosition(QTextCursor::Down, QTextCursor::KeepAnchor, over);
+        c.removeSelectedText();
+    }
+
+    // Показать строки, которых ещё нет в окне. Счётчик записанных строк
+    // (S->log_written) точно говорит, сколько новых записей появилось, а
+    // кольцо в памяти хранит только последние 400 — поэтому берём хвост.
+    // Так не бывает дублей и повторов при частых событиях.
+    void syncLogShown(const QStringList& rawAll, quint64 written) {
+        if (written <= logShownCount || rawAll.isEmpty()) return;
+        const quint64 fresh = written - logShownCount;
+        logShownCount = written;
+        const int have = rawAll.size();
+        const int take = (int)qMin<quint64>(fresh, (quint64)have);
+        if (fresh > (quint64)have) {
+            // Пока окно не обновлялось, записей стало больше, чем хранит
+            // память. Часть событий в окно не попадёт, но в файле они есть.
+            appendLogRaw(QStringList() << QString("… пропущено записей: %1 (в файле журнала они сохранены) …")
+                                             .arg(fresh - (quint64)have));
+        }
+        if (take > 0) appendLogRaw(rawAll.mid(have - take));
+    }
+
+    // Пересчитать показанное время: устройство сменило часовой пояс
+    // (клиент делает это сам на время подключения).
+    void relocalizeLog() {
+        const int offset = QDateTime::currentDateTime().offsetFromUtc();
+        if (offset == logTzOffset) return;
+        logTzOffset = offset;
+        if (logRaw.isEmpty()) return;
+        QScrollBar* sb = logBox->verticalScrollBar();
+        const bool atBottom = sb->value() >= sb->maximum() - 4;
+        const int keepValue = sb->value();
+        QTextCursor sel = logBox->textCursor();
+        const bool hadSel = sel.hasSelection();
+        const int selStart = sel.selectionStart();
+        const int selEnd = sel.selectionEnd();
+        QStringList text;
+        text.reserve(logRaw.size());
+        for (const QString& raw : logRaw) text << utcStampToLocal(raw);
+        logBox->setPlainText(text.join("\n"));
+        if (hadSel) {
+            QTextCursor restore(logBox->document());
+            restore.setPosition(selStart);
+            restore.setPosition(selEnd, QTextCursor::KeepAnchor);
+            logBox->setTextCursor(restore);
+        }
+        if (atBottom) sb->setValue(sb->maximum());
+        else sb->setValue(qMin(keepValue, sb->maximum()));
+    }
+
+    void copyLog() {
+        QTextCursor c = logBox->textCursor();
+        QString text = c.hasSelection() ? c.selectedText() : logBox->toPlainText();
+        text.replace(QChar(0x2029), '\n');
+        QGuiApplication::clipboard()->setText(text);
+        if (tray)
+            tray->showMessage("Лазейка",
+                              c.hasSelection() ? "Выделенный текст журнала скопирован."
+                                               : "Журнал целиком скопирован.",
+                              QSystemTrayIcon::Information, 1500);
     }
 
     void tell(const QString& text) {
@@ -7127,8 +7407,8 @@ public:
         auto* name = new QTableWidgetItem(s.title());
         QString tip = s.domains.join(", ");
         if (!s.connect_ip.trimmed().isEmpty())
-            tip += (tip.isEmpty() ? QString() : QString("\n")) + QString("TCP на ") + s.connect_ip.trimmed() + QString(" (TLS по домену)");
-        if (!s.slot.isEmpty()) tip += (tip.isEmpty() ? "" : "\n") + s.slot;
+            tip += (tip.isEmpty() ? QString() : QString("\n")) + QString("Прямой адрес: ") + s.connect_ip.trimmed();
+        if (!s.slot.isEmpty()) tip += (tip.isEmpty() ? "" : "\n") + QString("Ключ: ") + s.slot;
         name->setToolTip(tip);
         mark(name);
         auto* st = new QTableWidgetItem;
@@ -7203,7 +7483,7 @@ public:
     void addFromClipboard() {
         QString why;
         if (ingestText(QGuiApplication::clipboard()->text(), why) <= 0)
-            tell(why.isEmpty() ? "В буфере нет конфигурации" : why);
+            tell(why.isEmpty() ? "В буфере обмена нет ключа" : why);
     }
 
     void addFromFile() {
@@ -7211,12 +7491,12 @@ public:
         if (path.isEmpty()) return;
         QFile f(path);
         if (!f.open(QIODevice::ReadOnly)) {
-            tell("Файл не открылся");
+            tell("Не удалось открыть файл");
             return;
         }
         QString why;
         if (ingestText(QString::fromUtf8(f.readAll()), why) <= 0)
-            tell(why.isEmpty() ? "В файле нет конфигурации" : why);
+            tell(why.isEmpty() ? "В файле нет ключа" : why);
     }
 
     void addFromTextDialog() {
@@ -7227,7 +7507,7 @@ public:
         dlg.setAttribute(Qt::WA_StyledBackground, true);
         dlg.setStyleSheet(styleSheet());
         auto* lay = new QVBoxLayout(&dlg);
-        auto* hint = new QLabel("Вставьте ключ сервера из кабинета на сайте.");
+        auto* hint = new QLabel("Вставьте ключ сервера, полученный в личном кабинете на сайте.");
         hint->setObjectName("muted");
         hint->setWordWrap(true);
         auto* edit = new QPlainTextEdit;
@@ -7246,7 +7526,7 @@ public:
         connect(box, &QDialogButtonBox::accepted, &dlg, [&] {
             QString why;
             if (ingestText(edit->toPlainText(), why) > 0) dlg.accept();
-            else err->setText(why.isEmpty() ? "Ключ не распознан" : why);
+            else err->setText(why.isEmpty() ? "Ключ не подошёл" : why);
         });
         dlg.exec();
     }
@@ -7467,7 +7747,7 @@ public:
         if (homeCc.size() == 2) fetchFlag(homeCc);
         struct Row { QString id, text, cc; };
         QVector<Row> rows;
-        rows.push_back({"native", "Родное  " + QDateTime::currentDateTime().toString("HH:mm"), homeCc});
+        rows.push_back({"native", "Местное время  " + QDateTime::currentDateTime().toString("HH:mm"), homeCc});
         rows.push_back({"auto", "По текущему серверу (авто)", ""});
         QSet<QString> seen;
         {
@@ -7549,7 +7829,7 @@ public:
             std::lock_guard<std::mutex> g(S->mu);
             ChainCfg c;
             c.uid = S->next_uid++;
-            c.name = "Цепочка " + QString::number((int)S->chains.size() + 1);
+            c.name = "Маршрут " + QString::number((int)S->chains.size() + 1);
             S->chains.push_back(c);
         }
         save_state();
@@ -7566,11 +7846,11 @@ public:
         }
         QDialog dlg(this);
         dress(&dlg);
-        dlg.setWindowTitle("Вход цепочки");
+        dlg.setWindowTitle("Что направлять через маршрут");
         dlg.resize(1080, 640);
         dlg.setMinimumSize(900, 520);
         auto* lay = new QVBoxLayout(&dlg);
-        auto* hint = new QLabel("В цепочку попадает только то, что здесь перечислено. По одному значению на строку. Строка с # — заметка: она сохраняется и в отбор не входит. Пустые строки тоже сохраняются.");
+        auto* hint = new QLabel("Через этот маршрут пойдёт только перечисленное: программы, сайты и адреса. По одному значению на строку. Строка, начинающаяся с #, — заметка: она сохраняется и в отбор не входит. Пустые строки тоже сохраняются.");
         hint->setObjectName("muted");
         hint->setWordWrap(true);
         auto* apps = new QPlainTextEdit(rule.apps.join("\n"));
@@ -7591,9 +7871,9 @@ public:
             cols->addLayout(box, 1);
         };
         column("Приложения", apps);
-        column("Домены", domains);
-        column("IP", ips);
-        auto* rest = new QCheckBox("Весь остальной трафик, который не забрали цепочки выше");
+        column("Сайты", domains);
+        column("IP-адреса", ips);
+        auto* rest = new QCheckBox("Весь остальной трафик, который не забрали маршруты выше");
         rest->setChecked(false);
         {
             std::lock_guard<std::mutex> g(S->mu);
@@ -7637,7 +7917,7 @@ public:
         if (pool.empty()) { logm("Сначала добавьте сервер в список слева."); return; }
         QDialog dlg(this);
         dress(&dlg);
-        dlg.setWindowTitle("Звено цепочки");
+        dlg.setWindowTitle("Звено маршрута");
         dlg.resize(420, 360);
         auto* lay = new QFormLayout(&dlg);
         auto* serverBox = new QComboBox;
@@ -7684,7 +7964,7 @@ public:
         snapshot.hops[index].sync();
         showChoices();
         auto* addSrv = new QPushButton("Добавить сервер в это звено");
-        addSrv->setToolTip("Добавить ещё один сервер в это звено. Если их несколько, они сменяются по очереди.");
+        addSrv->setToolTip("Добавить в это звено ещё сервер. Если серверов несколько, они сменяются по очереди.");
         auto* delSrv = new QPushButton("Удалить сервер из звена");
         delSrv->setToolTip("Убрать выбранный сервер из звена. Последний сервер убрать нельзя.");
         connect(addSrv, &QPushButton::clicked, &dlg, [&] {
@@ -7715,7 +7995,7 @@ public:
         auto* poolBtns = new QHBoxLayout;
         poolBtns->addWidget(addSrv);
         poolBtns->addWidget(delSrv);
-        auto* poolHint = new QLabel("Если в звене несколько серверов, по очереди берётся следующий.");
+        auto* poolHint = new QLabel("Если серверов несколько, при смене берётся следующий.");
         poolHint->setWordWrap(true);
         lay->addRow(poolHint);
         lay->addRow(choices);
@@ -7723,11 +8003,11 @@ public:
         lay->addRow("Сервер", serverBox);
         lay->addRow("Домен", domainBox);
         lay->addRow("Если сервер недоступен", mode);
-        lay->addRow("Подряд не больше", n);
-        lay->addRow("Всего не больше", m);
+        lay->addRow("Не больше смен подряд", n);
+        lay->addRow("Не больше смен всего", m);
         auto* box = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-        auto* left = box->addButton("Левее", QDialogButtonBox::ActionRole);
-        auto* right = box->addButton("Правее", QDialogButtonBox::ActionRole);
+        auto* left = box->addButton("Сдвинуть левее", QDialogButtonBox::ActionRole);
+        auto* right = box->addButton("Сдвинуть правее", QDialogButtonBox::ActionRole);
         auto* rm = box->addButton("Убрать звено", QDialogButtonBox::DestructiveRole);
         lay->addRow(box);
         int action = 0;
@@ -7794,12 +8074,12 @@ public:
                 c->last_announce = {};
                 c->next_try = {};
                 S->announce_now = true;
-                if (S->enabled && c->ready) markPhase(*c, Face::Stale, "меняет цепочку");
-                else if (S->enabled) markPhase(*c, Face::Init, "ожидает инициализации");
+                if (S->enabled && c->ready) markPhase(*c, Face::Stale, "меняет маршрут");
+                else if (S->enabled) markPhase(*c, Face::Init, "готовится к запуску");
                 c->status = "Пересоздание";
             }
         }
-        logm(ok ? "«" + name + "»: собираю цепочку заново." : "«" + name + "»: нечего пересоздавать, нет звеньев.");
+        logm(ok ? "«" + name + "»: собираю маршрут заново." : "«" + name + "»: нечего пересоздавать — нет звеньев.");
     }
 
     void removeChain(int uid) {
@@ -7830,7 +8110,7 @@ public:
         };
         int n = count(r.apps) + count(r.domains) + count(r.ips);
         if (n == 0) return "ничего не забирает";
-        return QString::number(n) + " правил";
+        return QString("правил: ") + QString::number(n);
     }
 
     QString hopTitle(const ChainCfg::Hop& h, const std::vector<ServerInfo>& pool) const {
@@ -7969,7 +8249,7 @@ public:
             cfg.ready = false;
             cfg.session.clear();
             cfg.face = Face::Off;
-            cfg.phase = "не подключена";
+            cfg.phase = "не подключён";
             out.push_back(cfg);
         }
         return out;
@@ -8024,23 +8304,23 @@ public:
         autoStart->setChecked(cur.autostart);
         auto* connectNow = new QCheckBox("Подключаться сразу после запуска приложения");
         connectNow->setChecked(cur.connectOnStart);
-        auto* allowBypass = new QCheckBox("Разрешить обход");
+        auto* allowBypass = new QCheckBox("Пробовать следующий сервер, если этот не отвечает");
         allowBypass->setChecked(cur.allowBypass);
-        allowBypass->setToolTip("Если сервер в звене не отвечает, соединение может пойти через следующий. Пределы задаются в настройках этого звена.");
-        auto* maskLocale = new QCheckBox("Язык и регион под сервер");
+        allowBypass->setToolTip("Если сервер не отвечает, подключение может уйти через следующий сервер. Точные пределы задаются в настройках звена.");
+        auto* maskLocale = new QCheckBox("Показывать язык и регион выбранной страны");
         maskLocale->setChecked(cur.maskLocale);
-        maskLocale->setToolTip("Пока цепочка подключена, язык и регионы Windows переключаются на страну выбранного профиля времени. При отключении возвращаются прежние.");
-        auto* maskBrowsers = new QCheckBox("Язык браузеров под сервер (нужен перезапуск браузера)");
+        maskLocale->setToolTip("Пока маршрут подключён, язык и регион Windows совпадают с выбранной страной. При отключении возвращаются прежние.");
+        auto* maskBrowsers = new QCheckBox("Язык браузеров как у выбранной страны (нужен перезапуск браузера)");
         maskBrowsers->setChecked(cur.maskBrowsers);
-        maskBrowsers->setToolTip("В профилях Edge, Chrome, Yandex Browser и Firefox выставляется язык и регион страны профиля. Уже открытый браузер подхватит это после перезапуска.");
-        auto* maskEnv = new QCheckBox("Прокси для программ через переменные среды (нужен перезапуск программ)");
+        maskBrowsers->setToolTip("В Edge, Chrome, Яндекс Браузере и Firefox выставляется язык и регион выбранной страны. Уже открытый браузер применит это после перезапуска.");
+        auto* maskEnv = new QCheckBox("Настроить прокси для программ (нужен перезапуск программ)");
         maskEnv->setChecked(cur.maskEnv);
-        maskEnv->setToolTip("Пока цепочка подключена, в переменные среды пользователя пишутся HTTP_PROXY, HTTPS_PROXY, ALL_PROXY и NO_PROXY для Node, curl и подобных программ. При отключении возвращаются прежние значения.");
+        maskEnv->setToolTip("Пока маршрут подключён, программы вроде Node, curl и подобные узнают о прокси из настроек Windows. При отключении вернутся прежние значения.");
         auto* rotate = new QSpinBox;
         rotate->setRange(15, 600);
         rotate->setSuffix(" с");
         rotate->setValue(cur.reannounce);
-        rotate->setToolTip("Как часто переключаться на следующий сервер в звене, если их несколько.");
+        rotate->setToolTip("Как часто менять сервер в звене, если серверов несколько.");
         auto* ping = new QLineEdit(cur.pingHost);
         ping->setObjectName("field");
         ping->setPlaceholderText("Например, 1.1.1.1");
@@ -8055,7 +8335,7 @@ public:
         size->setRange(1, 512);
         size->setSuffix(" МБ");
         size->setValue((int)qMax<qint64>(1, cur.logMaxBytes / (1024 * 1024)));
-        auto* hint = new QLabel("Пинг рядом со статусом цепочки — это время ответа этого адреса через цепочку. Проверка проходит раз в 15 секунд.");
+        auto* hint = new QLabel("Цифра «мс» рядом со статусом маршрута — время ответа проверочного адреса через этот маршрут. Проверка идёт раз в 15 секунд.");
         hint->setObjectName("muted");
         hint->setWordWrap(true);
         auto* box = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Close);
@@ -8068,7 +8348,7 @@ public:
         form->addRow(maskBrowsers);
         form->addRow(maskEnv);
         form->addRow("Смена сервера", rotate);
-        form->addRow("Домен для пинга", ping);
+        form->addRow("Адрес для проверки связи", ping);
         form->addRow("Файл журнала", pathRow);
         form->addRow("Размер журнала", size);
         form->addRow(hint);
@@ -8116,20 +8396,33 @@ public:
         auto* dlg = new QDialog(this);
         helpDlg = dlg;
         dress(dlg);
-        dlg->setWindowTitle("Справка");
-        dlg->resize(420, 220);
+        dlg->setWindowTitle("Краткая справка");
+        dlg->resize(560, 340);
         auto* lay = new QVBoxLayout(dlg);
         auto* title = new QLabel("Лазейка");
         title->setObjectName("brand");
+        // Короткое объяснение функций: что делает окно и зачем нужны кнопки.
+        auto* what = new QLabel(
+            "«Лазейка» направляет трафик через свои серверы. Слева — серверы, справа — маршруты из них. "
+            "Нажмите «Подключить», чтобы сайты и программы пошли через маршрут; кнопка «Отключить» вернёт обычный интернет.\n\n"
+            "Маршрут собирается из звеньев: чем больше звеньев, тем длиннее путь. Двойной щелчок по звену открывает его настройки. "
+            "У маршрута есть «Вход» — список программ, сайтов и адресов, которые через него пойдут.\n\n"
+            "Переключатель «Туннель» направляет через маршрут весь трафик компьютера, не настраивая прокси в каждой программе. "
+            "Он работает только когда подключение уже установлено и маршрут готов.\n\n"
+            "Журнал внизу показывает, что происходит. Время в журнале — по часам этого компьютера. "
+            "Текст журнала можно выделять и копировать, он не пропадает при обновлении.");
+        what->setObjectName("muted");
+        what->setWordWrap(true);
         auto* ver = new QLabel(QString("Версия %1").arg(APP_VERSION));
         auto* built = new QLabel(QString("Собрано %1").arg(APP_BUILD_STAMP));
         auto* who = new QLabel(QString("Автор %1").arg(APP_AUTHOR));
         for (auto* lab : {ver, built, who}) lab->setObjectName("muted");
         lay->addWidget(title);
+        lay->addWidget(what);
+        lay->addStretch(1);
         lay->addWidget(ver);
         lay->addWidget(built);
         lay->addWidget(who);
-        lay->addStretch(1);
         dlg->setAttribute(Qt::WA_DeleteOnClose);
         connect(dlg, &QDialog::destroyed, this, [this] { helpDlg = nullptr; });
         dlg->show();
@@ -8140,15 +8433,15 @@ public:
         auto* dlg = new QDialog(this);
         presetsDlg = dlg;
         dress(dlg);
-        dlg->setWindowTitle("Конфигурации цепочек");
+        dlg->setWindowTitle("Сохранённые маршруты");
         dlg->resize(640, 420);
         auto* lay = new QVBoxLayout(dlg);
-        auto* hint = new QLabel("Конфигурация хранит набор цепочек. «Изменить» записывает в выбранную то, что сейчас собрано в главном окне.");
+        auto* hint = new QLabel("Здесь хранятся наборы маршрутов. «Применить» заменит текущие маршруты выбранным набором. «Изменить» запишет в выбранный набор то, что сейчас собрано в главном окне.");
         hint->setWordWrap(true);
         hint->setObjectName("muted");
         presetTable = new QTableWidget(0, 3);
         presetTable->setObjectName("servers");
-        presetTable->setHorizontalHeaderLabels({"Название", "Цепочек", "Последний раз"});
+        presetTable->setHorizontalHeaderLabels({"Название", "Маршрутов", "Когда применялся"});
         presetTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
         presetTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
         presetTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
@@ -8197,12 +8490,12 @@ public:
             name->setData(Qt::UserRole, list[i].name);
             presetTable->setItem(i, 0, name);
             presetTable->setItem(i, 1, new QTableWidgetItem(QString::number(chains.size())));
-            presetTable->setItem(i, 2, new QTableWidgetItem(list[i].used.isEmpty() ? "ещё не применялась" : list[i].used));
+            presetTable->setItem(i, 2, new QTableWidgetItem(list[i].used.isEmpty() ? "ещё не применялась" : utcShortStampToLocal(list[i].used)));
         }
     }
 
     void createPreset() {
-        QString name = askText("Новая конфигурация", "Имя", "");
+        QString name = askText("Новый набор", "Название", "");
         if (name.isEmpty()) return;
         auto list = loadPresetList();
         for (const auto& p : list)
@@ -8219,7 +8512,7 @@ public:
 
     void renamePreset() {
         int row = presetRow();
-        if (row < 0) { tell("Сначала выберите конфигурацию"); return; }
+        if (row < 0) { tell("Сначала выберите набор"); return; }
         auto list = loadPresetList();
         if (row >= list.size()) return;
         QString name = askText("Переименовать", "Новое имя", list[row].name);
@@ -8233,7 +8526,7 @@ public:
 
     void deletePreset() {
         int row = presetRow();
-        if (row < 0) { tell("Сначала выберите конфигурацию"); return; }
+        if (row < 0) { tell("Сначала выберите набор"); return; }
         auto list = loadPresetList();
         if (row >= list.size()) return;
         list.removeAt(row);
@@ -8243,7 +8536,7 @@ public:
 
     void editPreset() {
         int row = presetRow();
-        if (row < 0) { tell("Сначала выберите конфигурацию"); return; }
+        if (row < 0) { tell("Сначала выберите набор"); return; }
         auto list = loadPresetList();
         if (row >= list.size()) return;
         std::vector<ChainCfg> chains;
@@ -8251,12 +8544,12 @@ public:
         list[row].blob = QString::fromUtf8(dumpChains(chains));
         storePresetList(list);
         fillPresets();
-        logm("Конфигурация «" + list[row].name + "» обновлена.");
+        logm("Набор «" + list[row].name + "» обновлён.");
     }
 
     void applyPreset() {
         int row = presetRow();
-        if (row < 0) { tell("Сначала выберите конфигурацию"); return; }
+        if (row < 0) { tell("Сначала выберите набор"); return; }
         auto list = loadPresetList();
         if (row >= list.size()) return;
         auto chains = readChains(list[row].blob.toUtf8());
@@ -8271,12 +8564,12 @@ public:
             S->announce_now = S->enabled;
             on = S->enabled;
         }
-        list[row].used = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm");
+        list[row].used = QDateTime::currentDateTimeUtc().toString("yyyy-MM-dd HH:mm");
         storePresetList(list);
         save_state();
         uiGen++;
         fillPresets();
-        logm("Применена конфигурация «" + list[row].name + "».");
+        logm("Применён набор «" + list[row].name + "».");
         if (!on) chainPingMs.clear();
     }
 
@@ -8355,7 +8648,7 @@ public:
             pool = S->servers;
         }
         if (chains.empty()) {
-            auto* empty = new QLabel("Цепочек пока нет. Нажмите «Новая цепочка», затем «+» и выберите сервер слева.");
+            auto* empty = new QLabel("Маршрутов пока нет. Нажмите «Новый маршрут», затем «+» и выберите сервер слева.");
             empty->setObjectName("muted");
             empty->setWordWrap(true);
             chainLay->addWidget(empty);
@@ -8371,7 +8664,7 @@ public:
             auto* mark = new Mark;
             mark->kind = cfg.face;
             mark->setObjectName(QString("mark%1").arg(cfg.uid));
-            QString tip = cfg.face == Face::Live ? "Работает по текущей цепочке" : cfg.face == Face::Stale ? "Работает по прежней цепочке, пока готовится новая" : cfg.face == Face::Init ? "Цепочка запускается" : "Цепочка не работает";
+            QString tip = cfg.face == Face::Live ? "Работает по этому маршруту" : cfg.face == Face::Stale ? "Пока работает прежний маршрут, новый готовится" : cfg.face == Face::Init ? "Маршрут запускается" : "Маршрут не работает";
             mark->setToolTip(tip);
             marks.insert(cfg.uid, mark);
             auto* name = new QLineEdit(cfg.name);
@@ -8379,18 +8672,21 @@ public:
             // Профиль маскировки объявления: в «Авто» его выбирает узел.
             auto* prof = new QComboBox;
             prof->setObjectName("field");
-            prof->addItem("Профиль: авто", "auto");
-            prof->addItem("Сайт", "http2_site");
-            prof->addItem("Фон", "background_sync");
-            prof->addItem("Видео", "video");
-            prof->addItem("Чат", "api_chat");
-            prof->addItem("Игра", "game_launcher");
-            prof->addItem("Аудио", "audio_stream");
+            prof->addItem("Маскировка: авто", "auto");
+            prof->addItem("Как сайт", "http2_site");
+            prof->addItem("Как фоновая синхронизация", "background_sync");
+            prof->addItem("Как видео", "video");
+            prof->addItem("Как чат", "api_chat");
+            prof->addItem("Как игровой клиент", "game_launcher");
+            prof->addItem("Как аудио", "audio_stream");
             int pAt = prof->findData(cfg.profile);
             prof->setCurrentIndex(pAt < 0 ? 0 : pAt);
-            prof->setFixedWidth(150);
-            prof->setToolTip("Профиль маскировки объявления цепочки. «Авто» — профиль выбирает узел; выбранный профиль уходит в объявление и задаёт диапазон добивки.");
-            auto* idLab = new QLabel(cfg.id_hex.isEmpty() ? "—" : cfg.id_hex);
+            prof->setFixedWidth(170);
+            prof->setToolTip("Под какой вид занятий маскируется соединение. «Авто» — выбирает сервер. Чем точнее совпадение, тем меньше вопросов у проверяющих.");
+            auto* idLab = new QLabel(QString("Звеньев: %1").arg((int)cfg.hops.size()));
+            idLab->setToolTip(cfg.id_hex.isEmpty()
+                                  ? QString("Служебный номер маршрута ещё не создан.")
+                                  : QString("Служебный номер маршрута: %1 (нужен при обращении в поддержку).").arg(cfg.id_hex));
             QFont mono = idLab->font();
             mono.setFamily("Consolas");
             mono.setPointSize(9);
@@ -8405,15 +8701,15 @@ public:
             st->setObjectName(QString("st%1").arg(cfg.uid));
             auto* ping = new QLabel(pingText(chainPingMs.value(cfg.uid, -1)));
             ping->setObjectName(QString("pg%1").arg(cfg.uid));
-            ping->setToolTip("Время ответа адреса из настроек через эту цепочку. Проверка раз в 15 секунд.");
+            ping->setToolTip("Сколько времени отвечает проверочный адрес через этот маршрут. Проверка раз в 15 секунд.");
             auto* renew = new QPushButton("Пересоздать");
             renew->setObjectName("ghost");
             renew->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-            renew->setToolTip("Сразу собрать цепочку заново. Пока новая не заработает, трафик идёт по прежней.");
+            renew->setToolTip("Сразу собрать маршрут заново. Пока новый не заработает, трафик идёт по прежнему.");
             auto* del = new QPushButton("Удалить");
             del->setObjectName("ghost");
             del->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-            del->setToolTip("Удалить эту цепочку.");
+            del->setToolTip("Удалить этот маршрут.");
             head->addWidget(mark);
             head->addWidget(name, 1);
             head->addWidget(ageLab);
@@ -8431,7 +8727,7 @@ public:
             auto* hops = new QHBoxLayout;
             auto* entry = new Chip("entry");
             auto* el = new QVBoxLayout(entry);
-            auto* et = new QLabel("Вход");
+            auto* et = new QLabel("Забирает");
             et->setObjectName("chipTitle");
             QString entryLabel = entryText(cfg.entry);
             if (cfg.fallback) entryLabel = entryLabel == "ничего не забирает" ? "остальной трафик" : entryLabel + ", затем остальное";
@@ -8467,7 +8763,7 @@ public:
                 cs->setObjectName("sub");
                 cs->setTextInteractionFlags(Qt::TextSelectableByMouse);
                 QString hopMode = cfg.hops[i].skip_mode;
-                QString mode = hopMode == "on" ? "Обход включён" : hopMode == "off" ? "Обход выключен" : "Обход автоматический";
+                QString mode = hopMode == "on" ? "Смена сервера: включена" : hopMode == "off" ? "Смена сервера: выключена" : "Смена сервера: автоматически";
                 chip->setToolTip(mode + "\nДвойной щелчок — настройки звена");
                 cl->addLayout(nameRow);
                 cl->addWidget(cs);
@@ -8501,7 +8797,7 @@ public:
                     S->announce_now = true;  // переобъявить с новым профилем
                 }
                 save_state();
-                logm(QString("«%1»: профиль маскировки %2.").arg(cname, p == "auto" ? QString("авто") : p));
+                logm(QString("«%1»: маскировка — %2.").arg(cname, p == "auto" ? QString("авто") : p));
             });
         }
     }
@@ -8549,16 +8845,18 @@ public:
         QStringList lines;
         bool on = false;
         std::vector<ChainCfg> chains;
+        quint64 logWritten = 0;
         {
             std::lock_guard<std::mutex> g(S->mu);
             st = S->status;
             on = S->enabled;
             lines = S->log;
+            logWritten = S->log_written;
             chains = S->chains;
         }
         state->setText(st);
-        if (st == "Цепочка готова") state->setObjectName("statusOn");
-        else if (st == "Ошибка" || st == "Деградирована") state->setObjectName(st == "Деградирована" ? "statusIdle" : "statusBad");
+        if (st == "Маршрут готов") state->setObjectName("statusOn");
+        else if (st == "Ошибка" || st == "Работает нестабильно") state->setObjectName(st == "Работает нестабильно" ? "statusIdle" : "statusBad");
         else state->setObjectName("statusIdle");
         state->style()->unpolish(state);
         state->style()->polish(state);
@@ -8568,7 +8866,7 @@ public:
             if (auto* mark = marks.value(c.uid, nullptr)) {
                 if (mark->kind != show) {
                     mark->kind = show;
-                    mark->setToolTip(show == Face::Live ? "Работает по текущей цепочке" : show == Face::Stale ? "Работает по прежней цепочке, пока готовится новая" : show == Face::Init ? "Цепочка запускается" : "Цепочка не работает");
+                    mark->setToolTip(show == Face::Live ? "Работает по этому маршруту" : show == Face::Stale ? "Пока работает прежний маршрут, новый готовится" : show == Face::Init ? "Маршрут запускается" : "Маршрут не работает");
                     mark->update();
                 }
             }
@@ -8580,7 +8878,7 @@ public:
                 if (auto* lab = hopLines.value(QString("i%1_%2").arg(c.uid).arg(i), nullptr))
                     if (lab->text() != ip) lab->setText(ip);
             }
-            QString phase = !on ? QString("не подключена") : c.phase;
+            QString phase = !on ? QString("не подключён") : c.phase;
             auto secs = c.face_since.time_since_epoch().count() == 0 ? 0
                 : std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - c.face_since).count();
             if (secs < 0) secs = 0;
@@ -8588,8 +8886,12 @@ public:
             if (auto* lab = findChild<QLabel*>(QString("st%1").arg(c.uid)))
                 if (lab->text() != phase) lab->setText(phase);
             if (auto* id = findChild<QLabel*>(QString("id%1").arg(c.uid))) {
-                QString idt = c.id_hex.isEmpty() ? "—" : c.id_hex;
+                QString idt = QString("Звеньев: %1").arg((int)c.hops.size());
                 if (id->text() != idt) id->setText(idt);
+                QString idTip = c.id_hex.isEmpty()
+                                    ? QString("Служебный номер маршрута ещё не создан.")
+                                    : QString("Служебный номер маршрута: %1 (нужен при обращении в поддержку).").arg(c.id_hex);
+                if (id->toolTip() != idTip) id->setToolTip(idTip);
             }
             if (auto* ag = findChild<QLabel*>(QString("age%1").arg(c.uid)))
                 if (ag->text() != age) ag->setText(age);
@@ -8599,7 +8901,7 @@ public:
             }
             bits << c.name + ": " + c.status;
         }
-        serverLine->setText(bits.isEmpty() ? "Серверы слева, цепочки справа." : bits.join("    "));
+        serverLine->setText(bits.isEmpty() ? "Слева серверы, справа маршруты." : bits.join("    "));
         if (actPower) actPower->setText(on ? "Отключить" : "Подключить");
         if (serverMap) {
             QVector<QPair<QString, QString>> targets;
@@ -8621,7 +8923,6 @@ public:
             serverMap->setTargets(targets);
         }
         connectBtn->setText(on ? "Отключить" : "Подключить");
-        QString joined = lines.join("\n");
         if (rateChart) {
             auto now = std::chrono::steady_clock::now();
             uint64_t upNow = trafficUp.load(), downNow = trafficDown.load();
@@ -8638,10 +8939,8 @@ public:
                 rateSampleAt = now;
             }
         }
-        if (logBox->toPlainText() != joined) {
-            logBox->setPlainText(joined);
-            logBox->moveCursor(QTextCursor::End);
-        }
+        relocalizeLog();
+        syncLogShown(lines, logWritten);
     }
 
     QLabel* state = nullptr;
@@ -8657,6 +8956,13 @@ public:
     QSet<QString> flagBusy;
     std::chrono::steady_clock::time_point lastProbe{};
     QPlainTextEdit* logBox = nullptr;
+    QPushButton* logCopy = nullptr;
+    // Показанные строки журнала — как в хранилище (время UTC). По ним
+    // пересчитываем местное время при смене часового пояса и храним историю,
+    // чтобы выделенный текст не пропадал при обновлении.
+    QStringList logRaw;
+    int logTzOffset = -100000;
+    quint64 logShownCount = 0;
     RateChart* rateChart = nullptr;
     uint64_t ratePrevUp = 0;
     uint64_t ratePrevDown = 0;
@@ -8676,7 +8982,7 @@ public:
     std::chrono::steady_clock::time_point lastChainPing{};
     QPushButton* themeBtn = nullptr;
     QPushButton* connectBtn = nullptr;
-    // TUN-режим: карточка и её элементы.
+    // туннель: карточка и её элементы.
     QFrame* tunCard = nullptr;
     QLabel* tunState = nullptr;
     QLabel* tunHint = nullptr;
@@ -8705,11 +9011,13 @@ public:
 int main(int argc, char** argv) {
     bool console = false;
     bool restoreProxy = false;
+    bool tunOn = false;
     unsigned long guardPid = 0;
     for (int i = 1; i < argc; i++) {
         QString a = QString::fromLocal8Bit(argv[i]);
         if (a == "--console") console = true;
         if (a == "--restore-proxy") restoreProxy = true;
+        if (a == "--tun-on") tunOn = true;
         if (a == "--proxy-guard" && i + 1 < argc) guardPid = QString::fromLocal8Bit(argv[++i]).toULong();
     }
 #ifdef _WIN32
@@ -8749,6 +9057,7 @@ int main(int argc, char** argv) {
         }
         AnnThread ann;
         ann.start();
+        if (qEnvironmentVariableIsSet("LZ_DNS_PROBE")) tunDnsProbeStart();
         return app.exec();
     }
     QNetworkProxy::setApplicationProxy(QNetworkProxy::NoProxy);
@@ -8766,5 +9075,7 @@ int main(int argc, char** argv) {
     if (connectArg || GSettings.connectOnStart) state.enabled = true;
     Win w;
     w.show();
+    if (tunOn) QTimer::singleShot(20000, &w, [&w] { w.tunAutoEnable(); });
+    if (qEnvironmentVariableIsSet("LZ_DNS_PROBE")) tunDnsProbeStart();
     return app.exec();
 }

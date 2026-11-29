@@ -38,6 +38,65 @@
             android:text="@string/refresh" />
     </LinearLayout>
 
+    <!-- Отбор по уровням. Выбор хранится в настройках и не сбрасывается
+         автообновлением, сменой сервера или перезапуском приложения.
+         Chips переносятся на вторую строку, чтобы были видны все уровни. -->
+    <com.google.android.material.chip.ChipGroup
+        android:id="@+id/levels"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        app:chipSpacingHorizontal="6dp"
+        app:selectionRequired="false"
+        app:singleLine="false"
+        app:singleSelection="false">
+
+        <com.google.android.material.chip.Chip
+            android:id="@+id/chip_debug"
+            style="@style/Widget.Material3.Chip.Filter"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textSize="12sp"
+            android:tag="debug"
+            android:text="debug" />
+
+        <com.google.android.material.chip.Chip
+            android:id="@+id/chip_info"
+            style="@style/Widget.Material3.Chip.Filter"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textSize="12sp"
+            android:tag="info"
+            android:text="info" />
+
+        <com.google.android.material.chip.Chip
+            android:id="@+id/chip_warning"
+            style="@style/Widget.Material3.Chip.Filter"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textSize="12sp"
+            android:tag="warning"
+            android:text="warning" />
+
+        <com.google.android.material.chip.Chip
+            android:id="@+id/chip_error"
+            style="@style/Widget.Material3.Chip.Filter"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textSize="12sp"
+            android:tag="error"
+            android:text="error" />
+
+        <com.google.android.material.chip.Chip
+            android:id="@+id/chip_critical"
+            style="@style/Widget.Material3.Chip.Filter"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textSize="12sp"
+            android:tag="critical"
+            android:text="critical" />
+    </com.google.android.material.chip.ChipGroup>
+
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"

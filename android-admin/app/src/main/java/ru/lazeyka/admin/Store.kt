@@ -19,6 +19,7 @@ object Store {
     private const val KEY_ACTIVE = "active_id"
     private const val KEY_THEME = "theme_mode" // 0 системная, 1 светлая, 2 тёмная
     private const val KEY_LAST_UPDATE = "last_update_check"
+    private const val KEY_LOG_LEVELS = "log_levels"
 
     private lateinit var prefs: SharedPreferences
     private val listeners = mutableListOf<() -> Unit>()
@@ -118,6 +119,27 @@ object Store {
     }
 
     fun lastUpdateCheck(): String = prefs.getString(KEY_LAST_UPDATE, "") ?: ""
+
+    /**
+     * Выбор уровней журнала на экране «Журнал». null — пользователь ещё
+     * ничего не выбирал, показываем все уровни. Пустой набор — осознанно
+     * снятые все галочки, его тоже сохраняем.
+     */
+    fun logLevels(): Set<String>? {
+        val raw = prefs.getString(KEY_LOG_LEVELS, null) ?: return null
+        return try {
+            val arr = JSONArray(raw)
+            val out = mutableSetOf<String>()
+            for (i in 0 until arr.length()) out.add(arr.optString(i))
+            out
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun setLogLevels(levels: Set<String>) {
+        prefs.edit().putString(KEY_LOG_LEVELS, JSONArray(levels.toList()).toString()).apply()
+    }
 
     /** Импорт из локального файла (для тестового наполнения, без ключей в коде). */
     fun importFromJson(text: String): Int {

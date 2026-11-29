@@ -7,16 +7,27 @@ import android.view.View
 import android.view.ViewGroup
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.google.android.material.chip.Chip
 import ru.lazeyka.admin.databinding.FragmentLogsBinding
 import ru.lazeyka.admin.databinding.ItemLogBinding
 
-/** Журнал узла: последние события с поиском и копированием. */
+/**
+ * Журнал узла: последние события с поиском, копированием и отбором по уровням.
+ *
+ * Сервер 0.5.7+ отдаёт в каждой записи поле level (debug/info/warning/error/
+ * critical). Старые узлы присылают только msg, иногда level=info — тогда
+ * запись считается информационной. Выбор уровней хранится в настройках,
+ * поэтому автообновление, смена сервера и перезапуск приложения его не сбрасывают.
+ */
 class LogsFragment : BaseFragment(R.layout.fragment_logs) {
 
     private lateinit var b: FragmentLogsBinding
     private val adapter = LogsAdapter()
     private var all: List<LogEntry> = emptyList()
     private var shown: List<LogEntry> = emptyList()
+    private var statusPrefix = ""
+    private val levels = mutableSetOf<String>()
+    private var levelsReady = false
     private val handler = Handler(Looper.getMainLooper())
     private val tick = object : Runnable {
         override fun run() {
@@ -38,6 +49,7 @@ class LogsFragment : BaseFragment(R.layout.fragment_logs) {
             }
             override fun afterTextChanged(s: android.text.Editable?) {}
         })
+        restoreLevels()
     }
 
     override fun onResume() {
@@ -52,6 +64,38 @@ class LogsFragment : BaseFragment(R.layout.fragment_logs) {
         handler.removeCallbacks(tick)
     }
 
+    /** Уровни из настроек: null — первый запуск, включены все. */
+    private fun restoreLevels() {
+        val saved = Store.logLevels()
+        levels.clear()
+        val source = saved?.filter { LOG_LEVELS.contains(it) } ?: LOG_LEVELS
+        levels.addAll(source)
+        applyLevelChips()
+        levelsReady = true
+    }
+
+    private fun chips(): Map<String, Chip> = mapOf(
+        "debug" to b.chipDebug,
+        "info" to b.chipInfo,
+        "warning" to b.chipWarning,
+        "error" to b.chipError,
+        "critical" to b.chipCritical,
+    )
+
+    private fun applyLevelChips() {
+        for ((level, chip) in chips()) {
+            // Сначала состояние, потом слушатель: программная установка
+            // не должна считаться действием пользователя и писать настройки.
+            chip.isChecked = levels.contains(level)
+            chip.setOnCheckedChangeListener { _, checked ->
+                if (!levelsReady) return@setOnCheckedChangeListener
+                if (checked) levels.add(level) else levels.remove(level)
+                Store.setLogLevels(levels)
+                applyFilter()
+            }
+        }
+    }
+
     override fun refresh() {
         if (!isAdded || !::b.isInitialized) return
         val server = Store.activeServer() ?: run {
@@ -62,7 +106,7 @@ class LogsFragment : BaseFragment(R.layout.fragment_logs) {
             if (!isAdded) return@load
             val fresh = list
             val oldStyle = list.isNotEmpty() && list.all { it.at <= 0 }
-            b.status.text = "Сервер ${server.name} · событий ${list.size} · обновлено ${fileTimeNow()}" +
+            statusPrefix = "Сервер ${server.name} · событий ${list.size} · обновлено ${fileTimeNow()}" +
                 if (oldStyle) " · время в поясе сервера (обновите программу сервера)" else ""
             if (fresh == all) {
                 // Ничего нового: не трогаем список, чтобы не сбросить позицию и выделение.
@@ -78,7 +122,16 @@ class LogsFragment : BaseFragment(R.layout.fragment_logs) {
 
     private fun applyFilter(scrollToBottom: Boolean = !b.list.canScrollVertically(1)) {
         val q = b.search.text?.toString()?.trim().orEmpty().lowercase()
-        val filtered = if (q.isEmpty()) all else all.filter { it.msg.lowercase().contains(q) }
+        val filtered = all.filter { e ->
+            levels.contains(normalizeLevel(e.level)) &&
+                (q.isEmpty() || e.msg.lowercase().contains(q))
+        }
+        val hint = when {
+            levels.isEmpty() && all.isNotEmpty() -> " · уровни не выбраны"
+            q.isNotEmpty() || filtered.size != all.size -> " · показано ${filtered.size} из ${all.size}"
+            else -> ""
+        }
+        b.status.text = statusPrefix + hint
         if (filtered == shown) return
         val lm = b.list.layoutManager as? LinearLayoutManager
         val anchor = if (lm != null) adapter.keyAt(lm.findFirstVisibleItemPosition()) else ""
@@ -101,10 +154,32 @@ class LogsFragment : BaseFragment(R.layout.fragment_logs) {
     }
 }
 
-/** Время в журнале: местное время телефона с часовым поясом. */
+/** Все известные уровни в порядке важности. */
+val LOG_LEVELS: List<String> = listOf("debug", "info", "warning", "error", "critical")
+
+/** Уровень из API; пустое или незнакомое значение — info (старые узлы). */
+fun normalizeLevel(level: String?): String {
+    return when (level?.trim()?.lowercase()) {
+        "debug", "dbg" -> "debug"
+        "warning", "warn" -> "warning"
+        "error", "err" -> "error"
+        "critical", "crit" -> "critical"
+        else -> "info"
+    }
+}
+
+fun levelMarker(level: String?): String = when (normalizeLevel(level)) {
+    "debug" -> "DEBUG"
+    "warning" -> "WARN"
+    "error" -> "ERROR"
+    "critical" -> "CRIT"
+    else -> "INFO"
+}
+
+/** Время в журнале: местное время телефона с часовым поясом, уровень и текст. */
 fun entryText(e: LogEntry): String {
     val time = if (e.at > 0) Fmt.localClock(e.at) else e.time.ifBlank { "—" }
-    return "$time ${e.msg}".trim()
+    return "$time [${levelMarker(e.level)}] ${e.msg}".trim()
 }
 
 class LogsAdapter : RecyclerView.Adapter<LogsAdapter.VH>() {
@@ -117,12 +192,12 @@ class LogsAdapter : RecyclerView.Adapter<LogsAdapter.VH>() {
 
     fun keyAt(position: Int): String {
         val e = items.getOrNull(position) ?: return ""
-        return "${e.at}|${e.time}|${e.msg}"
+        return "${e.at}|${e.time}|${e.level}|${e.msg}"
     }
 
     fun indexOfKey(key: String): Int {
         if (key.isBlank()) return -1
-        return items.indexOfFirst { "${it.at}|${it.time}|${it.msg}" == key }
+        return items.indexOfFirst { "${it.at}|${it.time}|${it.level}|${it.msg}" == key }
     }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH =
@@ -132,16 +207,24 @@ class LogsAdapter : RecyclerView.Adapter<LogsAdapter.VH>() {
 
     override fun onBindViewHolder(holder: VH, position: Int) {
         val e = items[position]
+        val level = normalizeLevel(e.level)
+        val ctx = holder.b.root.context
         holder.b.time.text = if (e.at > 0) Fmt.localClock(e.at) else e.time.ifBlank { "    " }
+        holder.b.level.text = "[" + levelMarker(level) + "]"
+        holder.b.level.setTextColor(Ui.color(ctx, levelColor(level)))
         holder.b.msg.text = e.msg
+        holder.b.msg.setTextColor(Ui.color(ctx, levelColor(level)))
+        holder.b.msg.setTypeface(null, if (level == "critical") android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
         holder.b.time.setTextIsSelectable(true)
+        holder.b.level.setTextIsSelectable(true)
         holder.b.msg.setTextIsSelectable(true)
-        holder.b.msg.setTextColor(
-            Ui.color(
-                holder.b.root.context,
-                if (e.msg.startsWith("Заблокирован") || e.msg.contains("ошиб", true) || e.msg.contains("failed")) R.color.warn else R.color.text,
-            ),
-        )
+    }
+
+    private fun levelColor(level: String): Int = when (level) {
+        "debug" -> R.color.muted
+        "warning" -> R.color.warn
+        "error", "critical" -> R.color.bad
+        else -> R.color.text
     }
 
     class VH(val b: ItemLogBinding) : RecyclerView.ViewHolder(b.root)

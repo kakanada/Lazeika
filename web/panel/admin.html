@@ -156,7 +156,19 @@
     .filter-cols { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
     .filter-cols textarea { min-height:340px; font:13px/1.45 Consolas, monospace; resize:vertical; }
     .filter-count { min-height:1.45em; font-size:13px; }
-    #log { max-height:60vh; overflow:auto; margin:0; }
+    #log { max-height:60vh; overflow:auto; margin:0; font:12px/1.5 Consolas, monospace; background:var(--field); padding:10px; border-radius:8px; overflow-wrap:anywhere; }
+    #log .ln { display:block; white-space:pre-wrap; padding:1px 3px; border-radius:5px; }
+    #log .ln .tag { font-weight:700; margin-right:6px; }
+    #log .lv-debug { color:var(--muted); }
+    #log .lv-info { color:var(--text); }
+    #log .lv-warning { color:var(--warn); }
+    #log .lv-error { color:var(--bad); }
+    #log .lv-critical { color:#fff; background:#7a1f1f; }
+    html[data-theme="light"] #log .lv-critical { color:#7a1414; background:#ffe3df; }
+    .log-levels { display:flex; flex-wrap:wrap; gap:8px 14px; align-items:center; margin:0 0 12px; }
+    .log-levels label { display:flex; gap:7px; align-items:center; margin:0; color:var(--text); font-size:13.5px; }
+    .log-levels label .swatch { width:9px; height:9px; border-radius:2px; display:inline-block; }
+    .log-levels .grow { flex:1 1 auto; }
 
     .leaflet-container { font:12px/1.3 "Segoe UI", sans-serif; background:#d7e3df; }
     html[data-theme="light"] .pill.ok { background:#e5f6ec; color:#1d6b3a; }
@@ -424,12 +436,22 @@
 
       <section id="tab-log" class="hidden">
         <div class="page-head"><h1>Журнал</h1><span class="stamp muted" id="log-stamp"></span></div>
-        <p class="muted">Время показано по часам вашего устройства. Сам узел ведёт записи по всемирному времени (UTC).</p>
+        <p class="muted">Время показано по часам вашего устройства. Сам узел ведёт записи по всемирному времени (UTC). Уровни можно отбирать — выбор сохраняется и не сбрасывается автообновлением.</p>
+        <div class="log-levels" id="log-levels" role="group" aria-label="Фильтр по уровням">
+          <label><input type="checkbox" data-level="debug"/><span class="swatch" style="background:var(--muted)"></span>debug</label>
+          <label><input type="checkbox" data-level="info"/><span class="swatch" style="background:var(--text)"></span>info</label>
+          <label><input type="checkbox" data-level="warning"/><span class="swatch" style="background:var(--warn)"></span>warning</label>
+          <label><input type="checkbox" data-level="error"/><span class="swatch" style="background:var(--bad)"></span>error</label>
+          <label><input type="checkbox" data-level="critical"/><span class="swatch" style="background:#b3261e"></span>critical</label>
+          <span class="grow"></span>
+          <span class="muted" id="log-count"></span>
+          <button class="ghost" type="button" id="log-copy" onclick="copyLog()">Копировать</button>
+        </div>
         <div class="search-row">
           <label for="logfilter">Поиск по журналу</label>
           <input id="logfilter" placeholder="Часть сообщения" oninput="paintLog()"/>
         </div>
-        <div class="card"><pre id="log"></pre></div>
+        <div class="card"><div id="log" aria-live="polite"></div></div>
       </section>
     </main>
   </div>
@@ -464,6 +486,8 @@ const state = {
 };
 let lastClients = [];
 let lastLog = [];
+let logLevels = null;
+let logShown = [];
 let lastSeries = [];
 let pollTimer = null;
 let pollCount = 0;
@@ -1521,30 +1545,102 @@ function initClientsEvents() {
 
 /* ── журнал ── */
 
+const LOG_LEVELS = ["debug", "info", "warning", "error", "critical"];
+const LOG_MARKERS = { debug: "DEBUG", info: "INFO", warning: "WARN", error: "ERROR", critical: "CRIT" };
+
+function logLevelOf(e) {
+  const lv = String((e && e.level) || "info").toLowerCase();
+  return LOG_LEVELS.indexOf(lv) >= 0 ? lv : "info";
+}
+
+function loadLogLevels() {
+  let saved = null;
+  try {
+    const raw = localStorage.getItem("mpx-log-levels");
+    if (raw) {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) saved = arr.map((x) => String(x).toLowerCase()).filter((x) => LOG_LEVELS.indexOf(x) >= 0);
+    }
+  } catch (e) {}
+  // Первый запуск — включены все уровни. Пустой сохранённый выбор уважаем:
+  // пользователь мог осознанно снять все галочки.
+  logLevels = new Set(saved === null ? LOG_LEVELS : saved);
+}
+
+function saveLogLevels() {
+  try { localStorage.setItem("mpx-log-levels", JSON.stringify([...logLevels])); } catch (e) {}
+}
+
+function initLogLevels() {
+  loadLogLevels();
+  const host = $("log-levels");
+  if (!host) return;
+  host.querySelectorAll("input[data-level]").forEach((cb) => {
+    cb.checked = logLevels.has(cb.dataset.level);
+    cb.addEventListener("change", () => {
+      if (cb.checked) logLevels.add(cb.dataset.level);
+      else logLevels.delete(cb.dataset.level);
+      saveLogLevels();
+      paintLog();
+    });
+  });
+}
+
+function logLineNode(level, time, msg) {
+  const wrap = document.createElement("div");
+  wrap.className = "ln lv-" + level;
+  const tag = document.createElement("span");
+  tag.className = "tag";
+  tag.textContent = "[" + (LOG_MARKERS[level] || "INFO") + "]";
+  wrap.appendChild(tag);
+  wrap.appendChild(document.createTextNode((time ? time + " " : "") + msg));
+  return wrap;
+}
+
 function paintLog() {
-  const pre = $("log");
-  if (!pre) return;
+  const host = $("log");
+  if (!host) return;
+  if (!logLevels) loadLogLevels();
   const filterInput = $("logfilter");
   const q = ((filterInput && filterInput.value) || "").trim().toLowerCase();
-  const rows = lastLog.filter((e) => !q || String(e.msg || "").toLowerCase().indexOf(q) >= 0);
-  let text;
-  if (!lastLog.length) text = "Журнал пока пуст.";
-  else if (!rows.length) text = "Ничего не найдено.";
-  else text = rows.map((e) => {
-    const t = logClock(e);
-    return (t ? t + " " : "") + "[" + (e.level || "info") + "] " + (e.msg || "");
-  }).join("\n");
-  if (pre.textContent === text) return;
-  const pinned = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
-  pre.textContent = text;
-  if (pinned) pre.scrollTop = pre.scrollHeight;
+  // Отбор идёт только на клиенте: автообновление перерисовывает список и
+  // не трогает ни галочки, ни сохранённый выбор.
+  const rows = lastLog.filter((e) => logLevels.has(logLevelOf(e)) &&
+    (!q || String(e.msg || "").toLowerCase().indexOf(q) >= 0));
+  logShown = rows;
+  setText($("log-count"), lastLog.length ? ("Показано " + rows.length + " из " + lastLog.length) : "");
+  const sig = rows.map((e) => String(e.ts) + "|" + logLevelOf(e) + "|" + String(e.msg || "")).join("\n") +
+    "|" + lastLog.length;
+  if (host.dataset.sig === sig) {
+    setText($("log-stamp"), localStamp());
+    return;
+  }
+  const pinned = host.scrollTop + host.clientHeight >= host.scrollHeight - 24;
+  host.dataset.sig = sig;
+  const frag = document.createDocumentFragment();
+  if (!lastLog.length) frag.appendChild(logLineNode("info", "", "Журнал пока пуст."));
+  else if (!rows.length) frag.appendChild(logLineNode("info", "", "Ничего не выбрано или не найдено."));
+  else rows.forEach((e) => frag.appendChild(logLineNode(logLevelOf(e), logClock(e), String(e.msg || ""))));
+  host.replaceChildren(frag);
+  if (pinned) host.scrollTop = host.scrollHeight;
   setText($("log-stamp"), localStamp());
+}
+
+function copyLog() {
+  if (!logShown.length) { toast("В журнале нет записей для копирования", "info"); return; }
+  const text = logShown.map((e) => {
+    const t = logClock(e);
+    return (t ? t + " " : "") + "[" + (LOG_MARKERS[logLevelOf(e)] || "INFO") + "] " + String(e.msg || "");
+  }).join("\n");
+  copyText(text, "Журнал скопирован");
 }
 
 async function loadLog() {
   if (logBusy) return;
   logBusy = true;
   try {
+    // Без ?level=: сервер отдаёт весь журнал, а отбор уровней — в панели.
+    // Так выбор галочек не зависит от того, что поддерживает узел.
     const arr = await api("/admin/api/log");
     lastLog = Array.isArray(arr) ? arr : [];
     paintLog();
@@ -2054,6 +2150,7 @@ function initStaticHandlers() {
   initNodeForm();
   initClientsEvents();
   initFilterForm();
+  initLogLevels();
   const newKeysBtn = $("copy-newkeys");
   if (newKeysBtn) newKeysBtn.addEventListener("click", () => {
     const pre = $("newkeys");

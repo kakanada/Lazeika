@@ -57,7 +57,10 @@ namespace mpx {
 // 0.5.6 — имена подключений: label от пользователя, принудительное имя и
 //         локальная заметка админа; подробности узла (swap, все IP, ОС,
 //         аптайм) и данные для карты подключений (IP клиента, гео).
-const char* kServerVersion = "0.5.6";
+// 0.5.7 — подробный журнал с уровнями debug/info/warning/error/critical:
+//         стабильные маркеры и UTC-время в journalctl, level/t/ts и фильтры
+//         в /admin/api/log, отбор по уровням в веб-панели и мобильной админке.
+const char* kServerVersion = "0.5.7";
 
 std::vector<int> version_parts(const std::string& v) {
     std::vector<int> out;
@@ -185,6 +188,33 @@ std::string ctype_for(const std::string& path) {
     return "application/octet-stream";
 }
 
+// Уровни журнала. В JSON и фильтрах — полные имена (warning, critical),
+// в журнале службы — короткие стабильные маркеры: по ним удобно искать
+// `journalctl -u myproxy | grep '\[ERROR\]'`.
+const char* log_marker(const std::string& level) {
+    if (level == "debug") return "DEBUG";
+    if (level == "warning") return "WARN";
+    if (level == "error") return "ERROR";
+    if (level == "critical") return "CRIT";
+    return "INFO";
+}
+
+int log_rank(const std::string& level) {
+    if (level == "debug") return 10;
+    if (level == "info") return 20;
+    if (level == "warning") return 30;
+    if (level == "error") return 40;
+    if (level == "critical") return 50;
+    return 20;
+}
+
+// Одна запись журнала: уровень, текст и время записи (unix, UTC).
+struct LogEntry {
+    std::string level;
+    std::string msg;
+    int64_t at = 0;
+};
+
 struct App {
     Store store;
     std::string data_dir;
@@ -257,17 +287,50 @@ struct App {
     NetFilter pass_filter, exit_filter;
     uint64_t pass_blocked = 0;
     uint64_t exit_blocked = 0;
-    std::vector<std::string> log;
-    std::vector<int64_t> log_at;  // параллельно log: когда записан
-    void add_log(const std::string& m) {
-        std::lock_guard<std::mutex> g(mu);
-        log.push_back(m);
-        log_at.push_back((int64_t)std::time(nullptr));
-        if (log.size() > 2000) {
-            log.erase(log.begin(), log.begin() + (log.size() - 2000));
-            log_at.erase(log_at.begin(), log_at.begin() + (log_at.size() - 2000));
+    std::vector<LogEntry> log;
+    // Журнал — подробный, с уровнями. Тело записи никогда не содержит ключей,
+    // паролей, cookie и содержимого слотов: только адреса, профили, причины.
+    // Пишем в кольцо (2000 записей — столько же, сколько было до 0.5.7) и в
+    // stderr/journald в виде `[INFO] 2026-11-30T02:00:00Z сообщение`.
+    void add_log(const std::string& level, const std::string& msg) {
+        int64_t at = now_unix();
+        {
+            std::lock_guard<std::mutex> g(mu);
+            log.push_back({level, msg, at});
+            if (log.size() > 2000) log.erase(log.begin(), log.begin() + (log.size() - 2000));
         }
-        std::cerr << m << "\n";
+        std::cerr << "[" << log_marker(level) << "] " << iso_utc(at) << " " << msg << "\n";
+    }
+    void log_debug(const std::string& m) { add_log("debug", m); }
+    void log_info(const std::string& m) { add_log("info", m); }
+    void log_warn(const std::string& m) { add_log("warning", m); }
+    void log_error(const std::string& m) { add_log("error", m); }
+    void log_critical(const std::string& m) { add_log("critical", m); }
+    // Доступ к страницам и API — debug. Опрос панели (dashboard/log/clients)
+    // идёт каждые ~3 секунды, поэтому одинаковый запрос с того же IP пишем в
+    // журнал не чаще раза в минуту, иначе подробности вытеснят предупреждения.
+    std::map<std::string, int64_t> access_last;
+    void log_access(const std::string& method, const std::string& path, int status,
+                    long long ms, const std::string& via) {
+        int64_t now = now_unix();
+        std::string key = req_ip + "|" + path;
+        bool poll = path.rfind("/admin/api/", 0) == 0 || path.rfind("/api/v1/", 0) == 0 ||
+                    path.rfind("/portal/", 0) == 0 || path.rfind("/panel/", 0) == 0;
+        int64_t min_gap = poll ? 60 : 1;
+        {
+            std::lock_guard<std::mutex> g(mu);
+            auto it = access_last.find(key);
+            if (it != access_last.end() && now - it->second < min_gap) return;
+            access_last[key] = now;
+            if (access_last.size() > 4096) access_last.clear();
+        }
+        std::string line = "HTTP " + method + " " + path + " -> " +
+                           (status > 0 ? std::to_string(status) : std::string("проксировано")) + " " +
+                           std::to_string(ms) + " мс, " + req_ip + " (" + via + ")";
+        if (ms >= 1000) line += ", медленно";
+        log_debug(line);
+        // Ответ 5xx — уже сбой, а не подробность: кроме debug оставляем error.
+        if (status >= 500) log_error(line);
     }
 };
 
@@ -276,6 +339,40 @@ App* G = nullptr;
 std::string lower_copy(std::string s) {
     for (char& c : s) c = (char)std::tolower((unsigned char)c);
     return s;
+}
+
+// Значение параметра запроса: %XX и + раскодировать, чтобы `level=warning%2Cerror`
+// и `level=warning,error` понимались одинаково.
+std::string url_decode(std::string s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == '+' ) { out.push_back(' '); continue; }
+        if (s[i] == '%' && i + 2 < s.size()) {
+            auto hex = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return -1;
+            };
+            int a = hex(s[i + 1]), b = hex(s[i + 2]);
+            if (a >= 0 && b >= 0) { out.push_back((char)(a * 16 + b)); i += 2; continue; }
+        }
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
+// Короткие и старые имена уровней понимаются наравне с полными:
+// ?level=warn,err,dbg — то же, что ?level=warning,error,debug.
+std::string log_level_canon(const std::string& raw) {
+    std::string v = lower_copy(trim(raw));
+    if (v == "warn" || v == "warning") return "warning";
+    if (v == "err" || v == "error") return "error";
+    if (v == "dbg" || v == "debug") return "debug";
+    if (v == "crit" || v == "critical") return "critical";
+    if (v == "info") return "info";
+    if (v == "all" || v == "*") return "all";
+    return {};
 }
 
 std::string filter_token(std::string s) {
@@ -1140,6 +1237,16 @@ std::string json_version_of(const std::string& text) {
     return text.substr(q1 + 1, q2 - q1 - 1);
 }
 
+// Одна запись журнала в JSON: level (debug/info/warning/error/critical),
+// t — UTC ISO-8601 с Z, ts — unix time, msg — текст без секретов.
+// Такую же форму отдают /admin/api/log и последние записи в /admin/api/dashboard.
+void write_log_entry(std::ostringstream& o, const LogEntry& e) {
+    o << "{\"level\":" << jstr(e.level).dump()
+      << ",\"t\":" << jstr(iso_utc(e.at)).dump()
+      << ",\"ts\":" << e.at
+      << ",\"msg\":" << jstr(e.msg).dump() << "}";
+}
+
 // Последние строки журнала обновления. update-self.sh пишет его в каталог
 // узла (~/myproxy/update.log), а не в data/, поэтому смотрим оба места:
 // старые сборки и ручные выкладки могли положить файл по-разному.
@@ -1530,7 +1637,7 @@ void log_cover_config() {
     std::string line = "Маскировка: cover=" + cover_kind();
     if (!host.empty()) line += ", редирект " + host + ":" + G->store.get("redirect_port", "80");
     else line += ", локальные ответы";
-    G->add_log(line);
+    G->add_log("info", line);
 }
 
 std::string html_escape(const std::string& s) {
@@ -1746,20 +1853,29 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
         J in = json_body();
         std::string next = in.str("new");
         if (next.size() < 8 || !G->store.check_admin(in.str("old"))) {
+            G->add_log("warning", "Смена пароля администратора отклонена: " + req_ip);
             r.status = 400; r.body = "bad password"; r.type = "text/plain"; return r;
         }
         G->store.set_admin_password(next);
+        G->add_log("info", "Пароль администратора изменён: " + req_ip);
         r.body = "{\"ok\":\"1\"}";
         return r;
     }
     if (path == "/admin/api/login" && method == "POST") {
         J in = json_body();
         Gate gate = login_gate(G->store.check_admin(in.str("password")));
-        if (gate == Gate::Banned) { r.status = 429; r.body = kBanned; r.type = "text/plain; charset=utf-8"; return r; }
-        if (gate != Gate::Ok) { r.status = 401; r.body = "Неверный пароль"; r.type = "text/plain; charset=utf-8"; return r; }
+        if (gate == Gate::Banned) {
+            G->add_log("warning", "Вход в админку заблокирован на 10 минут: слишком много попыток с " + req_ip);
+            r.status = 429; r.body = kBanned; r.type = "text/plain; charset=utf-8"; return r;
+        }
+        if (gate != Gate::Ok) {
+            G->add_log("warning", "Неудачный вход в админку с " + req_ip);
+            r.status = 401; r.body = "Неверный пароль"; r.type = "text/plain; charset=utf-8"; return r;
+        }
         std::string tok = hex_encode(random_bytes(16).data(), 16);
         { std::lock_guard<std::mutex> g(G->mu); G->cookies[tok] = "admin"; cookie_seen[tok] = (int64_t)std::time(nullptr); }
         remember_cookie(tok, "admin");
+        G->add_log("info", "Вход в админку выполнен: " + req_ip);
         r.extra = cookie_header(tok);
         r.body = "{\"ok\":\"1\"}";
         return r;
@@ -1801,6 +1917,7 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
             if (old_cover != cover_kind() || old_name != cover_name() ||
                 old_host != trim(G->store.get("redirect_host")) || old_port != G->store.get("redirect_port", "80"))
                 log_cover_config();
+            G->log_debug("Настройки узла изменены: " + req_ip);
         }
         bool relay = G->store.get("allow_relay", "1") != "0";
         bool ex = G->store.get("allow_exit", "1") != "0";
@@ -1842,6 +1959,9 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
         std::string base = trim(G->store.get("update_url", "https://llight3d.ru:18443"));
         std::string remote = json_version_of(fetch_url_text(base + "/api/v1/version", 6));
         bool avail = version_newer(remote, kServerVersion);
+        G->log_debug(std::string("Проверка версии: текущая ") + kServerVersion + ", источник " +
+                     (remote.empty() ? std::string("не ответил") : remote) +
+                     (avail ? ", доступно обновление" : ", обновление не нужно"));
         std::ostringstream o;
         o << "{\"current\":" << jstr(std::string(kServerVersion)).dump()
           << ",\"source\":" << jstr(remote).dump()
@@ -1860,26 +1980,30 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
         if (!admin_ok(headers, api_key)) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
         std::string base = trim(G->store.get("update_url", "https://llight3d.ru:18443"));
         if (base.rfind("https://", 0) != 0) {
+            G->log_warn("Обновление отклонено: источник не https (" + base + ")");
             r.status = 400; r.body = "источник обновлений должен быть https"; r.type = "text/plain; charset=utf-8"; return r;
         }
         for (char c : base) {
             if (!(std::isalnum((unsigned char)c) || std::strchr(":/._-", c))) {
+                G->log_warn("Обновление отклонено: недопустимый адрес источника");
                 r.status = 400; r.body = "недопустимый адрес источника"; r.type = "text/plain; charset=utf-8"; return r;
             }
         }
         std::string script = G->data_dir + "/update-self.sh";
         if (read_file(script).empty()) {
+            G->log_error("Обновление невозможно: на узле нет " + script);
             r.status = 500; r.body = "на узле нет update-self.sh"; r.type = "text/plain; charset=utf-8"; return r;
         }
         std::string cmd = "sudo -n systemd-run --unit=myproxy-update --collect --quiet /bin/sh " + script + " '" + base + "' >/dev/null 2>&1";
         int rc = std::system(cmd.c_str());
         if (rc != 0) {
+            G->log_error("Не удалось запустить обновление с " + base + ": код " + std::to_string(rc));
             r.status = 500;
             r.body = "не удалось запустить обновление (код " + std::to_string(rc) + ")";
             r.type = "text/plain; charset=utf-8";
             return r;
         }
-        G->add_log("Запущено обновление с " + base);
+        G->add_log("info", "Запущено обновление с " + base);
         r.body = "{\"ok\":\"1\"}";
         return r;
     }
@@ -1890,6 +2014,7 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
             auto field = [&](const char* k) { return in.str(k); };
             std::string pd = field("pass_domains"), pi = field("pass_ips"), ed = field("exit_domains"), ei = field("exit_ips");
             if (pd.size() > 200000 || pi.size() > 200000 || ed.size() > 200000 || ei.size() > 200000) {
+                G->log_warn("Фильтр отклонён: слишком длинный список адресов");
                 r.status = 400; r.body = "Слишком длинный список"; r.type = "text/plain; charset=utf-8"; return r;
             }
             G->store.set("filter_pass_domains", pd);
@@ -1897,7 +2022,14 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
             G->store.set("filter_exit_domains", ed);
             G->store.set("filter_exit_ips", ei);
             reload_filters();
-            G->add_log("Фильтр адресов обновлён");
+            size_t pr = 0, er = 0;
+            {
+                std::lock_guard<std::mutex> g(G->mu);
+                pr = G->pass_filter.domains.size() + G->pass_filter.ips.size();
+                er = G->exit_filter.domains.size() + G->exit_filter.ips.size();
+            }
+            G->add_log("info", "Фильтр адресов обновлён: правил прохождения " + std::to_string(pr) +
+                                   ", исходящих " + std::to_string(er));
         }
         std::string pd = G->store.get("filter_pass_domains");
         std::string pi = G->store.get("filter_pass_ips");
@@ -1935,6 +2067,7 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
                 keys << jstr(format_key(slots[i].public_id, sec)).dump();
             }
             keys << "]}";
+            G->log_info("Создан клиент " + c.username + " со слотами: " + std::to_string(slots.size()));
             r.body = keys.str();
             return r;
         }
@@ -1982,6 +2115,7 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
             ok = G->store.set_client_slots_admin(id, has_admin ? &admin_label : nullptr, has_note ? &admin_note : nullptr);
         }
         if (!ok) { r.status = 404; r.body = "{\"error\":\"not found\"}"; r.type = "application/json"; return r; }
+        G->log_debug("Админ изменил имя или заметку подключения: " + req_ip);
         r.type = "application/json";
         r.body = "{\"ok\":\"1\"}";
         return r;
@@ -1992,6 +2126,7 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
         int64_t id = in.num("id");
         auto slots = G->store.slots_for(id);
         if (!G->store.delete_client(id)) { r.status = 404; r.body = "нет такого клиента"; r.type = "text/plain"; return r; }
+        G->log_info("Удалён клиент id=" + std::to_string(id) + ", слотов " + std::to_string(slots.size()));
         std::lock_guard<std::mutex> g(G->mu);
         for (auto it = G->chains.begin(); it != G->chains.end();) {
             bool drop = false;
@@ -2008,6 +2143,7 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
         J in = json_body();
         std::string pub = in.str("public_id");
         if (!G->store.delete_slot(pub)) { r.status = 404; r.body = "нет такого слота"; r.type = "text/plain"; return r; }
+        G->log_info("Удалён слот: " + req_ip);
         std::lock_guard<std::mutex> g(G->mu);
         for (auto it = G->chains.begin(); it != G->chains.end();) {
             if (it->second.slot == pub) it = G->chains.erase(it);
@@ -2030,6 +2166,8 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
             keys << jstr(format_key(slots[i].public_id, sec)).dump();
         }
         keys << "]}";
+        G->log_info("Добавлены слоты клиенту id=" + std::to_string((long long)in.num("client_id")) +
+                    ": " + std::to_string(slots.size()) + " шт.");
         r.body = keys.str();
         return r;
     }
@@ -2106,9 +2244,19 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
                 if (i) o << ',';
                 o << "[" << G->series[i].up << "," << G->series[i].down << "]";
             }
+            // Последние записи журнала в той же форме, что /admin/api/log:
+            // панели не нужно делать отдельный запрос на обзор.
+            o << "],\"log\":[";
+            size_t from = G->log.size() > 40 ? G->log.size() - 40 : 0;
+            for (size_t i = from; i < G->log.size(); i++) {
+                if (i > from) o << ',';
+                write_log_entry(o, G->log[i]);
+            }
+            o << "]";
         }
-        o << "]}";
+        o << "}";
         r.body = o.str();
+        r.extra = "Cache-Control: no-store\r\n";
         return r;
     }
     if (path == "/admin/api/chains") {
@@ -2127,21 +2275,73 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
         r.body = o.str();
         return r;
     }
-    if (path == "/admin/api/log") {
+    if (path == "/admin/api/log" || path.rfind("/admin/api/log?", 0) == 0) {
         if (!admin_ok(headers, api_key)) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        // Фильтры (необязательные, старые клиенты их не шлют и получают всё):
+        //   ?level=warn,error   — только эти уровни (можно повторять param);
+        //   ?limit=200          — последние N записей уже после отбора.
+        // Работают и короткие имена: debug/dbg, info, warning/warn,
+        // error/err, critical/crit, all.
+        std::string query;
+        auto qmark = path.find('?');
+        if (qmark != std::string::npos) query = path.substr(qmark + 1);
+        std::set<std::string> levels;
+        long long limit = 0;
+        std::string bad;
+        {
+            std::istringstream qs(query);
+            std::string pair;
+            while (std::getline(qs, pair, '&')) {
+                if (pair.empty()) continue;
+                auto eq = pair.find('=');
+                std::string key = url_decode(eq == std::string::npos ? pair : pair.substr(0, eq));
+                std::string val = eq == std::string::npos ? std::string() : url_decode(pair.substr(eq + 1));
+                if (key == "level" || key == "levels") {
+                    std::string cur;
+                    auto flush = [&] {
+                        if (cur.empty()) return;
+                        std::string lv = log_level_canon(cur);
+                        if (lv.empty()) bad = "bad level: " + cur;
+                        else if (lv != "all") levels.insert(lv);
+                        cur.clear();
+                    };
+                    for (char c : val) {
+                        if (c == ',' || c == '|' || c == ' ' || c == '+') flush();
+                        else cur.push_back(c);
+                    }
+                    flush();
+                } else if (key == "limit" || key == "count" || key == "n" || key == "tail") {
+                    char* end = nullptr;
+                    long long n = std::strtoll(val.c_str(), &end, 10);
+                    if (val.empty() || (end && *end) || n < 0) bad = "bad limit";
+                    else limit = n;
+                }
+            }
+        }
+        if (!bad.empty()) {
+            r.status = 400;
+            r.type = "application/json";
+            r.body = std::string("{\"error\":") + jstr(bad).dump() + "}";
+            return r;
+        }
+        if (limit > 2000) limit = 2000;
         std::lock_guard<std::mutex> g(G->mu);
+        std::vector<const LogEntry*> rows;
+        for (auto it = G->log.rbegin(); it != G->log.rend(); ++it) {
+            if (!levels.empty() && levels.find(it->level) == levels.end()) continue;
+            rows.push_back(&*it);
+            if (limit > 0 && (long long)rows.size() >= limit) break;
+        }
         std::ostringstream o;
         o << '[';
-        for (size_t i = 0; i < G->log.size(); i++) {
-            if (i) o << ',';
-            int64_t at = i < G->log_at.size() ? G->log_at[i] : 0;
-            // "t" — готовое UTC-время ISO-8601, "ts" — то же в unix time.
-            // Клиент показывает время в своём поясе, сервер местное не отдаёт.
-            o << "{\"t\":" << jstr(iso_utc(at)).dump() << ",\"ts\":" << at
-              << ",\"level\":\"info\",\"msg\":" << jstr(G->log[i]).dump() << "}";
+        for (size_t i = rows.size(); i > 0; i--) {
+            if (i != rows.size()) o << ',';
+            write_log_entry(o, *rows[i - 1]);
         }
         o << ']';
         r.body = o.str();
+        r.type = "application/json";
+        r.extra = "Cache-Control: no-store\r\n";
         return r;
     }
     if (path == "/portal/api/login" && method == "POST") {
@@ -2149,11 +2349,18 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
         ClientRow c;
         bool pass_ok = G->store.check_client(in.str("username"), in.str("password"), c);
         Gate gate = login_gate(pass_ok);
-        if (gate == Gate::Banned) { r.status = 429; r.body = kBanned; r.type = "text/plain; charset=utf-8"; return r; }
-        if (gate != Gate::Ok) { r.status = 401; r.body = "Неверный логин или пароль"; r.type = "text/plain; charset=utf-8"; return r; }
+        if (gate == Gate::Banned) {
+            G->add_log("warning", "Вход в кабинет заблокирован на 10 минут: слишком много попыток с " + req_ip);
+            r.status = 429; r.body = kBanned; r.type = "text/plain; charset=utf-8"; return r;
+        }
+        if (gate != Gate::Ok) {
+            G->add_log("warning", "Неудачный вход в кабинет: логин " + in.str("username") + ", " + req_ip);
+            r.status = 401; r.body = "Неверный логин или пароль"; r.type = "text/plain; charset=utf-8"; return r;
+        }
         std::string tok = hex_encode(random_bytes(16).data(), 16);
         { std::lock_guard<std::mutex> g(G->mu); G->cookies[tok] = "client:" + c.username; cookie_seen[tok] = (int64_t)std::time(nullptr); }
         remember_cookie(tok, "client:" + c.username);
+        G->add_log("info", "Вход в кабинет: " + c.username + ", " + req_ip);
         r.extra = cookie_header(tok);
         r.body = portal_session_json(c);
         return r;
@@ -2424,6 +2631,7 @@ void fail_udp_stream(H2Conn* c, int32_t sid, H2Stream& s, const char* msg) {
         append_frame(enc, ef);
         s.out.insert(s.out.end(), enc.begin(), enc.end());
     }
+    G->log_debug(std::string("UDP-поток закрыт: ") + msg + ", " + req_ip);
     close_udp_stream(c, sid, s);
 }
 
@@ -2682,7 +2890,7 @@ bool open_link(H2Stream& s, App::Chain& ch) {
                 ch.skipped = hop.skipped;
                 ch.skip_run = hop.skip_run;
                 ch.degraded = true;
-                G->add_log("skip " + hop.domain);
+                G->add_log("warning", "Звено пропущено (обход): " + hop.domain + ", профиль " + ch.profile);
                 ch.rest.erase(ch.rest.begin());
                 ch.next = ch.rest[0].domain;
                 continue;
@@ -2693,11 +2901,11 @@ bool open_link(H2Stream& s, App::Chain& ch) {
                 ch.exit = true;
                 ch.next.clear();
                 ch.rest.clear();
-                G->add_log("exit instead of " + hop.domain);
+                G->add_log("warning", "Выход вместо звена: " + hop.domain + ", профиль " + ch.profile);
                 remember_chain(ch);
                 return false;
             }
-            G->add_log("hop down " + hop.domain);
+            G->add_log("warning", "Звено недоступно: " + hop.domain + " (" + addr + ":" + port + ")");
             return false;
         }
         s.link->post = new H2Post(&s.link->pipe);
@@ -2707,13 +2915,14 @@ bool open_link(H2Stream& s, App::Chain& ch) {
         s.link->pipe.set_mode(ch.profile == "http2_site" ? TlsShaper::kSite : TlsShaper::kLarge);
         if (!s.link->post->open(hop.domain, camouflage_path(ch.profile), camouflage_type(ch.profile))) {
             s.link.reset();
-            G->add_log("hop refused " + hop.domain);
+            G->add_log("warning", "Звено отказало в HTTP/2: " + hop.domain + ", профиль " + ch.profile);
             return false;
         }
         s.link->ok = true;
         ch.next = hop.domain;
         ch.skip_run = 0;
         remember_chain(ch);
+        G->log_debug("Звено открыто: " + hop.domain + " (" + addr + ":" + port + "), профиль " + ch.profile);
         return true;
     }
     return false;
@@ -2864,7 +3073,13 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                                 }
                                 remember_chain(ch);
                             }
-                            if (err.empty()) G->add_log("chain announced profile=" + ch.profile);
+                            if (err.empty()) {
+                                size_t total = hops ? hops->a.size() : 0;
+                                size_t left = total > (size_t)idx ? total - (size_t)idx : 0;
+                                G->log_info("Цепочка объявлена: профиль " + ch.profile + ", звеньев " +
+                                            std::to_string(left) + ", версия клиента " + std::to_string(client_v) +
+                                            (ch.degraded ? ", сокращена" : "") + ", " + req_ip);
+                            }
                             if (err.empty()) {
                                 // Новые поля ack: старые клиенты их просто не читают.
                                 auto put = [&](const char* key, J v) {
@@ -2885,7 +3100,10 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                     } else err = "unknown slot";
                 }
             }
-            if (!err.empty()) ack = jobj({{"error", jstr(err)}});
+            if (!err.empty()) {
+                G->log_warn("Объявление отклонено: " + err + ", " + req_ip);
+                ack = jobj({{"error", jstr(err)}});
+            }
             Frame outf;
             outf.type = err.empty() ? kAnnounceAck : kError;
             outf.chain = f.chain;
@@ -2943,7 +3161,7 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                     std::string host = jok ? host_of_target(meta.str("target")) : std::string();
                     if (!host.empty() && filter_hit(host, false)) {
                         s.blocked = true;
-                        G->add_log("Заблокирован проходящий адрес " + host);
+                        G->add_log("warning", "Заблокирован проходящий адрес " + host);
                     }
                 }
                 if (s.blocked) continue;
@@ -2953,7 +3171,7 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                     append_frame(enc, f);
                     if (!s.link->post->write(enc.data(), enc.size())) {
                         s.link->ok = false;
-                        G->add_log("relay write failed " + ch.next);
+                        G->add_log("error", "Сбой записи в следующее звено " + ch.next + " (профиль " + ch.profile + ")");
                     } else {
                         if (f.type == kData) {
                             uint8_t key[32];
@@ -2987,13 +3205,13 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                 s.chain = f.chain;
                 s.session = ch.session;
                 if (bad_target(host)) {
-                    G->add_log("blocked " + host);
+                    G->add_log("warning", "Заблокирован локальный адрес " + host);
                     if (udp) fail_udp_stream(c, sid, s, "blocked target");
                     continue;
                 }
                 if (filter_hit(host, true)) {
                     s.blocked = true;
-                    G->add_log("Заблокирован исходящий адрес " + host);
+                    G->add_log("warning", "Заблокирован исходящий адрес " + host);
                     if (udp) fail_udp_stream(c, sid, s, "blocked target");
                     continue;
                 }
@@ -3001,6 +3219,7 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                 hints.ai_socktype = udp ? SOCK_DGRAM : SOCK_STREAM;
                 addrinfo* res = nullptr;
                 if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0) {
+                    G->log_debug("Не удалось разрешить имя " + host + ":" + port);
                     if (udp) fail_udp_stream(c, sid, s, "udp resolve");
                     continue;
                 }
@@ -3020,7 +3239,7 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                     { std::lock_guard<std::mutex> g(G->mu); G->exit_blocked++; }
                     s.blocked = true;
                     freeaddrinfo(res);
-                    G->add_log("Заблокирован исходящий адрес " + host + " (" + blocked_ip + ")");
+                    G->add_log("warning", "Заблокирован исходящий адрес " + host + " (" + blocked_ip + ")");
                     if (udp) fail_udp_stream(c, sid, s, "blocked target");
                     continue;
                 }
@@ -3058,12 +3277,15 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                     s.udp_fd = fd;
                     s.udp_last = std::chrono::steady_clock::now();
                     s.exit = true;
-                    G->add_log("udp " + target);
+                    G->log_debug("UDP-поток открыт: " + target);
                     continue;
                 }
                 int fd = ::socket(res->ai_family, SOCK_STREAM, 0);
                 if (fd >= 0 && ::connect(fd, res->ai_addr, res->ai_addrlen) == 0) s.up = fd;
-                else if (fd >= 0) ::close(fd);
+                else {
+                    if (fd >= 0) ::close(fd);
+                    G->log_debug("Не удалось открыть соединение к " + host + ":" + port);
+                }
                 freeaddrinfo(res);
                 s.exit = true;
             } else if (f.type == kData && s.up >= 0) {
@@ -3166,6 +3388,7 @@ void start_redirect_stream(H2Conn* c, int32_t sid) {
     s.in.clear();
     auto up = std::make_unique<UpstreamStream>();
     if (!up->begin(method, path, headers, body, authority)) {
+        G->log_warn("Маскировочный сервис недоступен: " + path + ", " + req_ip);
         HttpOut out;
         out.status = 502;
         out.type = "text/plain; charset=utf-8";
@@ -3185,6 +3408,7 @@ void pump_redirect(H2Conn* c, int32_t sid) {
     std::vector<std::string> chunks;
     up.pump(0, chunks);
     if (up.failed && !up.head_done) {
+        G->log_warn("Маскировочный сервис недоступен (h2-поток): " + req_ip);
         s.upstream.reset();
         HttpOut out;
         out.status = 502;
@@ -3258,7 +3482,11 @@ int h2_on_frame(nghttp2_session*, const nghttp2_frame* frame, void* ud) {
             if (redirect_on() && !served_locally(path_only)) {
                 start_redirect_stream(c, frame->hd.stream_id);
             } else {
+                auto t0 = std::chrono::steady_clock::now();
                 HttpOut out = handle_http(s.hdrs[":method"], path, headers, std::string(s.in.begin(), s.in.end()));
+                long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - t0).count();
+                G->log_access(s.hdrs[":method"], path, out.status, ms, "h2");
                 submit_buffered(c, frame->hd.stream_id, out);
             }
         }
@@ -3596,7 +3824,11 @@ void stream_upstream_h1(WriteFn write, const std::string& method, const std::str
         write(resp.data(), resp.size());
     };
     UpstreamStream up;
-    if (!up.begin(method, path, headers_in, body, authority)) { fail_resp(); return; }
+    if (!up.begin(method, path, headers_in, body, authority)) {
+        G->log_warn("Маскировочный сервис недоступен (HTTP/1.1): " + path + ", " + req_ip);
+        fail_resp();
+        return;
+    }
     std::vector<std::string> chunks;
     bool head_written = false;
     while (true) {
@@ -3643,6 +3875,7 @@ void serve_h1(SSL* ssl, bool tls) {
     if (cl == std::string::npos) cl = low.find("content-length:");
     if (cl != std::string::npos) len = std::atoi(low.c_str() + cl + 15);
     if (len < 0 || (size_t)len > kMaxHttpBody) {
+        G->log_debug("HTTP/1.1 " + method + " " + path + " отклонён: тело больше предела, " + req_ip);
         std::string resp = "HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain; charset=utf-8\r\n"
                            "Content-Length: 17\r\nConnection: close\r\n\r\npayload too large";
         SSL_write(ssl, resp.data(), (int)resp.size());
@@ -3655,6 +3888,7 @@ void serve_h1(SSL* ssl, bool tls) {
     }
     std::string body = rest.substr(0, (size_t)len);
     std::string path_only = path.substr(0, path.find('?'));
+    auto t0 = std::chrono::steady_clock::now();
     if (redirect_on() && !served_locally(path_only)) {
         auto write = [&](const char* p, size_t n) {
             size_t off = 0;
@@ -3665,9 +3899,15 @@ void serve_h1(SSL* ssl, bool tls) {
             }
         };
         stream_upstream_h1(write, method, path, head, body, header_host(head));
+        long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - t0).count();
+        G->log_access(method, path, 0, ms, "http/1.1, маскировочный сервис");
         return;
     }
     HttpOut out = handle_http(method, path, head, body);
+    long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - t0).count();
+    G->log_access(method, path, out.status, ms, "http/1.1");
     std::string resp = http_response(out);
     SSL_write(ssl, resp.data(), (int)resp.size());
 }
@@ -3707,14 +3947,26 @@ void plain_client(int fd) {
     }
     std::string body = rest.substr(0, (size_t)len);
     std::string path_only = path.substr(0, path.find('?'));
+    auto t0 = std::chrono::steady_clock::now();
     HttpOut out;
     if (redirect_on() && !served_locally(path_only))
         out = upstream_request(method, path, head, body, header_host(head));
     else
         out = handle_http(method, path, head, body);
+    long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - t0).count();
+    G->log_access(method, path, out.status, ms, "plain");
     std::string resp = http_response(out);
     ::send(fd, resp.data(), resp.size(), MSG_NOSIGNAL);
     ::close(fd);
+}
+
+std::string ssl_error_text() {
+    unsigned long e = ERR_get_error();
+    if (!e) return "соединение закрыто";
+    char buf[256] = {};
+    ERR_error_string_n(e, buf, sizeof(buf));
+    return trim(buf);
 }
 
 void tls_client(SSL_CTX* ctx, int fd) {
@@ -3722,11 +3974,21 @@ void tls_client(SSL_CTX* ctx, int fd) {
     req_ip = peer_ip(fd);
     SSL* ssl = SSL_new(ctx);
     SSL_set_fd(ssl, fd);
-    if (SSL_accept(ssl) != 1) { SSL_free(ssl); ::close(fd); return; }
+    if (SSL_accept(ssl) != 1) {
+        // Сканеры и оборванные клиенты — обычное дело; это подробность, не сбой.
+        G->log_debug("TLS: рукопожатие не удалось с " + req_ip + ": " + ssl_error_text());
+        ERR_clear_error();
+        SSL_free(ssl);
+        ::close(fd);
+        return;
+    }
+    ERR_clear_error();
     const unsigned char* alpn = nullptr;
     unsigned int alpnlen = 0;
     SSL_get0_alpn_selected(ssl, &alpn, &alpnlen);
-    if (alpn && alpnlen == 2 && std::memcmp(alpn, "h2", 2) == 0) serve_h2(ssl, fd);
+    bool h2 = alpn && alpnlen == 2 && std::memcmp(alpn, "h2", 2) == 0;
+    G->log_debug("TLS-соединение с " + req_ip + ": " + SSL_get_version(ssl) + ", " + (h2 ? "h2" : "http/1.1"));
+    if (h2) serve_h2(ssl, fd);
     else serve_h1(ssl, true);
     SSL_shutdown(ssl);
     SSL_free(ssl);
@@ -3750,7 +4012,8 @@ int listen_on(const std::string& addr) {
     in.sin_port = htons((uint16_t)std::atoi(port.c_str()));
     inet_pton(AF_INET, host.c_str(), &in.sin_addr);
     if (bind(fd, (sockaddr*)&in, sizeof(in)) != 0 || listen(fd, 64) != 0) {
-        std::perror("listen");
+        if (G) G->add_log("critical", "Не удалось открыть порт " + addr + ": " + std::strerror(errno));
+        else std::perror("listen");
         return -1;
     }
     return fd;
@@ -3783,7 +4046,7 @@ int main(int argc, char** argv) {
     app.web_root = web;
     app.peer_port = peer;
     if (!app.store.open(data + "/node.db")) {
-        std::cerr << "sqlite open failed\n";
+        app.log_critical("Не удалось открыть базу узла " + data + "/node.db");
         return 1;
     }
     mpx::load_sessions();
@@ -3806,6 +4069,14 @@ int main(int argc, char** argv) {
     if (app.store.get("allow_exit").empty()) app.store.set("allow_exit", "1");
     mpx::reload_filters();
     if (app.store.get("display_name").empty()) app.store.set("display_name", domain_flag.empty() ? "node" : domain_flag);
+    // Первая строка журнала: имя узла, его адреса и время UTC — по ней в
+    // journalctl видно, какой именно сервер пишет, даже если hostname машины
+    // ничего не говорит.
+    app.log_info(std::string("Сервер запущен: myproxy-server ") + mpx::kServerVersion +
+                 ", имя " + mpx::trim(app.store.get("display_name", "node")) +
+                 ", домены [" + mpx::trim(app.store.get("domains")) + "]" +
+                 ", IP [" + mpx::trim(app.store.get("ips")) + "]" +
+                 ", TLS " + listen + ", управление " + manage + ", данные " + data);
     // Один раз в журнал: как узел отвечает на трафик без ключа. На каждый
     // запрос не пишем, чтобы не засорять журнал.
     mpx::log_cover_config();
@@ -3815,7 +4086,10 @@ int main(int argc, char** argv) {
         std::string pass;
         for (uint8_t b : raw) pass.push_back(alphabet[b % 57]);
         app.store.set_admin_password(pass);
+        // Пароль печатаем только здесь: он одноразовый и нужен, чтобы войти
+        // в только что поставленный узел. В кольцо журнала секрет не пишем.
         std::cerr << "admin password shown once: " << pass << "\n";
+        app.log_warn("Пароль администратора не был задан; сгенерирован новый (показан один раз в консоли службы)");
     }
     std::string key = mpx::trim(mpx::read_file(data + "/management.key"));
     if (key.empty()) {
@@ -3833,7 +4107,7 @@ int main(int argc, char** argv) {
     }, nullptr);
     if (SSL_CTX_use_certificate_chain_file(ctx, (data + "/certs/server.crt").c_str()) != 1 ||
         SSL_CTX_use_PrivateKey_file(ctx, (data + "/certs/server.key").c_str(), SSL_FILETYPE_PEM) != 1) {
-        std::cerr << "cert load failed\n";
+        app.log_critical("Не удалось загрузить сертификат TLS из " + data + "/certs/");
         return 1;
     }
     int lfd = mpx::listen_on(listen);
@@ -3842,7 +4116,10 @@ int main(int argc, char** argv) {
     std::thread([mfd] {
         while (true) {
             int c = accept(mfd, nullptr, nullptr);
-            if (c < 0) continue;
+            if (c < 0) {
+                if (errno != EINTR) mpx::G->add_log("error", std::string("Ошибка accept на порту управления: ") + std::strerror(errno));
+                continue;
+            }
             std::thread(mpx::plain_client, c).detach();
         }
     }).detach();
@@ -3862,22 +4139,27 @@ int main(int argc, char** argv) {
         while (true) {
             std::this_thread::sleep_for(std::chrono::seconds(15));
             auto now = std::chrono::steady_clock::now();
-            std::lock_guard<std::mutex> g(mpx::G->mu);
-            for (auto it = mpx::G->chains.begin(); it != mpx::G->chains.end();) {
-                if (now - it->second.seen > std::chrono::seconds(150)) it = mpx::G->chains.erase(it);
-                else ++it;
+            size_t removed = 0;
+            {
+                std::lock_guard<std::mutex> g(mpx::G->mu);
+                for (auto it = mpx::G->chains.begin(); it != mpx::G->chains.end();) {
+                    if (now - it->second.seen > std::chrono::seconds(150)) {
+                        it = mpx::G->chains.erase(it);
+                        removed++;
+                    } else ++it;
+                }
             }
+            // Штатная уборка: пишем в подробный журнал только если что-то
+            // действительно удалили, иначе каждые 15 секунд был бы шум.
+            if (removed) mpx::G->log_debug("Чистка цепочек: удалено " + std::to_string(removed));
         }
     }).detach();
-    // Первая строка журнала: имя узла и его адреса. Так в journalctl видно,
-    // какой именно сервер пишет, даже если hostname машины ничего не говорит.
-    std::cerr << "myproxy-server " << mpx::trim(app.store.get("display_name", "node"))
-              << " domains [" << mpx::trim(app.store.get("domains")) << "] ips ["
-              << mpx::trim(app.store.get("ips")) << "] utc " << mpx::iso_utc(mpx::now_unix())
-              << " tls " << listen << " manage " << manage << "\n";
     while (true) {
         int c = accept(lfd, nullptr, nullptr);
-        if (c < 0) continue;
+        if (c < 0) {
+            if (errno != EINTR) app.log_error(std::string("Ошибка accept на TLS-порту: ") + std::strerror(errno));
+            continue;
+        }
         std::thread(mpx::tls_client, ctx, c).detach();
     }
 }

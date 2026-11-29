@@ -6368,16 +6368,19 @@ public:
     }
 };
 
+static bool g_tunSkipConfirm = false;  // авто-включение TUN (--tun-on) без диалога
 class Win : public QMainWindow {
 public:
     // Автотест: включить TUN после старта (--tun-on), только если режим доступен.
     void tunAutoEnable() {
-        if (!tunToggle) return;
-        if (!tunToggle->isEnabled()) {
-            QTimer::singleShot(2000, this, [this] { tunAutoEnable(); });
-            return;
-        }
-        onTunToggle(true);
+        g_tunSkipConfirm = true;
+        lazeyka_tun::Status st;
+        bool ok = tunServiceStatus(&st, true);
+        logm(QString("Авто-включение туннеля: статус=%1 установлен=%2 работает=%3 нужен_откат=%4 занято=%5 поток=%6")
+                 .arg(ok ? "ок" : "нет").arg(st.installed ? "да" : "нет")
+                 .arg(st.running ? "да" : "нет").arg(st.dirty ? "да" : "нет")
+                 .arg(tunBusy() ? "да" : "нет").arg(g_tunThread ? "да" : "нет"));
+        startTunFlow();
     }
     Win() {
         setWindowTitle("Лазейка");
@@ -6832,7 +6835,7 @@ public:
         }
         const uint64_t age = now - beatMs;
         if (!tunWatchActive_) {
-            if (age < 10000) return;
+            if (age < 60000) return;  // временно для отладки
             tunWatchActive_ = true;
             tunWatchSince_ = std::chrono::steady_clock::now();
             logm(QString("Туннель: нет движения данных %1 с — выключаю туннель и "
@@ -7007,6 +7010,8 @@ public:
     }
 
     void startTunFlow() {
+        bool autoOk = g_tunSkipConfirm;
+        g_tunSkipConfirm = false;
         // Одна попытка включения одновременно: повторное нажатие/двойной клик
         // не должны поднимать второй поток и второй набор маршрутов.
         if (g_tunThread != nullptr && !g_tunThread->isRunning()) g_tunThread = nullptr;
@@ -7067,7 +7072,7 @@ public:
         if (auto* ok = box.button(QMessageBox::Ok)) ok->setText("Включить");
         if (auto* cancel = box.button(QMessageBox::Cancel)) cancel->setText("Отмена");
         dress(&box);
-        if (box.exec() != QMessageBox::Ok) {
+        if (!autoOk && box.exec() != QMessageBox::Ok) {
             refreshTunUi(true);
             return;
         }
@@ -9075,7 +9080,10 @@ int main(int argc, char** argv) {
     if (connectArg || GSettings.connectOnStart) state.enabled = true;
     Win w;
     w.show();
-    if (tunOn) QTimer::singleShot(20000, &w, [&w] { w.tunAutoEnable(); });
+    if (tunOn) {
+        logm("Авто-включение туннеля запланировано через 20 секунд.");
+        QTimer::singleShot(20000, &w, [&w] { w.tunAutoEnable(); });
+    }
     if (qEnvironmentVariableIsSet("LZ_DNS_PROBE")) tunDnsProbeStart();
     return app.exec();
 }

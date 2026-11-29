@@ -3,9 +3,10 @@
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:layout_marginBottom="10dp"
+    android:layout_marginBottom="12dp"
     app:cardBackgroundColor="@color/surface"
-    app:cardCornerRadius="16dp"
+    app:cardCornerRadius="12dp"
+    app:cardElevation="0dp"
     app:strokeColor="@color/line"
     app:strokeWidth="1dp">
 
@@ -13,7 +14,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:padding="14dp">
+        android:padding="16dp">
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -34,6 +35,7 @@
                 android:id="@+id/state"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
                 android:textColor="@color/ok"
                 android:textSize="12sp"
                 android:textStyle="bold" />
@@ -45,7 +47,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
             android:textColor="@color/muted"
-            android:textSize="12sp" />
+            android:textSize="12.5sp" />
 
         <TextView
             android:id="@+id/meta"
@@ -53,7 +55,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
             android:textColor="@color/muted"
-            android:textSize="12sp" />
+            android:textSize="12.5sp" />
 
         <TextView
             android:id="@+id/traffic"
@@ -61,7 +63,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
             android:textColor="@color/muted"
-            android:textSize="12sp" />
+            android:textSize="12.5sp" />
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -72,21 +74,21 @@
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/toggle_slots"
-                style="@style/Widget.Material3.Button.TextButton"
+                style="@style/Widget.Lazeyka.Button.Small"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="Ключи" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/add_slot"
-                style="@style/Widget.Material3.Button.TextButton"
+                style="@style/Widget.Lazeyka.Button.Small"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="+ ключ" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/delete_client"
-                style="@style/Widget.Material3.Button.TextButton"
+                style="@style/Widget.Lazeyka.Button.Small"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="@string/delete"

@@ -1,4 +1,4 @@
-package ru.lazeyka.admin
+﻿package ru.lazeyka.admin
 
 import android.view.LayoutInflater
 import android.view.View
@@ -6,18 +6,26 @@ import android.view.ViewGroup
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import com.google.android.material.textfield.TextInputEditText
-import com.google.android.material.textfield.TextInputLayout
-import org.json.JSONObject
 import ru.lazeyka.admin.databinding.FragmentServersBinding
 import ru.lazeyka.admin.databinding.ItemServerBinding
 
-/** Список серверов: добавить, изменить, выбрать активный, удалить. */
+/** Строка адаптера серверов: сервер и его данные с узла. */
+data class ServerRow(
+    val server: Server,
+    val dash: Dashboard?,
+    val error: String?,
+    val loading: Boolean = false,
+)
+
+/**
+ * Список серверов: добавить, изменить, выбрать активный, удалить. В карточке —
+ * версия, аптайм, swap, все адреса и домены узла (если сервер их присылает).
+ */
 class ServersFragment : BaseFragment(R.layout.fragment_servers) {
 
     private lateinit var b: FragmentServersBinding
     private val adapter = ServersAdapter()
-    private val status = mutableMapOf<String, String>()
+    private var rows: List<ServerRow> = emptyList()
 
     override fun onReady(view: View) {
         b = FragmentServersBinding.bind(view)
@@ -48,32 +56,23 @@ class ServersFragment : BaseFragment(R.layout.fragment_servers) {
         if (!isAdded || !::b.isInitialized) return
         val servers = Store.servers()
         b.empty.visibility = if (servers.isEmpty()) View.VISIBLE else View.GONE
-        adapter.submit(servers, Store.activeId(), status)
-        if (servers.isEmpty()) return
+        if (servers.isEmpty()) {
+            rows = emptyList()
+            adapter.submit(rows, Store.activeId())
+            return
+        }
+        rows = servers.map { ServerRow(it, null, null, loading = true) }
+        adapter.submit(rows, Store.activeId())
         mapServers(servers, { s ->
             try {
-                val st = Api.settings(s)
-                val ver = st.optString("version")
-                val nodeName = st.optString("display_name")
-                val dom = st.optString("domains")
-                val ip = st.optString("connect_ip")
-                buildString {
-                    append("Версия $ver")
-                    if (nodeName.isNotBlank()) append(" · сервер отвечает как «$nodeName»")
-                    if (dom.isNotBlank()) append("\nДомен сервера: $dom")
-                    if (ip.isNotBlank()) append("\nАдрес для клиентов: $ip")
-                }
+                ServerRow(s, Api.dashboard(s), null)
             } catch (e: Throwable) {
-                if (e is Api.PinRequired) "Нужно подтвердить сертификат"
-                else Ui.errorText(e)
+                ServerRow(s, null, Ui.errorText(e))
             }
         }) { results ->
             if (!isAdded) return@mapServers
-            status.clear()
-            for ((server, r) in results) {
-                status[server.id] = r.getOrNull() ?: "Нет данных"
-            }
-            adapter.submit(Store.servers(), Store.activeId(), status)
+            rows = results.map { (server, r) -> r.getOrNull() ?: ServerRow(server, null, "Нет данных") }
+            adapter.submit(rows, Store.activeId())
         }
     }
 
@@ -91,9 +90,9 @@ class ServersFragment : BaseFragment(R.layout.fragment_servers) {
             existing?.let { it.host + ":" + it.port } ?: "",
         )
         val keyField = Ui.field(ctx, "Ключ доступа к серверу", existing?.apiKey ?: "", password = false)
-        box.addView(nameField.first)
-        box.addView(addrField.first)
-        box.addView(keyField.first)
+        box.addView(nameField.root)
+        box.addView(addrField.root)
+        box.addView(keyField.root)
         if (existing?.pin != null) {
             box.addView(Ui.muted(ctx, "Сертификат запомнен:\n${existing.pin}").apply {
                 setPadding(0, Ui.dp(ctx, 8), 0, 0)
@@ -107,24 +106,24 @@ class ServersFragment : BaseFragment(R.layout.fragment_servers) {
             .create()
         dialog.setOnShowListener {
             dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val name = nameField.second.text?.toString()?.trim().orEmpty()
-                val addrRaw = addrField.second.text?.toString()?.trim().orEmpty()
-                val apiKey = keyField.second.text?.toString()?.trim().orEmpty()
+                val name = nameField.edit.text?.toString()?.trim().orEmpty()
+                val addrRaw = addrField.edit.text?.toString()?.trim().orEmpty()
+                val apiKey = keyField.edit.text?.toString()?.trim().orEmpty()
                 if (addrRaw.isBlank()) {
-                    addrField.first.error = "Укажите адрес"
+                    addrField.error = "Укажите адрес"
                     return@setOnClickListener
                 }
                 if (apiKey.isBlank()) {
-                    keyField.first.error = "Укажите ключ доступа"
+                    keyField.error = "Укажите ключ доступа"
                     return@setOnClickListener
                 }
                 val (host, port) = Server.parseAddress(addrRaw)
                 if (host.isBlank()) {
-                    addrField.first.error = "Проверьте адрес"
+                    addrField.error = "Проверьте адрес"
                     return@setOnClickListener
                 }
-                addrField.first.error = null
-                keyField.first.error = null
+                addrField.error = null
+                keyField.error = null
                 dialog.dismiss()
                 if (existing == null) {
                     val s = Store.addServer(name, host, port, apiKey)
@@ -161,14 +160,12 @@ class ServersAdapter : RecyclerView.Adapter<ServersAdapter.VH>() {
     var onEdit: (Server) -> Unit = {}
     var onDelete: (Server) -> Unit = {}
 
-    private var items: List<Server> = emptyList()
+    private var items: List<ServerRow> = emptyList()
     private var activeId: String? = null
-    private var statuses: Map<String, String> = emptyMap()
 
-    fun submit(items: List<Server>, activeId: String?, statuses: Map<String, String>) {
-        this.items = items
+    fun submit(rows: List<ServerRow>, activeId: String?) {
+        this.items = rows
         this.activeId = activeId
-        this.statuses = statuses
         notifyDataSetChanged()
     }
 
@@ -180,17 +177,23 @@ class ServersAdapter : RecyclerView.Adapter<ServersAdapter.VH>() {
     override fun getItemCount(): Int = items.size
 
     override fun onBindViewHolder(holder: VH, position: Int) {
-        val s = items[position]
+        val row = items[position]
+        val s = row.server
+        val ctx = holder.b.root.context
         with(holder.b) {
             name.text = s.name
             host.text = s.host + ":" + s.port
             active.visibility = if (s.id == activeId) View.VISIBLE else View.GONE
-            status.text = when {
-                s.id == activeId && !statuses.containsKey(s.id) -> "Проверка…"
-                statuses[s.id] != null -> statuses[s.id]
-                s.pin == null -> "Сертификат ещё не подтверждён"
-                else -> "Проверка…"
+            val dash = row.dash
+            val statusText = when {
+                row.loading -> "Проверка…"
+                dash == null -> row.error ?: "Нет данных"
+                else -> ServerDetails.versionLine(dash)
             }
+            status.text = statusText
+            status.setTextColor(Ui.color(ctx, if (dash == null && !row.loading) R.color.bad else R.color.muted))
+            details.removeAllViews()
+            if (dash != null) ServerDetails.fillServerCard(ctx, details, dash)
             activate.setOnClickListener { onPick(s) }
             edit.setOnClickListener { onEdit(s) }
             delete.setOnClickListener { onDelete(s) }
@@ -199,3 +202,4 @@ class ServersAdapter : RecyclerView.Adapter<ServersAdapter.VH>() {
 
     class VH(val b: ItemServerBinding) : RecyclerView.ViewHolder(b.root)
 }
+

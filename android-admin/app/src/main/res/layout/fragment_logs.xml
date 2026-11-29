@@ -1,9 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
+    android:background="@color/bg"
     android:orientation="vertical"
-    android:padding="16dp">
+    android:paddingStart="16dp"
+    android:paddingTop="12dp"
+    android:paddingEnd="16dp">
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -12,11 +16,11 @@
         android:orientation="horizontal">
 
         <com.google.android.material.textfield.TextInputLayout
+            style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:hint="Поиск по журналу"
-            style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense">
+            android:hint="Поиск по журналу">
 
             <com.google.android.material.textfield.TextInputEditText
                 android:id="@+id/search"
@@ -27,7 +31,7 @@
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/refresh"
-            style="@style/Widget.Material3.Button.TonalButton"
+            style="@style/Widget.Lazeyka.Button.Small"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginStart="8dp"
@@ -51,7 +55,7 @@
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/copy"
-            style="@style/Widget.Material3.Button.TextButton"
+            style="@style/Widget.Lazeyka.Button.Small"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:text="Копировать" />
@@ -61,7 +65,8 @@
         android:id="@+id/list"
         android:layout_width="match_parent"
         android:layout_height="0dp"
+        android:layout_marginTop="4dp"
         android:layout_weight="1"
         android:clipToPadding="false"
-        android:paddingTop="6dp" />
+        android:paddingBottom="24dp" />
 </LinearLayout>

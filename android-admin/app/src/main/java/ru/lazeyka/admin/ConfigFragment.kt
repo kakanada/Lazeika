@@ -101,7 +101,7 @@ class ConfigAdapter : RecyclerView.Adapter<ConfigAdapter.VH>() {
     override fun onBindViewHolder(holder: VH, position: Int) {
         val item = items[position]
         val ctx = holder.b.root.context
-        holder.b.title.text = "${item.server.name} · ${item.client}"
+        holder.b.title.text = "${item.server.name} · ${item.slot.title}"
         holder.b.key.text = item.slot.publicId + " · ключ"
         val cb: CheckBox = holder.b.check
         cb.setOnCheckedChangeListener(null)

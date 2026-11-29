@@ -55,9 +55,11 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
         b.sourceUrl.text = "Источник обновлений (общий для всех серверов): ${v.sourceUrl}"
         if (v.updateAvailable) {
             b.available.text = "Есть новая версия ${v.source}"
+            b.available.setTextColor(Ui.color(requireContext(), R.color.warn))
             b.update.visibility = View.VISIBLE
         } else {
             b.available.text = "Новых версий нет — установлена последняя"
+            b.available.setTextColor(Ui.color(requireContext(), R.color.ok))
             b.update.visibility = View.GONE
         }
         b.log.text = if (v.updateLog.isEmpty()) {

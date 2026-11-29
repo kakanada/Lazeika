@@ -66,6 +66,29 @@ object Fmt {
         return SimpleDateFormat("dd.MM HH:mm", Locale.getDefault()).format(Date(unix * 1000))
     }
 
+    /** Аптайм узла: «6 д 4 ч», «4 ч 12 мин», «12 мин». */
+    fun uptime(seconds: Long): String {
+        if (seconds <= 0) return "—"
+        val d = seconds / 86400
+        val h = seconds % 86400 / 3600
+        val m = seconds % 3600 / 60
+        return when {
+            d > 0 -> "$d д $h ч"
+            h > 0 -> "$h ч $m мин"
+            else -> "$m мин"
+        }
+    }
+
+    /** Подпись точки на карте: место, город и страна без повторов. */
+    fun place(place: String, city: String, country: String): String {
+        val parts = ArrayList<String>()
+        fun known(s: String) = parts.any { it.contains(s, ignoreCase = true) }
+        if (place.isNotBlank()) parts.add(place.trim())
+        if (city.isNotBlank() && !known(city.trim())) parts.add(city.trim())
+        if (country.isNotBlank() && !known(country.trim())) parts.add(country.trim())
+        return parts.joinToString(", ")
+    }
+
     fun ago(unix: Long): String {
         if (unix <= 0) return ""
         val s = (System.currentTimeMillis() / 1000 - unix).coerceAtLeast(0)

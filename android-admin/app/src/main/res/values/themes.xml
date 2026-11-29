@@ -1,28 +1,167 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- Тема админки повторяет оформление основного приложения «Лазейка»:
+         тёмный фон, карточки-«панели», оранжевый акцент, скругления 12dp. -->
     <style name="Theme.LazeykaAdmin" parent="Theme.Material3.DayNight.NoActionBar">
         <item name="colorPrimary">@color/brand</item>
         <item name="colorOnPrimary">@color/on_brand</item>
         <item name="colorPrimaryContainer">@color/brand_container</item>
         <item name="colorOnPrimaryContainer">@color/on_brand_container</item>
         <item name="colorSecondary">@color/brand</item>
+        <item name="colorOnSecondary">@color/on_brand</item>
+        <item name="colorSecondaryContainer">@color/surface_var</item>
+        <item name="colorOnSecondaryContainer">@color/text</item>
+        <item name="colorTertiary">@color/brand</item>
         <item name="colorSurface">@color/surface</item>
+        <item name="colorOnSurface">@color/text</item>
+        <item name="colorSurfaceVariant">@color/surface_var</item>
+        <item name="colorOnSurfaceVariant">@color/muted</item>
+        <item name="colorSurfaceContainer">@color/surface</item>
+        <item name="colorSurfaceContainerLow">@color/surface</item>
+        <item name="colorSurfaceContainerHigh">@color/surface</item>
+        <item name="colorSurfaceContainerHighest">@color/surface_var</item>
+        <item name="colorSurfaceContainerLowest">@color/bg</item>
+        <item name="colorOutline">@color/line</item>
+        <item name="colorOutlineVariant">@color/line</item>
+        <item name="colorError">@color/bad</item>
+        <item name="colorOnError">@color/bg</item>
+        <item name="colorControlNormal">@color/muted</item>
+        <item name="colorControlActivated">@color/brand</item>
         <item name="android:colorBackground">@color/bg</item>
         <item name="android:windowBackground">@color/bg</item>
-        <item name="colorOutline">@color/line</item>
         <item name="android:statusBarColor">@color/bg</item>
         <item name="android:navigationBarColor">@color/bg</item>
         <item name="android:windowLightStatusBar">@bool/light_status</item>
+        <item name="android:windowLightNavigationBar">@bool/light_status</item>
+        <item name="android:textColorPrimary">@color/text</item>
+        <item name="android:textColorSecondary">@color/muted</item>
+        <item name="android:textColorHint">@color/muted</item>
+        <item name="materialButtonStyle">@style/Widget.Lazeyka.Button</item>
+        <item name="materialAlertDialogTheme">@style/ThemeOverlay.Lazeyka.Dialog</item>
+        <item name="shapeAppearanceSmallComponent">@style/ShapeAppearance.Lazeyka.Small</item>
+        <item name="shapeAppearanceMediumComponent">@style/ShapeAppearance.Lazeyka.Medium</item>
+        <item name="shapeAppearanceLargeComponent">@style/ShapeAppearance.Lazeyka.Large</item>
+        <item name="toolbarStyle">@style/Widget.Lazeyka.Toolbar</item>
+    </style>
+
+    <style name="ThemeOverlay.Lazeyka.Dialog" parent="ThemeOverlay.Material3.MaterialAlertDialog">
+        <item name="colorSurface">@color/surface</item>
+        <item name="colorSurfaceVariant">@color/surface</item>
+        <item name="colorSurfaceContainerHigh">@color/surface</item>
+        <item name="colorSurfaceContainer">@color/surface</item>
         <item name="android:textColorPrimary">@color/text</item>
         <item name="android:textColorSecondary">@color/muted</item>
     </style>
 
-    <style name="CardTitle" parent="TextAppearance.Material3.TitleMedium">
+    <style name="ShapeAppearance.Lazeyka.Small" parent="ShapeAppearance.Material3.SmallComponent">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSize">12dp</item>
+    </style>
+
+    <style name="ShapeAppearance.Lazeyka.Medium" parent="ShapeAppearance.Material3.MediumComponent">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSize">12dp</item>
+    </style>
+
+    <style name="ShapeAppearance.Lazeyka.Large" parent="ShapeAppearance.Material3.LargeComponent">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSize">12dp</item>
+    </style>
+
+    <style name="Widget.Lazeyka.Button" parent="Widget.Material3.Button">
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textSize">15sp</item>
+        <item name="android:minHeight">46dp</item>
+        <item name="android:minWidth">0dp</item>
+        <item name="android:letterSpacing">0</item>
+        <item name="android:insetTop">4dp</item>
+        <item name="android:insetBottom">4dp</item>
+        <item name="iconPadding">6dp</item>
+    </style>
+
+    <style name="Widget.Lazeyka.Button.Text" parent="Widget.Material3.Button.TextButton">
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textSize">14sp</item>
+        <item name="android:minHeight">44dp</item>
+        <item name="android:minWidth">0dp</item>
+        <item name="android:letterSpacing">0</item>
+        <item name="android:insetTop">2dp</item>
+        <item name="android:insetBottom">2dp</item>
+    </style>
+
+    <style name="Widget.Lazeyka.Button.Tonal" parent="Widget.Material3.Button.TonalButton">
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textSize">14sp</item>
+        <item name="android:minHeight">44dp</item>
+        <item name="android:minWidth">0dp</item>
+        <item name="android:letterSpacing">0</item>
+        <item name="android:insetTop">2dp</item>
+        <item name="android:insetBottom">2dp</item>
+    </style>
+
+    <style name="Widget.Lazeyka.Button.Small" parent="Widget.Lazeyka.Button.Text">
+        <item name="android:textSize">12.5sp</item>
+        <item name="android:minHeight">34dp</item>
+        <item name="android:insetTop">0dp</item>
+        <item name="android:insetBottom">0dp</item>
+        <item name="android:paddingLeft">8dp</item>
+        <item name="android:paddingRight">8dp</item>
+    </style>
+
+    <style name="Widget.Lazeyka.Toolbar" parent="Widget.Material3.Toolbar">
+        <item name="android:background">@color/bg</item>
+        <item name="android:elevation">0dp</item>
+        <item name="titleTextAppearance">@style/TextAppearance.Lazeyka.ToolbarTitle</item>
+        <item name="subtitleTextAppearance">@style/TextAppearance.Lazeyka.ToolbarSubtitle</item>
+        <item name="titleTextColor">@color/text</item>
+        <item name="subtitleTextColor">@color/muted</item>
+        <item name="navigationIconTint">@color/text</item>
+    </style>
+
+    <style name="TextAppearance.Lazeyka.ToolbarTitle" parent="TextAppearance.Material3.TitleLarge">
+        <item name="android:textSize">20sp</item>
+        <item name="android:textStyle">bold</item>
         <item name="android:textColor">@color/text</item>
     </style>
 
-    <style name="Mono" parent="TextAppearance.Material3.BodySmall">
-        <item name="android:fontFamily">monospace</item>
+    <style name="TextAppearance.Lazeyka.ToolbarSubtitle" parent="TextAppearance.Material3.BodyMedium">
+        <item name="android:textSize">13sp</item>
+        <item name="android:textColor">@color/muted</item>
+    </style>
+
+    <style name="TextAppearance.Lazeyka.Section" parent="TextAppearance.Material3.TitleMedium">
+        <item name="android:textSize">15sp</item>
+        <item name="android:textStyle">bold</item>
         <item name="android:textColor">@color/text</item>
+    </style>
+
+    <style name="TextAppearance.Lazeyka.CardTitle" parent="TextAppearance.Material3.TitleMedium">
+        <item name="android:textSize">16sp</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:textColor">@color/text</item>
+    </style>
+
+    <style name="TextAppearance.Lazeyka.Body" parent="TextAppearance.Material3.BodyMedium">
+        <item name="android:textSize">13sp</item>
+        <item name="android:textColor">@color/text</item>
+    </style>
+
+    <style name="TextAppearance.Lazeyka.Muted" parent="TextAppearance.Material3.BodySmall">
+        <item name="android:textSize">12.5sp</item>
+        <item name="android:textColor">@color/muted</item>
+    </style>
+
+    <style name="TextAppearance.Lazeyka.Mono" parent="TextAppearance.Material3.BodySmall">
+        <item name="android:fontFamily">monospace</item>
+        <item name="android:textSize">12sp</item>
+        <item name="android:textColor">@color/muted</item>
+    </style>
+
+    <!-- Текст пунктов меню: выбранный — акцентным цветом. -->
+    <style name="Widget.Lazeyka.NavigationView" parent="Widget.Material3.NavigationView">
+        <item name="itemTextColor">@color/nav_item_text</item>
+        <item name="itemIconTint">@color/nav_item_text</item>
+        <item name="itemShapeFillColor">@color/nav_item_bg</item>
+        <item name="android:background">@color/surface</item>
     </style>
 </resources>

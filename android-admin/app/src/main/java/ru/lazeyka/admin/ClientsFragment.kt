@@ -1,4 +1,4 @@
-package ru.lazeyka.admin
+﻿package ru.lazeyka.admin
 
 import android.graphics.Typeface
 import android.view.Gravity
@@ -8,7 +8,6 @@ import android.view.ViewGroup
 import android.widget.LinearLayout
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
-import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import ru.lazeyka.admin.databinding.FragmentClientsBinding
 import ru.lazeyka.admin.databinding.ItemClientBinding
@@ -33,7 +32,8 @@ class ClientsFragment : BaseFragment(R.layout.fragment_clients) {
         adapter.onDeleteSlot = { c, slot -> askDeleteSlot(c, slot) }
         adapter.onDeleteClient = { c -> askDeleteClient(c) }
         adapter.onCopyKey = { key -> Ui.copy(requireContext(), "Ключ", key) }
-        adapter.onQr = { slot -> Ui.showQr(requireContext(), "Ключ ${slot.publicId}", slot.key) }
+        adapter.onQr = { slot -> Ui.showQr(requireContext(), slot.title, slot.key) }
+        adapter.onRenameSlot = { slot -> askRenameSlot(slot) }
         b.createClient.setOnClickListener { showCreateDialog() }
         b.switchServer.setOnClickListener { pickServer { refresh() } }
     }
@@ -78,7 +78,7 @@ class ClientsFragment : BaseFragment(R.layout.fragment_clients) {
         val pass = Ui.field(ctx, "Пароль клиента")
         val note = Ui.field(ctx, "Заметка (необязательно)")
         val slots = Ui.field(ctx, "Сколько ключей выдать", "1")
-        for (f in listOf(user, pass, note, slots)) box.addView(f.first)
+        for (f in listOf(user, pass, note, slots)) box.addView(f.root)
         val dialog = MaterialAlertDialogBuilder(ctx)
             .setTitle("Новый клиент на «${server.name}»")
             .setView(box)
@@ -87,20 +87,20 @@ class ClientsFragment : BaseFragment(R.layout.fragment_clients) {
             .create()
         dialog.setOnShowListener {
             dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val login = user.second.text?.toString()?.trim().orEmpty()
-                val password = pass.second.text?.toString().orEmpty()
+                val login = user.edit.text?.toString()?.trim().orEmpty()
+                val password = pass.edit.text?.toString().orEmpty()
                 if (login.isBlank()) {
-                    user.first.error = "Укажите логин"
+                    user.error = "Укажите логин"
                     return@setOnClickListener
                 }
                 if (password.length < 4) {
-                    pass.first.error = "Пароль минимум 4 символа"
+                    pass.error = "Пароль минимум 4 символа"
                     return@setOnClickListener
                 }
-                val n = slots.second.text?.toString()?.toIntOrNull() ?: 1
+                val n = slots.edit.text?.toString()?.toIntOrNull() ?: 1
                 dialog.dismiss()
                 load(
-                    { Api.createClient(server, login, password, note.second.text?.toString()?.trim().orEmpty(), n) },
+                    { Api.createClient(server, login, password, note.edit.text?.toString()?.trim().orEmpty(), n) },
                     { keys ->
                         showKeys("Ключи клиента «$login»", keys)
                         refresh()
@@ -135,14 +135,14 @@ class ClientsFragment : BaseFragment(R.layout.fragment_clients) {
         val f = Ui.field(ctx, "Сколько ключей добавить", "1")
         val wrap = LinearLayout(ctx).apply {
             setPadding(Ui.dp(ctx, 20), Ui.dp(ctx, 8), Ui.dp(ctx, 20), 0)
-            addView(f.first)
+            addView(f.root)
         }
         MaterialAlertDialogBuilder(ctx)
             .setTitle("Ещё ключи для «${client.username}»")
             .setView(wrap)
             .setNegativeButton(R.string.cancel, null)
             .setPositiveButton(R.string.add) { _, _ ->
-                val n = f.second.text?.toString()?.toIntOrNull() ?: 1
+                val n = f.edit.text?.toString()?.toIntOrNull() ?: 1
                 load(
                     { Api.addSlots(server, client.id, n) },
                     { keys ->
@@ -178,6 +178,50 @@ class ClientsFragment : BaseFragment(R.layout.fragment_clients) {
             load({ Api.deleteClient(server, client.id); Unit }, { refresh() }, { e -> Ui.error(requireContext(), e) })
         }
     }
+
+    /** Имя подключения и заметка — их видит только админка. */
+    private fun askRenameSlot(slot: Slot) {
+        val server = Store.activeServer() ?: return
+        val ctx = requireContext()
+        val box = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            val p = Ui.dp(ctx, 20)
+            setPadding(p, Ui.dp(ctx, 8), p, 0)
+        }
+        if (slot.label.isNotBlank()) {
+            box.addView(
+                Ui.muted(ctx, "Имя пользователя: «${slot.label}». Его задаёт пользователь, админ его не меняет.")
+                    .apply { setPadding(0, 0, 0, Ui.dp(ctx, 6)) },
+            )
+        }
+        val name = Ui.field(ctx, "Имя для админки", slot.adminLabel)
+        val note = Ui.field(ctx, "Заметка (видна только в админке)", slot.adminNote, multiline = true)
+        box.addView(name.root)
+        box.addView(note.root)
+        val dialog = MaterialAlertDialogBuilder(ctx)
+            .setTitle("Подключение «${slot.title}»")
+            .setView(box)
+            .setNegativeButton(R.string.cancel, null)
+            .setPositiveButton(R.string.save, null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val adminLabel = name.edit.text?.toString()?.trim().orEmpty()
+                val adminNote = note.edit.text?.toString()?.trim().orEmpty()
+                dialog.dismiss()
+                load(
+                    { Api.setSlotLabel(server, slot.publicId, adminLabel, adminNote); Unit },
+                    {
+                        if (!isAdded) return@load
+                        Ui.toast(requireContext(), "Сохранено на сервере")
+                        refresh()
+                    },
+                    { e -> Ui.error(requireContext(), e) },
+                )
+            }
+        }
+        dialog.show()
+    }
 }
 
 class ClientsAdapter : RecyclerView.Adapter<ClientsAdapter.VH>() {
@@ -188,6 +232,7 @@ class ClientsAdapter : RecyclerView.Adapter<ClientsAdapter.VH>() {
     var onDeleteClient: (Client) -> Unit = {}
     var onCopyKey: (String) -> Unit = {}
     var onQr: (Slot) -> Unit = {}
+    var onRenameSlot: (Slot) -> Unit = {}
 
     private var items: List<Client> = emptyList()
 
@@ -221,9 +266,10 @@ class ClientsAdapter : RecyclerView.Adapter<ClientsAdapter.VH>() {
             )
             val metaText = StringBuilder()
             if (c.ip.isNotBlank()) metaText.append("Адрес ").append(c.ip)
-            if (c.place.isNotBlank()) {
+            val place = Fmt.place(c.place, c.city, c.country)
+            if (place.isNotBlank()) {
                 if (metaText.isNotEmpty()) metaText.append(" · ")
-                metaText.append(c.place)
+                metaText.append(place)
             }
             if (c.lastSeen > 0) {
                 if (metaText.isNotEmpty()) metaText.append(" · ")
@@ -251,9 +297,22 @@ class ClientsAdapter : RecyclerView.Adapter<ClientsAdapter.VH>() {
     private fun slotView(ctx: android.content.Context, client: Client, slot: Slot): View {
         val box = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, Ui.dp(ctx, 8), 0, Ui.dp(ctx, 2))
+            setPadding(0, Ui.dp(ctx, 10), 0, Ui.dp(ctx, 6))
         }
-        box.addView(Ui.muted(ctx, "Ключ " + slot.publicId, 11f))
+        box.addView(Ui.text(ctx, slot.title, 14f, R.color.text).apply {
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        if (slot.label.isNotBlank() && slot.label != slot.title) {
+            box.addView(Ui.muted(ctx, "У пользователя: «${slot.label}»", 11.5f))
+        }
+        if (slot.adminNote.isNotBlank()) {
+            box.addView(
+                Ui.text(ctx, "Заметка: ${slot.adminNote}", 12f, R.color.warn).apply {
+                    setPadding(0, Ui.dp(ctx, 2), 0, 0)
+                },
+            )
+        }
+        box.addView(Ui.muted(ctx, "ID ключа: " + slot.publicId, 11f).apply { setPadding(0, Ui.dp(ctx, 2), 0, 0) })
         val key = Ui.text(ctx, slot.key, 11f, R.color.text, mono = true)
         key.typeface = Typeface.MONOSPACE
         key.setTextIsSelectable(true)
@@ -263,35 +322,15 @@ class ClientsAdapter : RecyclerView.Adapter<ClientsAdapter.VH>() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
         }
-        val copy = MaterialButton(ctx, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
-            text = "Копировать"
-            textSize = 11f
-            minHeight = 0
-            minimumHeight = 0
-            setPadding(0, 0, 0, 0)
-            setOnClickListener { onCopyKey(slot.key) }
-        }
-        val qr = MaterialButton(ctx, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
-            text = "QR"
-            textSize = 11f
-            minHeight = 0
-            minimumHeight = 0
-            setOnClickListener { onQr(slot) }
-        }
-        val del = MaterialButton(ctx, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
-            text = "Удалить"
-            textSize = 11f
-            minHeight = 0
-            minimumHeight = 0
-            setTextColor(Ui.color(ctx, R.color.bad))
-            setOnClickListener { onDeleteSlot(client, slot) }
-        }
-        row.addView(copy)
-        row.addView(qr)
-        row.addView(del)
+        row.addView(Ui.smallButton(ctx, "Копировать").apply { setOnClickListener { onCopyKey(slot.key) } })
+        row.addView(Ui.smallButton(ctx, "QR").apply { setOnClickListener { onQr(slot) } })
+        row.addView(Ui.smallButton(ctx, "Имя и заметка").apply { setOnClickListener { onRenameSlot(slot) } })
+        row.addView(Ui.smallButton(ctx, "Удалить", R.color.bad).apply { setOnClickListener { onDeleteSlot(client, slot) } })
         box.addView(row)
         return box
     }
 
     class VH(val b: ItemClientBinding) : RecyclerView.ViewHolder(b.root)
 }
+
+

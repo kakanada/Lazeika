@@ -3,7 +3,9 @@
     xmlns:app="http://schemas.android.com/apk/res-auto">
     <item
         android:id="@+id/action_switch_server"
-        android:title="Сервер"
+        android:icon="@drawable/ic_switch_server"
+        android:title="Сменить сервер"
+        app:iconTint="@color/text"
         app:showAsAction="ifRoom" />
     <item
         android:id="@+id/action_theme"

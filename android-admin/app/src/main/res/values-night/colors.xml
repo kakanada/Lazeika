@@ -1,19 +1,21 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="brand">#F0B97C</color>
-    <color name="on_brand">#4A2800</color>
-    <color name="brand_container">#6A3E12</color>
-    <color name="on_brand_container">#FFDDB8</color>
-    <color name="bg">#141009</color>
-    <color name="surface">#1E1810</color>
-    <color name="surface_var">#2A2117</color>
-    <color name="line">#3D3226</color>
-    <color name="text">#F3E7D8</color>
-    <color name="muted">#C0AE9A</color>
-    <color name="ok">#8BC98F</color>
-    <color name="warn">#F0B97C</color>
-    <color name="bad">#FFB4AB</color>
-    <color name="map_water">#1B2430</color>
-    <color name="map_land">#2B2318</color>
-    <color name="map_stroke">#4A3D2C</color>
+    <!-- Палитра основного приложения «Лазейка» (тёмная тема). -->
+    <color name="brand">#E0A15A</color>
+    <color name="on_brand">#24180D</color>
+    <color name="brand_container">#2A3345</color>
+    <color name="on_brand_container">#E8EDF5</color>
+    <color name="bg">#12151C</color>
+    <color name="surface">#1C2230</color>
+    <color name="surface_var">#2A3345</color>
+    <color name="field">#10141C</color>
+    <color name="line">#2C3648</color>
+    <color name="text">#E8EDF5</color>
+    <color name="muted">#A9B4C4</color>
+    <color name="ok">#9DDEB6</color>
+    <color name="warn">#E0A15A</color>
+    <color name="bad">#F0B4B0</color>
+    <color name="map_water">#101720</color>
+    <color name="map_land">#283342</color>
+    <color name="map_stroke">#2C3648</color>
 </resources>

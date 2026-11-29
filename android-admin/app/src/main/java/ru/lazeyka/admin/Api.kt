@@ -101,6 +101,19 @@ object Api {
         call(server, "POST", "/admin/api/clients/delete", JSONObject().put("id", id).toString())
     }
 
+    /**
+     * Переименование подключения админом и админская заметка (сервер 0.5.6+).
+     * Меняются только admin_label/admin_note; label пользователя не трогаем.
+     * null — поле не отправляется, пустая строка — снимает подпись.
+     */
+    fun setSlotLabel(server: Server, publicId: String, adminLabel: String, adminNote: String) {
+        val body = JSONObject()
+            .put("public_id", publicId)
+            .put("admin_label", adminLabel)
+            .put("admin_note", adminNote)
+        call(server, "POST", "/admin/api/clients/label", body.toString())
+    }
+
     private fun keysOf(o: JSONObject): List<String> {
         val out = ArrayList<String>()
         val arr = o.optJSONArray("keys") ?: JSONArray()

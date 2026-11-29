@@ -53,6 +53,12 @@ data class Server(
     }
 }
 
+/**
+ * Активная цепочка (подключение). Начиная с сервера 0.5.6 сюда приходят
+ * label (имя от пользователя), admin_label/admin_note (только админ) и гео
+ * по последнему IP клиента. На старых узлах этих полей нет — тогда остаются
+ * прежние id/slot/profile.
+ */
 data class Chain(
     val id: String,
     val exit: Boolean,
@@ -64,7 +70,30 @@ data class Chain(
     val downBytes: Long,
     val upBps: Long,
     val downBps: Long,
+    val label: String = "",
+    val adminLabel: String = "",
+    val adminNote: String = "",
+    val name: String = "",
+    val client: String = "",
+    val ip: String = "",
+    val lat: Double? = null,
+    val lon: Double? = null,
+    val place: String = "",
+    val country: String = "",
+    val city: String = "",
 ) {
+    /** Имя в админке: принудительное, затем имя пользователя, затем запасное. */
+    val title: String
+        get() = adminLabel.ifBlank {
+            label.ifBlank {
+                name.ifBlank {
+                    if (slot.isNotBlank()) "Подключение" else "Цепочка ${id.take(8)}"
+                }
+            }
+        }
+
+    val hasGeo: Boolean get() = lat != null && lon != null
+
     companion object {
         fun fromJson(o: JSONObject) = Chain(
             id = o.optString("id"),
@@ -77,6 +106,17 @@ data class Chain(
             downBytes = o.optLong("down_bytes"),
             upBps = o.optLong("up_bps"),
             downBps = o.optLong("down_bps"),
+            label = o.optString("label"),
+            adminLabel = o.optString("admin_label"),
+            adminNote = o.optString("admin_note"),
+            name = o.optString("name"),
+            client = o.optString("client"),
+            ip = o.optString("ip"),
+            lat = if (o.has("lat") && !o.isNull("lat")) o.optDouble("lat") else null,
+            lon = if (o.has("lon") && !o.isNull("lon")) o.optDouble("lon") else null,
+            place = o.optString("place"),
+            country = o.optString("country"),
+            city = o.optString("city"),
         )
     }
 }
@@ -100,6 +140,19 @@ data class Dashboard(
     val upBps: Long,
     val downBps: Long,
     val series: List<LongArray>,
+    // Появились на сервере 0.5.6; на старых узлах отсутствуют.
+    val swapTotalKb: Long = 0,
+    val swapUsedKb: Long = 0,
+    val uptimeSeconds: Long = 0,
+    val os: String = "",
+    val cpuCores: Int = 0,
+    val loadAvg: String = "",
+    val domainsList: List<String> = emptyList(),
+    val ipsList: List<String> = emptyList(),
+    val connectIp: String = "",
+    // Сервер прислал расширенные поля (0.5.6+). Для старых узлов false:
+    // строки swap/аптайм/система не показываем, даже если есть ips/domains.
+    val hasExtended: Boolean = false,
 ) {
     companion object {
         fun fromJson(o: JSONObject): Dashboard {
@@ -112,12 +165,16 @@ data class Dashboard(
                 val pair = sa.optJSONArray(i) ?: continue
                 series.add(longArrayOf(pair.optLong(0), pair.optLong(1)))
             }
+            val ips = o.optString("ips")
+            val domains = o.optString("domains")
+            val ipsList = stringsOf(o, "ips_list").ifEmpty { splitList(ips) }
+            val domainsList = stringsOf(o, "domains_list").ifEmpty { splitList(domains) }
             return Dashboard(
                 serverId = o.optString("server_id"),
                 displayName = o.optString("display_name"),
                 version = o.optString("version"),
-                domains = o.optString("domains"),
-                ips = o.optString("ips"),
+                domains = domains,
+                ips = ips,
                 publicPort = o.optString("public_port"),
                 cpu = o.optDouble("cpu", 0.0),
                 memTotalKb = o.optLong("mem_total_kb"),
@@ -131,14 +188,73 @@ data class Dashboard(
                 upBps = o.optLong("up_bps"),
                 downBps = o.optLong("down_bps"),
                 series = series,
+                swapTotalKb = o.optLong("swap_total_kb"),
+                swapUsedKb = o.optLong("swap_used_kb"),
+                uptimeSeconds = o.optLong("uptime_seconds"),
+                os = o.optString("os"),
+                cpuCores = o.optInt("cpu_cores"),
+                loadAvg = loadAvgOf(o),
+                domainsList = domainsList,
+                ipsList = ipsList,
+                connectIp = o.optString("connect_ip"),
+                hasExtended = o.has("uptime_seconds") || o.has("swap_total_kb") ||
+                    o.has("swap_used_kb") || o.has("os") || o.has("cpu_cores") ||
+                    o.has("load_avg") || o.has("ips_list") || o.has("domains_list"),
             )
+        }
+
+        private fun stringsOf(o: JSONObject, key: String): List<String> {
+            val out = ArrayList<String>()
+            val arr = o.optJSONArray(key) ?: return out
+            for (i in 0 until arr.length()) {
+                val v = arr.optString(i).trim()
+                if (v.isNotEmpty()) out.add(v)
+            }
+            return out
+        }
+
+        private fun splitList(raw: String): List<String> =
+            raw.split(',', ' ', ';').map { it.trim() }.filter { it.isNotEmpty() }
+
+        /** load_avg с узла: либо массив [1, 5, 15], либо строка через пробел. */
+        private fun loadAvgOf(o: JSONObject): String {
+            val arr = o.optJSONArray("load_avg")
+            if (arr != null) {
+                val parts = ArrayList<String>()
+                for (i in 0 until arr.length()) parts.add(String.format(java.util.Locale.US, "%.2f", arr.optDouble(i)))
+                return parts.joinToString(" ")
+            }
+            return o.optString("load_avg").trim()
         }
     }
 }
 
-data class Slot(val publicId: String, val key: String) {
+/** Слот: ключ, имя подключения от пользователя и админские пометки (0.5.6+). */
+data class Slot(
+    val publicId: String,
+    val key: String,
+    val label: String = "",
+    val adminLabel: String = "",
+    val adminNote: String = "",
+    val name: String = "",
+) {
+    /** Имя в админке: принудительное, затем имя пользователя, затем ключ. */
+    val title: String
+        get() = adminLabel.ifBlank {
+            label.ifBlank {
+                name.ifBlank { "Ключ" }
+            }
+        }
+
     companion object {
-        fun fromJson(o: JSONObject) = Slot(o.optString("public_id"), o.optString("key"))
+        fun fromJson(o: JSONObject) = Slot(
+            publicId = o.optString("public_id"),
+            key = o.optString("key"),
+            label = o.optString("label"),
+            adminLabel = o.optString("admin_label"),
+            adminNote = o.optString("admin_note"),
+            name = o.optString("name"),
+        )
     }
 }
 
@@ -157,6 +273,8 @@ data class Client(
     val lon: Double?,
     val place: String,
     val slots: List<Slot>,
+    val country: String = "",
+    val city: String = "",
 ) {
     companion object {
         fun fromJson(o: JSONObject): Client {
@@ -174,10 +292,12 @@ data class Client(
                 downBytes = o.optLong("down_bytes"),
                 upBps = o.optLong("up_bps"),
                 downBps = o.optLong("down_bps"),
-                lat = if (o.has("lat")) o.optDouble("lat") else null,
-                lon = if (o.has("lon")) o.optDouble("lon") else null,
+                lat = if (o.has("lat") && !o.isNull("lat")) o.optDouble("lat") else null,
+                lon = if (o.has("lon") && !o.isNull("lon")) o.optDouble("lon") else null,
                 place = o.optString("place"),
                 slots = slots,
+                country = o.optString("country"),
+                city = o.optString("city"),
             )
         }
     }

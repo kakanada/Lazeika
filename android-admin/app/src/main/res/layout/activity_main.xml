@@ -3,7 +3,8 @@
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:id="@+id/drawer"
     android:layout_width="match_parent"
-    android:layout_height="match_parent">
+    android:layout_height="match_parent"
+    android:background="@color/bg">
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -12,11 +13,11 @@
 
         <com.google.android.material.appbar.MaterialToolbar
             android:id="@+id/toolbar"
+            style="@style/Widget.Lazeyka.Toolbar"
             android:layout_width="match_parent"
             android:layout_height="?attr/actionBarSize"
-            android:background="@color/surface"
             app:navigationIcon="@drawable/ic_menu"
-            app:navigationIconTint="@color/text"
+            app:subtitleTextColor="@color/muted"
             app:title="@string/app_name"
             app:titleTextColor="@color/text" />
 
@@ -29,11 +30,11 @@
 
     <com.google.android.material.navigation.NavigationView
         android:id="@+id/nav"
-        android:layout_width="wrap_content"
+        style="@style/Widget.Lazeyka.NavigationView"
+        android:layout_width="280dp"
         android:layout_height="match_parent"
         android:layout_gravity="start"
         android:fitsSystemWindows="true"
-        app:itemTextColor="@color/text"
-        app:menu="@menu/drawer"
-        app:headerLayout="@layout/nav_header" />
+        app:headerLayout="@layout/nav_header"
+        app:menu="@menu/drawer" />
 </androidx.drawerlayout.widget.DrawerLayout>

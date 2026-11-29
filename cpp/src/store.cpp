@@ -19,7 +19,17 @@ bool Store::open(const std::string& path) {
         " pass_hash TEXT NOT NULL, pass_salt TEXT NOT NULL, note TEXT, created INTEGER NOT NULL);"
         "CREATE TABLE IF NOT EXISTS slots (id INTEGER PRIMARY KEY AUTOINCREMENT, client_id INTEGER NOT NULL,"
         " public_id TEXT UNIQUE NOT NULL, secret BLOB NOT NULL, created INTEGER NOT NULL);";
-    return sqlite3_exec(db_, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
+    if (sqlite3_exec(db_, sql, nullptr, nullptr, nullptr) != SQLITE_OK) return false;
+    // Старые базы создавались без имён подключений. Добавляем колонки на
+    // месте: данные не теряются, слоты продолжают работать. Если колонка уже
+    // есть, ALTER вернёт ошибку — её намеренно не проверяем.
+    const char* alters[] = {
+        "ALTER TABLE slots ADD COLUMN name_user TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE slots ADD COLUMN name_admin_override TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE slots ADD COLUMN admin_note TEXT NOT NULL DEFAULT ''",
+    };
+    for (const char* alter : alters) sqlite3_exec(db_, alter, nullptr, nullptr, nullptr);
+    return true;
 }
 
 std::string Store::get(const std::string& k, const std::string& def) const {
@@ -117,7 +127,7 @@ std::vector<ClientRow> Store::clients() const {
 std::vector<SlotRow> Store::slots_for(int64_t client_id) const {
     std::vector<SlotRow> out;
     sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(db_, "SELECT id,client_id,public_id,secret FROM slots WHERE client_id=?", -1, &st, nullptr);
+    sqlite3_prepare_v2(db_, "SELECT id,client_id,public_id,secret,name_user,name_admin_override,admin_note FROM slots WHERE client_id=?", -1, &st, nullptr);
     sqlite3_bind_int64(st, 1, client_id);
     while (sqlite3_step(st) == SQLITE_ROW) {
         SlotRow s;
@@ -127,6 +137,9 @@ std::vector<SlotRow> Store::slots_for(int64_t client_id) const {
         const void* blob = sqlite3_column_blob(st, 3);
         int n = sqlite3_column_bytes(st, 3);
         if (blob && n > 0) s.secret.assign((const uint8_t*)blob, (const uint8_t*)blob + n);
+        if (sqlite3_column_text(st, 4)) s.name_user = (const char*)sqlite3_column_text(st, 4);
+        if (sqlite3_column_text(st, 5)) s.name_admin_override = (const char*)sqlite3_column_text(st, 5);
+        if (sqlite3_column_text(st, 6)) s.admin_note = (const char*)sqlite3_column_text(st, 6);
         out.push_back(std::move(s));
     }
     sqlite3_finalize(st);
@@ -135,7 +148,7 @@ std::vector<SlotRow> Store::slots_for(int64_t client_id) const {
 
 SlotRow Store::slot_by_public(const std::string& pub) const {
     sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(db_, "SELECT id,client_id,public_id,secret FROM slots WHERE public_id=?", -1, &st, nullptr);
+    sqlite3_prepare_v2(db_, "SELECT id,client_id,public_id,secret,name_user,name_admin_override,admin_note FROM slots WHERE public_id=?", -1, &st, nullptr);
     sqlite3_bind_text(st, 1, pub.c_str(), -1, SQLITE_TRANSIENT);
     SlotRow s;
     if (sqlite3_step(st) == SQLITE_ROW) {
@@ -145,6 +158,9 @@ SlotRow Store::slot_by_public(const std::string& pub) const {
         const void* blob = sqlite3_column_blob(st, 3);
         int n = sqlite3_column_bytes(st, 3);
         if (blob && n > 0) s.secret.assign((const uint8_t*)blob, (const uint8_t*)blob + n);
+        if (sqlite3_column_text(st, 4)) s.name_user = (const char*)sqlite3_column_text(st, 4);
+        if (sqlite3_column_text(st, 5)) s.name_admin_override = (const char*)sqlite3_column_text(st, 5);
+        if (sqlite3_column_text(st, 6)) s.admin_note = (const char*)sqlite3_column_text(st, 6);
     }
     sqlite3_finalize(st);
     return s;
@@ -211,6 +227,55 @@ std::vector<SlotRow> Store::add_slots(int64_t client_id, int n) {
         out.push_back(std::move(s));
     }
     return out;
+}
+
+bool Store::set_slot_user_name(const std::string& public_id, const std::string& name) {
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db_, "UPDATE slots SET name_user=? WHERE public_id=?", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, public_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    int n = sqlite3_changes(db_);
+    sqlite3_finalize(st);
+    return n > 0;
+}
+
+bool Store::set_slot_admin(const std::string& public_id, const std::string* admin_name, const std::string* admin_note) {
+    if (!admin_name && !admin_note) return false;
+    std::string sql = "UPDATE slots SET ";
+    if (admin_name) sql += "name_admin_override=?";
+    if (admin_name && admin_note) sql += ",";
+    if (admin_note) sql += "admin_note=?";
+    sql += " WHERE public_id=?";
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db_, sql.c_str(), -1, &st, nullptr);
+    int idx = 1;
+    if (admin_name) sqlite3_bind_text(st, idx++, admin_name->c_str(), -1, SQLITE_TRANSIENT);
+    if (admin_note) sqlite3_bind_text(st, idx++, admin_note->c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, idx, public_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    int n = sqlite3_changes(db_);
+    sqlite3_finalize(st);
+    return n > 0;
+}
+
+bool Store::set_client_slots_admin(int64_t client_id, const std::string* admin_name, const std::string* admin_note) {
+    if (!admin_name && !admin_note) return false;
+    std::string sql = "UPDATE slots SET ";
+    if (admin_name) sql += "name_admin_override=?";
+    if (admin_name && admin_note) sql += ",";
+    if (admin_note) sql += "admin_note=?";
+    sql += " WHERE client_id=?";
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db_, sql.c_str(), -1, &st, nullptr);
+    int idx = 1;
+    if (admin_name) sqlite3_bind_text(st, idx++, admin_name->c_str(), -1, SQLITE_TRANSIENT);
+    if (admin_note) sqlite3_bind_text(st, idx++, admin_note->c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, idx, client_id);
+    sqlite3_step(st);
+    int n = sqlite3_changes(db_);
+    sqlite3_finalize(st);
+    return n > 0;
 }
 
 }  // namespace mpx

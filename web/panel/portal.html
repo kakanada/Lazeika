@@ -6,119 +6,662 @@
   <title>Лазейка — доступ</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231a140c'/%3E%3Ccircle cx='8' cy='16' r='3' fill='%23e0a15a'/%3E%3Ccircle cx='16' cy='9' r='3' fill='%23e0a15a'/%3E%3Ccircle cx='24' cy='16' r='3' fill='%23f4efe6'/%3E%3Cpath d='M11 14.2 13.4 11.2M18.6 11.2 21 14.2' stroke='%23e0a15a' stroke-width='1.7' fill='none' stroke-linecap='round'/%3E%3C/svg%3E"/>
   <style>
-    :root { --bg:#0e1116; --panel:#171c24; --line:#2c3542; --text:#e7edf4; --muted:#93a0ae; --acc:#d6a15a; --acc-ink:#1a140c; --field:#10151c; }
-    html[data-theme="light"] { --bg:#f3efe6; --panel:#fffdf8; --line:#e4d8c4; --text:#241f18; --muted:#5e574c; --acc:#9a6230; --acc-ink:#fffaf3; --field:#ffffff; }
+    :root {
+      --bg:#0e1116; --panel:#171c24; --line:#2c3542; --text:#e7edf4; --muted:#93a0ae;
+      --acc:#d6a15a; --acc-ink:#1a140c; --field:#10151c; --ok:#7dcea0; --bad:#e06c6c;
+      --warn:#d9b267; --pill:#243041; --on:#243041;
+    }
+    html[data-theme="light"] {
+      --bg:#f3efe6; --panel:#fffdf8; --line:#e4d8c4; --text:#241f18; --muted:#5e574c;
+      --acc:#9a6230; --acc-ink:#fffaf3; --field:#ffffff; --ok:#1d6b3a; --bad:#9d2c2c;
+      --warn:#8a5a12; --pill:#f3e6d4; --on:#f0e2cc;
+    }
     * { box-sizing:border-box; }
-    body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 "Segoe UI", sans-serif; }
-    main { max-width:760px; margin:48px auto; padding:0 16px 48px; }
-    .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:18px; margin:0 0 16px; }
-    input { width:100%; background:var(--field); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; margin:6px 0; }
-    button { background:var(--acc); color:var(--acc-ink); border:0; border-radius:8px; padding:8px 14px; cursor:pointer; }
+    html, body { min-height:100%; }
+    body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 "Segoe UI", sans-serif; }
+    button, input, textarea { font:inherit; color:inherit; }
+    button { background:var(--acc); color:var(--acc-ink); border:0; border-radius:8px; padding:9px 15px; cursor:pointer; transition:filter .15s ease, transform .05s ease; }
+    button:hover { filter:brightness(1.08); }
+    button:active { transform:translateY(1px); }
+    button:disabled { opacity:.55; cursor:progress; transform:none; filter:none; }
     button.ghost { background:transparent; color:var(--text); border:1px solid var(--line); }
-    pre { white-space:pre-wrap; background:var(--field); color:var(--text); padding:12px; border-radius:8px; font-size:12px; margin:0; }
-    .top { display:flex; justify-content:space-between; align-items:center; gap:12px; }
+    button.ghost:hover { background:var(--on); }
+    input { width:100%; background:var(--field); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:9px 11px; }
+    input:focus { outline:2px solid rgba(214,161,90,.35); outline-offset:1px; }
+    label { display:block; color:var(--muted); font-size:12px; margin:0 0 4px; }
+    main { max-width:820px; margin:0 auto; padding:22px 16px 56px; }
+    .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:18px; margin:0 0 16px; }
+    .top { display:flex; justify-content:space-between; align-items:center; gap:14px; max-width:820px; margin:0 auto; padding:18px 16px 4px; }
+    .brand { display:flex; align-items:center; gap:10px; min-width:0; }
+    .brand svg { width:34px; height:34px; flex:0 0 auto; }
+    .brand h1 { margin:0; font-size:22px; font-weight:600; line-height:1.2; }
+    .brand .sub { color:var(--muted); font-size:12px; }
+    .top button { flex:0 0 auto; }
     .muted { color:var(--muted); }
-    .err { color:#e06c6c; }
-    .issue { display:grid; grid-template-columns: minmax(0, 1fr) 148px; gap:14px; align-items:start; margin-top:12px; }
-    .issue > * { min-width: 0; }
-    .qr-box { width:148px; max-width:100%; text-align:center; justify-self:end; }
-    img.qr { background:#fff; padding:8px; border-radius:8px; width:132px; height:132px; max-width:100%; object-fit:contain; display:block; margin:0 auto 6px; }
-    pre { overflow-wrap:anywhere; }
-    .actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
-    @media (max-width:640px) { .issue { grid-template-columns: 1fr; } }
-    h1 { font-weight:600; }
+    .small { font-size:13px; }
+    .err { color:var(--bad); min-height:1.4em; margin:10px 0 0; font-size:14px; }
+    h2 { margin:0 0 4px; font-size:18px; }
+    h3 { margin:0; font-size:16px; }
+    .login { max-width:420px; margin:6vh auto 0; }
+    .login .actions { margin-top:14px; }
+    .login button { width:100%; }
+    .hint { font-size:13px; line-height:1.5; margin:8px 0 0; }
+
+    /* ── шапка кабинета ── */
+    .hello { display:flex; justify-content:space-between; align-items:flex-start; gap:16px; flex-wrap:wrap; }
+    .node-name { font-size:18px; font-weight:600; line-height:1.3; }
+    .node-meta { font-size:13px; margin:2px 0 0; overflow-wrap:anywhere; }
+    .hello-actions { display:flex; gap:8px; flex-wrap:wrap; }
+
+    /* ── карточка подключения ── */
+    .slot-head { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap; margin:0 0 4px; }
+    .slot-title { display:flex; align-items:center; gap:10px; flex-wrap:wrap; min-width:0; }
+    .slot-name { margin:0; font-size:17px; overflow-wrap:anywhere; }
+    .pill { display:inline-block; padding:2px 9px; border-radius:99px; background:var(--pill); font-size:12px; white-space:nowrap; }
+    .pill.ok { background:rgba(125,206,160,.16); color:var(--ok); }
+    .pill.wait { background:rgba(217,178,103,.16); color:var(--warn); }
+    .pill.bad { background:rgba(224,108,108,.15); color:var(--bad); }
+    .slot-stats { font-size:13px; text-align:right; white-space:nowrap; }
+    .slot-stats .sep { color:var(--line); margin:0 6px; }
+    .rename { display:flex; gap:10px; align-items:flex-end; flex-wrap:wrap; margin:12px 0 0; padding:12px 0 0; border-top:1px dashed var(--line); }
+    .rename .field { flex:1 1 240px; min-width:0; }
+    .rename button { flex:0 0 auto; }
+    .rename .hint { flex:1 1 100%; margin:0; }
+
+    /* ── ключ и QR ── */
+    .issue { display:grid; grid-template-columns:minmax(0, 1fr) 156px; gap:16px; align-items:start; margin:14px 0 0; }
+    .issue > * { min-width:0; }
+    .key-label { display:flex; justify-content:space-between; align-items:baseline; gap:10px; margin:0 0 6px; }
+    pre { margin:0; white-space:pre-wrap; overflow-wrap:anywhere; background:var(--field); color:var(--text); padding:12px; border-radius:8px; font:12px/1.45 Consolas, "Cascadia Mono", monospace; }
+    .actions { display:flex; gap:8px; flex-wrap:wrap; margin:10px 0 0; }
+    .qr-box { width:156px; max-width:100%; text-align:center; justify-self:end; }
+    .qr-box img { display:block; width:140px; height:140px; max-width:100%; margin:0 auto 6px; background:#fff; padding:8px; border-radius:10px; object-fit:contain; }
+    .qr-box .caption { font-size:12px; line-height:1.35; }
+    .slot-offline { font-size:13px; margin:8px 0 0; }
+
+    /* ── подсказки ── */
+    .help ol { margin:8px 0 0; padding-left:22px; }
+    .help li { margin:0 0 6px; }
+    .help li:last-child { margin:0; }
+
+    /* ── тост ── */
+    #toasts { position:fixed; right:16px; bottom:16px; display:flex; flex-direction:column; gap:8px; z-index:1000; max-width:min(380px, calc(100vw - 32px)); pointer-events:none; }
+    .toast { pointer-events:auto; background:var(--panel); border:1px solid var(--line); border-left:3px solid var(--acc); border-radius:10px; padding:10px 14px; font-size:14px; box-shadow:0 10px 28px rgba(0,0,0,.28); opacity:0; transform:translateY(10px); transition:opacity .18s ease, transform .18s ease; }
+    .toast.show { opacity:1; transform:none; }
+    .toast.ok { border-left-color:var(--ok); }
+    .toast.bad { border-left-color:var(--bad); }
+
+    @media (prefers-reduced-motion: reduce) {
+      * { animation-duration:.001s !important; transition-duration:.001s !important; }
+    }
+    @media (max-width: 680px) {
+      main { padding:16px 12px 44px; }
+      .top { padding:14px 12px 2px; }
+      .brand h1 { font-size:19px; }
+      .card { padding:15px; }
+      .issue { grid-template-columns:1fr; }
+      .qr-box { justify-self:start; width:auto; display:flex; align-items:center; gap:12px; text-align:left; }
+      .qr-box img { margin:0; flex:0 0 auto; width:120px; height:120px; }
+      .slot-stats { text-align:left; white-space:normal; }
+      .rename { display:block; }
+      .rename .field { margin:0 0 10px; }
+      .rename button { width:100%; }
+    }
   </style>
 </head>
 <body>
-<main>
-  <div class="top"><h1>Лазейка</h1><button class="ghost" id="theme" type="button" onclick="toggleTheme()">Светлая тема</button></div>
-  <p class="muted">Ключи слотов для приложения на компьютере и телефоне. Один ключ может работать сразу на двух устройствах: например, на телефоне и на ПК.</p>
-  <div id="login" class="card">
-    <input id="user" placeholder="логин" autocomplete="username"/>
-    <input id="pass" type="password" placeholder="пароль" autocomplete="current-password"/>
-    <button onclick="doLogin()">Открыть</button>
-    <p id="err" class="err"></p>
-  </div>
-  <div id="app" hidden>
-    <div class="card">
-      <div id="who"></div>
-      <p><button onclick="downloadCfg()">Скачать конфиг для приложения</button></p>
-    </div>
-    <div id="slots"></div>
-  </div>
-</main>
-<script>
-async function api(path, opt) {
-  const r = await fetch(path, Object.assign({credentials:"include"}, opt||{}));
-  if (!r.ok) throw new Error(await r.text());
-  return r.json();
-}
-async function doLogin() {
-  try {
-    const data = await api("/portal/api/login", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({username:user.value, password:pass.value})});
-    show(data);
-  } catch (e) { err.textContent = e.message || "Неверный логин или пароль"; }
-}
-async function boot() {
-  try { show(await api("/portal/api/session")); } catch (e) {}
-}
-boot();
-let shownSig = "";
-function show(data) {
-  document.getElementById("login").hidden = true;
-  document.getElementById("app").hidden = false;
-  const sig = (data.server_id||"") + "|" + (data.slots||[]).map(s => s.public_id).join(",");
-  if (sig === shownSig) return;
-  shownSig = sig;
-  const domains = (data.domains||[]).join(", ");
-  who.innerHTML = `<b>${esc(data.display_name||"узел")}</b><div class="muted">server ${esc(data.server_id||"")} · ${esc(domains)} · порт ${esc(data.public_port||"")}</div>`;
-  window.__keys = {};
-  (data.slots||[]).forEach(sl => { window.__keys[sl.public_id] = sl.key || ""; });
-  slots.innerHTML = (data.slots||[]).map(sl => `<div class="card">
-    <b>${esc(data.display_name||"узел")}</b>
-    <div class="muted">${esc(domains)} · порт ${esc(data.public_port||"")} · ${esc(sl.public_id)}</div>
-    <div class="issue">
-      <pre>${esc(sl.key)}</pre>
-      <div class="qr-box">
-        <img class="qr" alt="QR конфигурации" src="/portal/api/qr?slot=${encodeURIComponent(sl.public_id)}"/>
-        <div class="muted">QR для телефона</div>
+  <div id="toasts" aria-live="polite"></div>
+
+  <header class="top">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#1a140c"/><circle cx="8" cy="16" r="3" fill="#e0a15a"/><circle cx="16" cy="9" r="3" fill="#e0a15a"/><circle cx="24" cy="16" r="3" fill="#f4efe6"/><path d="M11 14.2 13.4 11.2M18.6 11.2 21 14.2" stroke="#e0a15a" stroke-width="1.7" fill="none" stroke-linecap="round"/></svg>
+      <div>
+        <h1>Лазейка</h1>
+        <div class="sub">ваш кабинет</div>
       </div>
     </div>
-    <div class="actions">
-      <button class="ghost" type="button" onclick="copyText('${esc(sl.public_id)}')">Копировать</button>
-      <button class="ghost" type="button" onclick="downloadText('${esc(sl.public_id)}')">Скачать файл</button>
+    <button class="ghost" id="theme" type="button" onclick="toggleTheme()">Светлая тема</button>
+  </header>
+
+  <main>
+    <div id="login" class="card login">
+      <h2>Вход</h2>
+      <p class="muted small">Логин и пароль выдал администратор. По ним вы получите свои ключи.</p>
+      <form id="login-form" autocomplete="on">
+        <div style="margin-top:12px">
+          <label for="user">Логин</label>
+          <input id="user" name="username" autocomplete="username" autocapitalize="none" spellcheck="false"/>
+        </div>
+        <div style="margin-top:10px">
+          <label for="pass">Пароль</label>
+          <input id="pass" name="password" type="password" autocomplete="current-password"/>
+        </div>
+        <div class="actions"><button type="submit">Войти в кабинет</button></div>
+      </form>
+      <p id="err" class="err" role="alert"></p>
     </div>
-  </div>`).join("") || `<div class="card">Слотов нет. Попросите администратора выдать ключ.</div>`;
+
+    <div id="app" hidden>
+      <section class="card hello">
+        <div>
+          <div class="node-name" id="node-name">—</div>
+          <p class="node-meta muted" id="node-meta">—</p>
+        </div>
+        <div class="hello-actions">
+          <button class="ghost" type="button" id="download-cfg" onclick="downloadCfg(this)">Скачать конфиг для приложения</button>
+        </div>
+      </section>
+
+      <div id="slots"></div>
+
+      <section class="card help">
+        <h3>Как подключиться</h3>
+        <ol>
+          <li>Скачайте приложение «Лазейка» на компьютер или телефон.</li>
+          <li>Скопируйте ключ этого подключения и вставьте его в приложение.</li>
+          <li>Включите подключение в приложении — трафик пойдёт через узел.</li>
+        </ol>
+        <p class="hint muted">Одно и то же подключение можно использовать сразу на двух устройствах: например, на телефоне и на ПК. Если ключ потерялся, попросите администратора выдать новый — старый перестанет работать.</p>
+        <p class="hint muted">Название подключения придумываете вы сами — например, «ПК» или «Телефон». Оно нужно, чтобы отличать устройства.</p>
+      </section>
+    </div>
+  </main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  pending: 0,
+  slots: new Map(),      // public_id → { el, keyNode, ... }
+  data: null,
+  timer: null,
+  lastSlotSig: "",
+};
+
+/* ── служебное ── */
+
+async function api(path, opt) {
+  state.pending++;
+  try {
+    const r = await fetch(path, Object.assign({ credentials: "include" }, opt || {}));
+    const text = await r.text();
+    if (!r.ok) {
+      if (r.status === 401) handleUnauthorized();
+      let msg = (text || "").trim();
+      try { const j = JSON.parse(text); if (j && j.error) msg = j.error; } catch (e) {}
+      throw new Error(msg || ("Ошибка " + r.status));
+    }
+    return text ? JSON.parse(text) : null;
+  } finally {
+    state.pending--;
+  }
 }
-async function downloadCfg() {
-  const r = await fetch("/portal/api/config", {credentials:"include"});
-  const b = await r.blob();
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(b);
-  a.download = "lazeyka-config.json";
-  a.click();
+
+function toast(message, tone) {
+  const host = $("toasts");
+  if (!host) return;
+  const el = document.createElement("div");
+  el.className = "toast " + (tone || "info");
+  el.textContent = message;
+  host.appendChild(el);
+  requestAnimationFrame(() => el.classList.add("show"));
+  setTimeout(() => {
+    el.classList.remove("show");
+    setTimeout(() => { if (el.parentNode) el.remove(); }, 220);
+  }, 3200);
 }
-function esc(s){ return String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
-function copyText(id) { navigator.clipboard.writeText((window.__keys||{})[id] || ""); }
-function downloadText(id) {
-  const text = (window.__keys||{})[id] || "";
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([text], {type:"text/plain"}));
-  a.download = id + ".txt";
-  a.click();
+
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  const u = ["Б", "КБ", "МБ", "ГБ", "ТБ"];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return (i === 0 ? String(Math.round(n)) : (n >= 100 ? n.toFixed(0) : n.toFixed(1))) + " " + u[i];
 }
+
+function agoText(unix) {
+  const ts = Number(unix) || 0;
+  if (!ts) return "";
+  const s = Math.max(0, Math.round(Date.now() / 1000 - ts));
+  if (s < 60) return "был в сети только что";
+  if (s < 3600) return "был в сети " + Math.floor(s / 60) + " мин назад";
+  if (s < 86400) return "был в сети " + Math.floor(s / 3600) + " ч назад";
+  return "был в сети " + Math.floor(s / 86400) + " дн назад";
+}
+
+function stateText(slot) {
+  const st = String(slot.state || "");
+  if (slot.online || st === "подключено") return { text: "Подключено", cls: "pill ok" };
+  if (st === "переподключается") return { text: "Переподключается", cls: "pill wait" };
+  if (st === "ожидает") return { text: "Ожидает", cls: "pill wait" };
+  if (st === "не подключено") return { text: "Не подключено", cls: "pill bad" };
+  return { text: "Ключ готов", cls: "pill" };
+}
+
+async function copyText(text, okMessage) {
+  const value = String(text == null ? "" : text);
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(value);
+      toast(okMessage || "Скопировано", "ok");
+      return true;
+    }
+    throw new Error("no clipboard");
+  } catch (e) {
+    try {
+      const area = document.createElement("textarea");
+      area.value = value;
+      area.readOnly = true;
+      area.style.position = "fixed";
+      area.style.left = "-1000px";
+      document.body.appendChild(area);
+      area.select();
+      const ok = document.execCommand("copy");
+      area.remove();
+      if (!ok) throw new Error("copy failed");
+      toast(okMessage || "Скопировано", "ok");
+      return true;
+    } catch (e2) {
+      toast("Не удалось скопировать — выделите ключ вручную", "bad");
+      return false;
+    }
+  }
+}
+
+/* ── тема ── */
+
 function applyTheme(theme) {
-  document.documentElement.dataset.theme = theme === "light" ? "light" : "dark";
-  localStorage.setItem("mpx-theme", document.documentElement.dataset.theme);
-  const b = document.getElementById("theme");
-  if (b) b.textContent = document.documentElement.dataset.theme === "light" ? "Тёмная тема" : "Светлая тема";
+  const next = theme === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem("mpx-theme", next); } catch (e) {}
+  const b = $("theme");
+  if (b) b.textContent = next === "light" ? "Тёмная тема" : "Светлая тема";
 }
-function toggleTheme() { applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light"); }
+
+function toggleTheme() {
+  applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
+}
+
+/* ── карточки слотов ── */
+
+function ensureSlotCard(slot, index) {
+  const id = String(slot.public_id || "");
+  let rec = state.slots.get(id);
+  if (rec) return rec;
+
+  const el = document.createElement("article");
+  el.className = "card slot";
+  el.dataset.id = id;
+
+  const head = document.createElement("div");
+  head.className = "slot-head";
+  const title = document.createElement("div");
+  title.className = "slot-title";
+  const name = document.createElement("h3");
+  name.className = "slot-name";
+  const pill = document.createElement("span");
+  pill.className = "pill";
+  title.appendChild(name);
+  title.appendChild(pill);
+  const stats = document.createElement("div");
+  stats.className = "slot-stats muted";
+  head.appendChild(title);
+  head.appendChild(stats);
+
+  const rename = document.createElement("div");
+  rename.className = "rename";
+  const field = document.createElement("div");
+  field.className = "field";
+  const lab = document.createElement("label");
+  lab.textContent = "Название подключения";
+  const input = document.createElement("input");
+  input.className = "slot-label";
+  input.maxLength = 32;
+  input.placeholder = "Например, ПК или Телефон";
+  input.autocomplete = "off";
+  lab.htmlFor = "label-" + id;
+  input.id = "label-" + id;
+  field.appendChild(lab);
+  field.appendChild(input);
+  const save = document.createElement("button");
+  save.type = "button";
+  save.className = "ghost";
+  save.dataset.act = "save-label";
+  save.textContent = "Сохранить название";
+  const hint = document.createElement("p");
+  hint.className = "hint muted";
+  hint.textContent = "До 32 символов. Так вы отличите свои устройства: имя видно и администратору.";
+  rename.appendChild(field);
+  rename.appendChild(save);
+  rename.appendChild(hint);
+
+  const issue = document.createElement("div");
+  issue.className = "issue";
+  const keyBlock = document.createElement("div");
+  const keyLabel = document.createElement("div");
+  keyLabel.className = "key-label";
+  const keyCaption = document.createElement("span");
+  keyCaption.className = "muted small";
+  keyCaption.textContent = "Ключ подключения";
+  const keyHint = document.createElement("span");
+  keyHint.className = "muted small";
+  keyHint.textContent = "вставьте этот текст в приложение";
+  keyLabel.appendChild(keyCaption);
+  keyLabel.appendChild(keyHint);
+  const pre = document.createElement("pre");
+  pre.className = "slot-key";
+  const actions = document.createElement("div");
+  actions.className = "actions";
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.dataset.act = "copy";
+  copy.textContent = "Копировать ключ";
+  const dl = document.createElement("button");
+  dl.type = "button";
+  dl.className = "ghost";
+  dl.dataset.act = "download";
+  dl.textContent = "Скачать файлом";
+  actions.appendChild(copy);
+  actions.appendChild(dl);
+  keyBlock.appendChild(keyLabel);
+  keyBlock.appendChild(pre);
+  keyBlock.appendChild(actions);
+
+  const qrBox = document.createElement("div");
+  qrBox.className = "qr-box";
+  const img = document.createElement("img");
+  img.alt = "QR-код ключа";
+  img.loading = "lazy";
+  const caption = document.createElement("div");
+  caption.className = "caption muted";
+  caption.textContent = "Отсканируйте камерой телефона";
+  qrBox.appendChild(img);
+  qrBox.appendChild(caption);
+
+  issue.appendChild(keyBlock);
+  issue.appendChild(qrBox);
+
+  const offline = document.createElement("p");
+  offline.className = "slot-offline muted";
+
+  el.appendChild(head);
+  el.appendChild(rename);
+  el.appendChild(issue);
+  el.appendChild(offline);
+  $("slots").appendChild(el);
+
+  rec = { el: el, name: name, pill: pill, stats: stats, input: input, save: save, pre: pre, img: img, offline: offline, key: "" };
+  state.slots.set(id, rec);
+  return rec;
+}
+
+function slotTitle(slot, index) {
+  const effective = String(slot.name || "").trim();
+  if (effective) return effective;
+  const label = String(slot.label || "").trim();
+  if (label) return label;
+  return "Подключение " + (index + 1);
+}
+
+function paintSlot(rec, slot, index) {
+  const name = slotTitle(slot, index);
+  if (rec.name.textContent !== name) rec.name.textContent = name;
+
+  const st = stateText(slot);
+  if (rec.pill.className !== st.cls) rec.pill.className = st.cls;
+  if (rec.pill.textContent !== st.text) rec.pill.textContent = st.text;
+
+  /* Трафик и число цепочек — если узел уже отдаёт статистику. */
+  const hasTraffic = slot.up_bytes !== undefined || slot.down_bytes !== undefined;
+  let statsText = "";
+  if (hasTraffic) statsText = "Принято " + fmtBytes(slot.down_bytes) + " · отправлено " + fmtBytes(slot.up_bytes);
+  const chains = Number(slot.chains);
+  if (chains > 0) statsText += (statsText ? " · " : "") + "соединений: " + chains;
+  if (rec.stats.textContent !== statsText) rec.stats.textContent = statsText;
+
+  /* Имя в поле не трогаем, пока пользователь его правит. */
+  if (document.activeElement !== rec.input) {
+    const label = String(slot.label || "");
+    if (rec.input.value !== label) rec.input.value = label;
+  }
+
+  const key = String(slot.key || "");
+  if (rec.key !== key) {
+    rec.key = key;
+    rec.pre.textContent = key;
+    rec.img.src = "/portal/api/qr?slot=" + encodeURIComponent(String(slot.public_id || ""));
+  }
+
+  const offlineText = (!slot.online && slot.last_seen) ? agoText(slot.last_seen) : "";
+  if (rec.offline.textContent !== offlineText) rec.offline.textContent = offlineText;
+}
+
+function paint(data) {
+  if (!data) return;
+  state.data = data;
+  $("login").hidden = true;
+  $("app").hidden = false;
+
+  const nodeName = String(data.display_name || "Узел");
+  if ($("node-name").textContent !== nodeName) $("node-name").textContent = nodeName;
+
+  const domains = (Array.isArray(data.domains) ? data.domains : []).filter(Boolean);
+  const bits = [];
+  if (domains.length) bits.push(domains.join(", "));
+  if (data.public_port) bits.push("порт " + data.public_port);
+  const meta = (bits.join(" · ") || "") + (bits.length ? " · " : "") + "вы вошли как " + (data.username || "");
+  if ($("node-meta").textContent !== meta) $("node-meta").textContent = meta;
+
+  const slots = Array.isArray(data.slots) ? data.slots : [];
+  const sig = slots.map((s) => String(s.public_id || "")).join(",");
+  const host = $("slots");
+  const empty = $("slots-empty");
+  if (!slots.length) {
+    for (const [id, rec] of state.slots) { rec.el.remove(); state.slots.delete(id); }
+    state.lastSlotSig = "";
+    if (!empty) {
+      const box = document.createElement("div");
+      box.id = "slots-empty";
+      box.className = "card";
+      box.innerHTML = "<h3>Подключений пока нет</h3><p class=\"hint muted\">Администратор ещё не выдал вам ключ. Когда выдаст — он появится здесь.</p>";
+      host.appendChild(box);
+    }
+    return;
+  }
+  if (empty) empty.remove();
+  if (sig !== state.lastSlotSig) {
+    state.lastSlotSig = sig;
+    for (const [id, rec] of state.slots) {
+      if (slots.some((s) => String(s.public_id || "") === id)) continue;
+      rec.el.remove();
+      state.slots.delete(id);
+    }
+  }
+  /* Карточки идут в порядке слотов. Переставляем только при смене состава,
+     чтобы не сбрасывать фокус в поле имени на каждом опросе. */
+  slots.forEach((slot, i) => {
+    const rec = ensureSlotCard(slot, i);
+    paintSlot(rec, slot, i);
+    if (host.children[i] !== rec.el) host.insertBefore(rec.el, host.children[i] || null);
+  });
+}
+
+function handleUnauthorized() {
+  if ($("app").hidden) return;
+  stopPolling();
+  state.slots.clear();
+  $("slots").textContent = "";
+  state.lastSlotSig = "";
+  $("app").hidden = true;
+  $("login").hidden = false;
+  $("err").textContent = "Сессия закончилась — войдите заново";
+}
+
+/* ── вход ── */
+
+async function doLogin(ev) {
+  if (ev) ev.preventDefault();
+  const btn = document.querySelector("#login-form button[type=submit]");
+  if (btn && btn.disabled) return;
+  if (btn) btn.disabled = true;
+  $("err").textContent = "";
+  try {
+    const data = await api("/portal/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: $("user").value.trim(), password: $("pass").value }),
+    });
+    $("pass").value = "";
+    paint(data || {});
+    startPolling();
+    toast("Вход выполнен", "ok");
+  } catch (e) {
+    $("err").textContent = e.message || "Неверный логин или пароль";
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function refreshSession() {
+  if (state.pending > 0) return;
+  try {
+    const data = await api("/portal/api/session");
+    paint(data || {});
+  } catch (e) {
+    /* сеть могла моргнуть — следующий цикл повторит */
+  }
+}
+
+async function boot() {
+  try {
+    const data = await api("/portal/api/session");
+    paint(data || {});
+    startPolling();
+  } catch (e) {
+    /* не вошли — показываем форму */
+  }
+}
+
+function startPolling() {
+  if (state.timer) return;
+  state.timer = setInterval(() => {
+    if (document.hidden) return;
+    if ($("app").hidden) return;
+    refreshSession();
+  }, 4000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && !$("app").hidden) refreshSession();
+  });
+}
+
+function stopPolling() {
+  if (state.timer) clearInterval(state.timer);
+  state.timer = null;
+}
+
+/* ── действия ── */
+
+function clampLabel(value) {
+  /* Сервер хранит до 32 символов. Режем по кодпоинтам, чтобы не разрезать
+     букву или эмодзи пополам. */
+  const chars = Array.from(String(value == null ? "" : value).trim());
+  return chars.slice(0, 32).join("");
+}
+
+async function saveLabel(btn) {
+  const card = btn.closest(".slot");
+  if (!card) return;
+  const id = card.dataset.id;
+  const rec = state.slots.get(id);
+  const input = rec ? rec.input : card.querySelector(".slot-label");
+  if (!input) return;
+  if (btn.disabled) return;
+  btn.disabled = true;
+  const value = clampLabel(input.value);
+  if (input.value !== value) input.value = value;
+  try {
+    const res = await api("/portal/api/slots/label", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ public_id: id, label: value }),
+    });
+    /* Сервер вернул сохранённое имя — сразу показываем его в заголовке,
+       полноценное обновление придёт со следующим опросом. */
+    if (rec) {
+      const shown = String((res && res.label) || value);
+      if (shown) rec.name.textContent = shown;
+      else rec.name.textContent = "Подключение";
+    }
+    toast(value ? "Название сохранено" : "Название убрано", "ok");
+    refreshSession();
+  } catch (e) {
+    toast("Не удалось сохранить название: " + e.message, "bad");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function downloadText(id) {
+  const rec = state.slots.get(id);
+  const text = rec ? rec.key : "";
+  if (!text) return;
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+  a.download = "lazeyka-" + id + ".txt";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+async function downloadCfg(btn) {
+  if (btn && btn.disabled) return;
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch("/portal/api/config", { credentials: "include" });
+    if (!r.ok) throw new Error("Ошибка " + r.status);
+    const b = await r.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(b);
+    a.download = "lazeyka-config.json";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    toast("Конфиг скачан", "ok");
+  } catch (e) {
+    toast("Не удалось скачать конфиг: " + e.message, "bad");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function initEvents() {
+  $("login-form").addEventListener("submit", doLogin);
+  $("slots").addEventListener("click", (e) => {
+    const btn = e.target.closest ? e.target.closest("button[data-act]") : null;
+    if (!btn) return;
+    const card = btn.closest(".slot");
+    if (!card) return;
+    const id = card.dataset.id;
+    const act = btn.dataset.act;
+    if (act === "save-label") saveLabel(btn);
+    else if (act === "copy") {
+      const rec = state.slots.get(id);
+      if (rec) copyText(rec.key, "Ключ скопирован");
+    } else if (act === "download") downloadText(id);
+  });
+  $("slots").addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    const input = e.target;
+    if (!input.classList || !input.classList.contains("slot-label")) return;
+    e.preventDefault();
+    const card = input.closest(".slot");
+    const save = card ? card.querySelector("button[data-act=save-label]") : null;
+    if (save) saveLabel(save);
+  });
+}
+
 applyTheme(localStorage.getItem("mpx-theme") || "dark");
-setInterval(async () => {
-  if (document.getElementById("app").hidden) return;
-  try { show(await api("/portal/api/session")); } catch (e) {}
-}, 1000);
+initEvents();
+boot();
 </script>
 </body>
 </html>

@@ -74,6 +74,7 @@
 
     /* ── обзор: карточки-метрики ── */
     .dash-head { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:16px; align-items:start; }
+    .dash-head > * { min-width:0; }
     .dash-name { font-size:18px; font-weight:600; margin:2px 0 6px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
     .dash-line { font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-height:1.45em; }
     .dash-side { text-align:right; font-size:13px; color:var(--muted); display:flex; flex-direction:column; gap:4px; white-space:nowrap; }
@@ -100,10 +101,18 @@
     canvas#rate { width:100%; height:210px; display:block; background:var(--field); border:1px solid var(--line); border-radius:10px; }
     .chart-note { font-size:12px; margin:8px 0 0; min-height:1.4em; }
     #dash-chains { table-layout:fixed; }
+    .table-scroll { overflow-x:auto; -webkit-overflow-scrolling:touch; }
+    .table-scroll #dash-chains { min-width:560px; }
     #dash-chains th { font-size:12px; font-weight:500; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); white-space:nowrap; }
     #dash-chains td { height:38px; padding:6px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-variant-numeric:tabular-nums; font-size:14px; }
     #chains-empty td { height:38px; }
     .chains-count { font-size:12px; }
+
+    /* ── подробности узла ── */
+    .detail-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:10px 18px; }
+    .detail-grid .wide { grid-column:1 / -1; }
+    .detail-k { display:block; font-size:11px; letter-spacing:.06em; text-transform:uppercase; color:var(--muted); }
+    .detail-v { display:block; font-size:14px; word-break:break-word; }
 
     /* ── формы ── */
     .form-cols { display:grid; grid-template-columns:repeat(auto-fit, minmax(240px, 1fr)); gap:0 16px; align-items:start; }
@@ -124,6 +133,10 @@
     .slots { margin-top:12px; }
     .issue { display:grid; grid-template-columns:minmax(0, 1fr); gap:12px; align-items:start; margin:0 0 12px; }
     .issue > * { min-width:0; }
+    .slot-name { margin:0 0 4px; font-size:14px; }
+    .slot-admin { border-top:1px dashed var(--line); margin:8px 0 0; padding-top:8px; }
+    .slot-admin .row { gap:10px; }
+    .slot-admin label { margin-top:0; }
     .slot-line { margin:0 0 6px; }
     .qr-box { width:148px; max-width:100%; text-align:center; justify-self:start; }
     img.qr { background:#fff; padding:6px; border-radius:8px; width:132px; height:132px; max-width:100%; object-fit:contain; display:block; margin:0 auto 6px; }
@@ -260,11 +273,26 @@
         </div>
         <div class="card">
           <div class="card-head"><h3>Цепочки</h3><span class="muted chains-count" id="chains-count"></span></div>
-          <table id="dash-chains">
-            <colgroup><col style="width:20%"/><col style="width:12%"/><col style="width:30%"/><col style="width:38%"/></colgroup>
-            <thead><tr><th>Цепочка</th><th>Роль</th><th>Прошло</th><th>Скорость</th></tr></thead>
-            <tbody><tr id="chains-empty"><td colspan="4" class="muted">Нет активных цепочек</td></tr></tbody>
-          </table>
+          <div class="table-scroll">
+            <table id="dash-chains">
+              <colgroup><col style="width:20%"/><col style="width:28%"/><col style="width:10%"/><col style="width:20%"/><col style="width:22%"/></colgroup>
+              <thead><tr><th>Цепочка</th><th>Подключение</th><th>Роль</th><th>Прошло ↓/↑</th><th>Скорость ↓/↑</th></tr></thead>
+              <tbody><tr id="chains-empty"><td colspan="5" class="muted">Нет активных цепочек</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>Сервер</h3><span class="muted" id="node-detail-stamp"></span></div>
+          <div class="detail-grid" id="node-detail">
+            <div><span class="detail-k">Версия</span><span class="detail-v" id="det-version">—</span></div>
+            <div><span class="detail-k">Операционная система</span><span class="detail-v" id="det-os">—</span></div>
+            <div><span class="detail-k">Аптайм</span><span class="detail-v" id="det-uptime">—</span></div>
+            <div><span class="detail-k">Процессор</span><span class="detail-v" id="det-cores">—</span></div>
+            <div><span class="detail-k">Средняя нагрузка</span><span class="detail-v" id="det-load">—</span></div>
+            <div><span class="detail-k">Swap</span><span class="detail-v" id="det-swap">—</span></div>
+            <div class="wide"><span class="detail-k">Все IP узла</span><span class="detail-v" id="det-ips">—</span></div>
+            <div class="wide"><span class="detail-k">Домены (сертификат)</span><span class="detail-v" id="det-domains">—</span></div>
+          </div>
         </div>
       </section>
 
@@ -611,6 +639,16 @@ function rateCell(c) {
   return "Загрузка " + fmtRate(c.down_bps) + " · выгрузка " + fmtRate(c.up_bps);
 }
 
+/* В таблице цепочек места мало — те же числа без подписей, а полный текст
+   в подсказке при наведении. */
+function compactFlow(c) {
+  return fmtBytes(c.down_bytes) + " / " + fmtBytes(c.up_bytes);
+}
+
+function compactRate(c) {
+  return fmtRate(c.down_bps) + " / " + fmtRate(c.up_bps);
+}
+
 function pct(part, total) {
   const p = Number(part) || 0;
   const t = Number(total) || 0;
@@ -801,8 +839,42 @@ function paintDashboard(d) {
 
   setText($("chains-count"), chains ? String(chains) : "");
   setText($("dash-stamp"), localStamp());
+  paintNodeDetail(d);
   drawRates(series);
   paintChains(d.chains || []);
+}
+
+function fmtUptime(sec) {
+  sec = Math.max(0, Number(sec) || 0);
+  const days = Math.floor(sec / 86400);
+  const hours = Math.floor((sec % 86400) / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  if (days) return days + " д " + hours + " ч";
+  if (hours) return hours + " ч " + mins + " мин";
+  return mins + " мин";
+}
+
+/* Подробности узла: swap, все IP, домены, ОС и аптайм. */
+function paintNodeDetail(d) {
+  setText($("det-version"), d.version || "—");
+  setText($("det-os"), d.os || "—");
+  setText($("det-uptime"), fmtUptime(d.uptime_seconds));
+  const cores = Number(d.cpu_cores) || 0;
+  setText($("det-cores"), cores ? cores + (cores === 1 ? " ядро" : (cores < 5 ? " ядра" : " ядер")) : "—");
+  /* load_avg приходит строкой «1m 5m 15m»; подписываем, чтобы не гадать. */
+  const load = String(d.load_avg || "").trim().split(/\s+/).filter(Boolean);
+  setText($("det-load"), load.length === 3
+    ? "1 мин: " + load[0] + " · 5 мин: " + load[1] + " · 15 мин: " + load[2]
+    : (d.load_avg || "—"));
+  const swapTotal = Number(d.swap_total_kb) || 0;
+  setText($("det-swap"), swapTotal ? kb(d.swap_used_kb) + " из " + kb(swapTotal) : "не используется");
+  const ips = Array.isArray(d.ips_list) && d.ips_list.length ? d.ips_list.join(", ") : (d.ips || "—");
+  setText($("det-ips"), ips);
+  setTitle($("det-ips"), ips);
+  const domains = Array.isArray(d.domains_list) && d.domains_list.length ? d.domains_list.join(", ") : (d.domains || "—");
+  setText($("det-domains"), domains);
+  setTitle($("det-domains"), domains);
+  setText($("node-detail-stamp"), localStamp());
 }
 
 function paintChains(chains) {
@@ -818,15 +890,28 @@ function paintChains(chains) {
     if (!tr) {
       tr = document.createElement("tr");
       tr.dataset.id = id;
-      for (let k = 0; k < 4; k++) tr.appendChild(document.createElement("td"));
+      for (let k = 0; k < 5; k++) tr.appendChild(document.createElement("td"));
       state.chainRows.set(id, tr);
       tbody.appendChild(tr);
     }
     const cells = tr.children;
     setText(cells[0], id.slice(0, 12));
-    setText(cells[1], c.exit ? "Выход" : "Транзит");
-    setText(cells[2], flowCell(c));
-    setText(cells[3], rateCell(c));
+    /* Имя подключения, клиент, публичный IP и место — из этого складывается
+       общая картина: чья цепочка и откуда она пришла. */
+    const bits = [];
+    bits.push(c.name || c.slot || "—");
+    if (c.client) bits.push(c.client);
+    if (c.ip) bits.push(c.ip);
+    const place = [c.city, c.country].filter(Boolean).join(", ") || c.place || "";
+    if (place) bits.push(place);
+    const connText = bits.join(" · ");
+    setText(cells[1], connText);
+    setTitle(cells[1], connText);
+    setText(cells[2], c.exit ? "Выход" : "Транзит");
+    setText(cells[3], compactFlow(c));
+    setTitle(cells[3], flowCell(c));
+    setText(cells[4], compactRate(c));
+    setTitle(cells[4], rateCell(c));
   }
   state.chainRows.forEach((tr, id) => {
     if (!seen.has(id)) { tr.remove(); state.chainRows.delete(id); }
@@ -885,7 +970,10 @@ function drawRates(series) {
   g.textAlign = "left";
   g.textBaseline = "bottom";
   g.fillStyle = muted;
-  const marks = [[N - 1, "Сейчас"], [N - 1 - 60, "−1 мин"], [N - 1 - 120, "−2 мин"], [N - 1 - 180, "−3 мин"], [N - 1 - 240, "−4 мин"], [0, "−5 мин"]];
+  /* На узком экране подписи оси времени не помещаются — показываем меньше. */
+  const marks = w < 520
+    ? [[N - 1, "Сейчас"], [N - 1 - 120, "−2 мин"], [0, "−5 мин"]]
+    : [[N - 1, "Сейчас"], [N - 1 - 60, "−1 мин"], [N - 1 - 120, "−2 мин"], [N - 1 - 180, "−3 мин"], [N - 1 - 240, "−4 мин"], [0, "−5 мин"]];
   g.strokeStyle = "rgba(147,160,174,.55)";
   for (let i = 0; i < marks.length; i++) {
     const slot = marks[i][0];
@@ -1058,7 +1146,13 @@ function ensureMap(c) {
 }
 
 function slotsSig(c) {
-  return (c.slots || []).map((s) => (s.public_id || "") + ":" + ((s.key || "").length)).join(",");
+  return (c.slots || []).map((s) => [
+    s.public_id || "",
+    (s.key || "").length,
+    s.label || "",
+    s.admin_label || "",
+    s.admin_note || "",
+  ].join(":")).join(",");
 }
 
 function ensureClientRow(c) {
@@ -1160,6 +1254,63 @@ function renderSlots(container, c) {
     issue.className = "issue";
     const body = document.createElement("div");
     body.className = "slot-body";
+    /* Имя подключения: как назвал пользователь и как принудительно назвал
+       админ. Пусто — сервер показывает «Слот N». */
+    const nameLine = document.createElement("p");
+    nameLine.className = "slot-name";
+    const nameStrong = document.createElement("b");
+    nameStrong.textContent = sl.name || "Слот";
+    nameLine.appendChild(nameStrong);
+    const nameTail = document.createElement("span");
+    nameTail.className = "muted";
+    if (sl.admin_label) {
+      nameTail.textContent = " · переименовано админом" + (sl.label ? " · пользователь назвал: " + sl.label : "");
+    } else if (!sl.label) {
+      nameTail.textContent = " · имя не задано";
+    } else {
+      nameTail.textContent = "";
+    }
+    nameLine.appendChild(nameTail);
+    /* Локальная заметка админа и принудительное имя — только в админке. */
+    const adminBox = document.createElement("div");
+    adminBox.className = "slot-admin";
+    const adminRow = document.createElement("div");
+    adminRow.className = "row";
+    const adminNameWrap = document.createElement("div");
+    const adminNameLabel = document.createElement("label");
+    adminNameLabel.textContent = "Имя админа";
+    const adminName = document.createElement("input");
+    adminName.className = "slot-admin-name";
+    adminName.maxLength = 32;
+    adminName.placeholder = "Не задано";
+    adminName.value = sl.admin_label || "";
+    adminNameWrap.appendChild(adminNameLabel);
+    adminNameWrap.appendChild(adminName);
+    const adminNoteWrap = document.createElement("div");
+    const adminNoteLabel = document.createElement("label");
+    adminNoteLabel.textContent = "Заметка админа";
+    const adminNote = document.createElement("input");
+    adminNote.className = "slot-admin-note";
+    adminNote.maxLength = 200;
+    adminNote.placeholder = "Видно только в админке";
+    adminNote.value = sl.admin_note || "";
+    adminNoteWrap.appendChild(adminNoteLabel);
+    adminNoteWrap.appendChild(adminNote);
+    adminRow.appendChild(adminNameWrap);
+    adminRow.appendChild(adminNoteWrap);
+    const adminActions = document.createElement("div");
+    adminActions.className = "actions";
+    const saveNames = document.createElement("button");
+    saveNames.type = "button";
+    saveNames.className = "ghost";
+    saveNames.dataset.act = "save-slot-names";
+    saveNames.dataset.slot = sl.public_id || "";
+    saveNames.textContent = "Сохранить имя и заметку";
+    adminActions.appendChild(saveNames);
+    adminBox.appendChild(adminRow);
+    adminBox.appendChild(adminActions);
+    body.appendChild(nameLine);
+    body.appendChild(adminBox);
     const line = document.createElement("p");
     line.className = "muted slot-line";
     const pid = document.createElement("span");
@@ -1295,6 +1446,44 @@ function applyClientFilter() {
   paintClients(lastClients);
 }
 
+/* Имя подключения и заметка режутся по кодпоинтам — сервер принимает
+   32 и 200 символов соответственно. */
+function clampChars(value, max) {
+  return Array.from(String(value == null ? "" : value).trim()).slice(0, max).join("");
+}
+
+/* Админ принудительно переименовывает подключение и/или пишет заметку.
+   Пустые поля снимают переименование и заметку. */
+async function saveSlotNames(btn) {
+  const issue = btn.closest ? btn.closest(".issue") : null;
+  if (!issue) return;
+  const pub = btn.dataset.slot || "";
+  const nameEl = issue.querySelector(".slot-admin-name");
+  const noteEl = issue.querySelector(".slot-admin-note");
+  const adminLabel = clampChars(nameEl ? nameEl.value : "", 32);
+  const adminNote = clampChars(noteEl ? noteEl.value : "", 200);
+  if (nameEl) nameEl.value = adminLabel;
+  if (noteEl) noteEl.value = adminNote;
+  setBusy(btn, true);
+  try {
+    await api("/admin/api/clients/label", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        public_id: pub,
+        admin_label: adminLabel,
+        admin_note: adminNote,
+      }),
+    });
+    toast("Имя и заметка сохранены", "ok");
+    await keepScroll(() => loadClients());
+  } catch (e) {
+    toast("Не удалось сохранить: " + e.message, "bad");
+  } finally {
+    setBusy(btn, false);
+  }
+}
+
 async function loadClients() {
   if (clientsBusy) return;
   clientsBusy = true;
@@ -1321,6 +1510,7 @@ function initClientsEvents() {
     if (act === "del-client") deleteClient(id, row.dataset.username || "", btn);
     else if (act === "add-slots") addSlots(id, btn);
     else if (act === "del-slot") deleteSlot(btn.dataset.slot || "", btn);
+    else if (act === "save-slot-names") saveSlotNames(btn);
     else if (act === "copy-key") {
       const issue = btn.closest(".issue");
       const pre = issue ? issue.querySelector("pre.slot-key") : null;

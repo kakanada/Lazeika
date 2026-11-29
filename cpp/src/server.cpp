@@ -11,11 +11,14 @@
 #include <openssl/sha.h>
 
 #include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/statvfs.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -49,7 +52,12 @@ namespace mpx {
 // 0.5.2 — версия и итог обновления видны в админке и мобильной панели.
 // 0.5.3 — журнал и служебное время только в UTC, у каждого узла своё имя.
 // 0.5.4 — раздача Android-клиента: /api/v1/app/version и /api/v1/app/release.apk.
-const char* kServerVersion = "0.5.4";
+// 0.5.5 — шейпер TLS-записей: исходящие данные уходят записями 12–16 КиБ
+//         (у профиля «сайт» — 1–4 КиБ), а не по кадру 8 КБ на SSL_write.
+// 0.5.6 — имена подключений: label от пользователя, принудительное имя и
+//         локальная заметка админа; подробности узла (swap, все IP, ОС,
+//         аптайм) и данные для карты подключений (IP клиента, гео).
+const char* kServerVersion = "0.5.6";
 
 std::vector<int> version_parts(const std::string& v) {
     std::vector<int> out;
@@ -238,6 +246,8 @@ struct App {
         double lat = 0;
         double lon = 0;
         std::string place;
+        std::string city;
+        std::string country;
     };
     std::map<std::string, GeoFix> geo;
     struct NetFilter {
@@ -497,6 +507,94 @@ bool admin_ok(const std::string& headers, const std::string& api_key) {
     return role_of(cookie_token(headers)) == "admin";
 }
 
+// Шейпер TLS-записей.
+// Раньше каждый SSL_write отправлял ровно один кадр MPX1, собранный из
+// одного recv() на 8192 байта: на проводе это давало записи ~8 КБ с шагом
+// 1308 Б и ни одной записи 16 КиБ. Границы TLS-записей протоколу безразличны,
+// поэтому открытый текст можно резать иначе: копим байты и отдаём их
+// записями 12–16 КиБ (у профиля «сайт» — 1–4 КиБ). Байты внутри (кадры
+// MPX1, HTTP/2) и их порядок не меняются — меняются только размеры записей.
+class TlsShaper {
+public:
+    enum Mode { kLarge, kSite };
+
+    explicit TlsShaper(SSL* ssl = nullptr, Mode m = kLarge) : ssl_(ssl), mode_(m) { pick_target(); }
+
+    void set_ssl(SSL* ssl) { ssl_ = ssl; }
+    Mode mode() const { return mode_; }
+    void set_mode(Mode m) {
+        if (m == mode_ && target_) return;
+        mode_ = m;
+        pick_target();
+    }
+    size_t target() const { return target_; }
+    size_t pending() const { return buf_.size(); }
+    // Добивка хвоста до полной записи (профиль «видео»).
+    bool wants_padding() const { return pad_; }
+    void set_padding(bool on) { pad_ = on; }
+    long long age_ms() const {
+        if (buf_.empty()) return 0;
+        return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - since_).count();
+    }
+    void feed(const uint8_t* p, size_t n) {
+        if (n == 0) return;
+        if (buf_.empty()) since_ = std::chrono::steady_clock::now();
+        buf_.insert(buf_.end(), p, p + n);
+    }
+    // 1 — что-то отправлено, 0 — записи ещё не полные, -1 — ошибка SSL.
+    int pump_full() {
+        int any = 0;
+        while (buf_.size() >= target_) {
+            if (!write_exact(buf_.data(), target_)) return -1;
+            buf_.erase(buf_.begin(), buf_.begin() + (std::ptrdiff_t)target_);
+            any = 1;
+            pick_target();
+        }
+        return any;
+    }
+    // Короткая запись в конце пачки: хвост 0–200 Б — нормальная картина.
+    int flush_tail() {
+        if (buf_.empty()) return 0;
+        if (!write_exact(buf_.data(), buf_.size())) return -1;
+        buf_.clear();
+        pick_target();
+        return 1;
+    }
+
+private:
+    bool write_exact(const uint8_t* p, size_t n) {
+        if (!ssl_) return false;
+        size_t off = 0;
+        while (off < n) {
+            int w = SSL_write(ssl_, p + off, (int)(n - off));
+            if (w <= 0) return false;
+            off += (size_t)w;
+        }
+        return true;
+    }
+    void pick_target() {
+        Bytes r = random_bytes(4);
+        uint32_t v = ((uint32_t)r[0] << 24) | ((uint32_t)r[1] << 16) | ((uint32_t)r[2] << 8) | r[3];
+        if (mode_ == kSite) {
+            // Сайт: 1–4 КиБ со случайным шагом, как ответы HTTP/2-сайта.
+            target_ = 1024 + (v % (4096 - 1024 + 1));
+            target_ += (v >> 12) % 101;
+        } else {
+            // Видео и остальные профили: около половины записей — полные
+            // 16 КиБ, остальные 12–16 КиБ со случайным шагом и хвостом 0–200 Б.
+            if ((v % 100) < 45) target_ = 16384;
+            else target_ = 12288 + (v % (16184 - 12288 + 1)) + (v >> 12) % 201;
+        }
+    }
+    SSL* ssl_ = nullptr;
+    std::vector<uint8_t> buf_;
+    size_t target_ = 0;
+    Mode mode_ = kLarge;
+    bool pad_ = false;
+    std::chrono::steady_clock::time_point since_{};
+};
+
 class SslPipe : public BytePipe {
 public:
     SSL_CTX* ctx = nullptr;
@@ -520,15 +618,28 @@ public:
         const unsigned char alpn[] = "\x02h2";
         SSL_CTX_set_alpn_protos(ctx, alpn, sizeof(alpn) - 1);
         ssl = SSL_new(ctx);
+        shaper_.set_ssl(ssl);
         SSL_set_tlsext_host_name(ssl, (sni.empty() ? host : sni).c_str());
         SSL_set_fd(ssl, fd);
         if (SSL_connect(ssl) != 1) return false;
         return true;
     }
     int read_some(uint8_t* buf, int cap, int timeout_ms) override {
+        // Недописанную запись не держим дольше kHoldMs: короткий запрос
+        // (объявление, ответ) не должен ждать накопления полной записи.
+        int wait_ms = timeout_ms;
+        if (shaper_.pending()) {
+            if (!relay_ || shaper_.age_ms() >= kHoldMs) {
+                if (shaper_.flush_tail() < 0) return -1;
+            } else {
+                int left = (int)(kHoldMs - shaper_.age_ms());
+                if (left < 1) left = 1;
+                if (wait_ms <= 0 || wait_ms > left) wait_ms = left;
+            }
+        }
         pollfd p{fd, POLLIN, 0};
         if (SSL_pending(ssl) == 0) {
-            int rc = poll(&p, 1, timeout_ms);
+            int rc = poll(&p, 1, wait_ms);
             if (rc == 0) return 0;
             if (rc < 0) return -1;
         }
@@ -536,19 +647,37 @@ public:
         return n > 0 ? n : -1;
     }
     int write_all(const uint8_t* buf, int n) override {
-        int off = 0;
-        while (off < n) {
-            int w = SSL_write(ssl, buf + off, n - off);
-            if (w <= 0) return -1;
-            off += w;
-        }
+        shaper_.feed(buf, (size_t)n);
+        if (shaper_.pump_full() < 0) return -1;
+        // Разовое сообщение (объявление при пересылке) отправляем сразу,
+        // релейный канал копит байты до полной записи.
+        if (!relay_ && shaper_.flush_tail() < 0) return -1;
         return n;
     }
+    // Дослать накопленное в шейпере: force — сейчас, иначе когда вышло время
+    // удержания (вызывает цикл serve_h2). Для релея force не дробит поток.
+    void flush_pending(bool force) {
+        if (!shaper_.pending()) return;
+        if (relay_ && shaper_.age_ms() < kHoldMs && shaper_.pending() < shaper_.target()) return;
+        if (!force && shaper_.age_ms() < kHoldMs && shaper_.pending() < shaper_.target()) return;
+        shaper_.flush_tail();
+    }
+    void set_relay(bool on) { relay_ = on; }
+    void set_mode(TlsShaper::Mode m) { shaper_.set_mode(m); }
+    bool has_pending() const { return shaper_.pending() > 0; }
+    long long pending_age_ms() const { return shaper_.age_ms(); }
     void close() override {
+        if (ssl && shaper_.pending()) shaper_.flush_tail();
+        shaper_.set_ssl(nullptr);
         if (ssl) { SSL_shutdown(ssl); SSL_free(ssl); ssl = nullptr; }
         if (ctx) { SSL_CTX_free(ctx); ctx = nullptr; }
         if (fd >= 0) { ::close(fd); fd = -1; }
     }
+
+private:
+    static constexpr long long kHoldMs = 6;
+    TlsShaper shaper_;
+    bool relay_ = false;
 };
 
 bool dial_hop(const std::string& addr, const std::string& sni, const std::string& port, const std::string& path, const std::string& ctype, const Bytes& req, Bytes& resp) {
@@ -1035,6 +1164,134 @@ std::vector<std::string> update_log_tail(size_t max_lines) {
     return std::vector<std::string>(last.begin(), last.end());
 }
 
+// ── имена подключений и сведения об узле ──
+
+// Обрезка по границам UTF-8: max_chars — это символы, а не байты, иначе
+// кириллица рвётся посередине последовательности и в JSON уходит битый UTF-8.
+std::string utf8_truncate(std::string s, size_t max_chars) {
+    size_t chars = 0, i = 0;
+    while (i < s.size() && chars < max_chars) {
+        unsigned char c = (unsigned char)s[i];
+        size_t len = 1;
+        if (c >= 0xF0) len = 4;
+        else if (c >= 0xE0) len = 3;
+        else if (c >= 0xC0) len = 2;
+        if (i + len > s.size()) break;
+        bool good = true;
+        for (size_t k = 1; k < len; k++) {
+            if (((unsigned char)s[i + k] & 0xC0) != 0x80) { good = false; break; }
+        }
+        if (!good) { i++; chars++; continue; }
+        i += len;
+        chars++;
+    }
+    s.resize(i);
+    return s;
+}
+
+// Имя подключения — одна строка без переводов строк, обрезанная по символам.
+std::string clean_label(std::string s, size_t max_len) {
+    s = one_line(trim(s));
+    return utf8_truncate(s, max_len);
+}
+
+// Эффективное имя: принудительное переименование админом сильнее имени от
+// пользователя, а если не задано ничего — «Слот N» по порядку у клиента.
+std::string slot_name(const SlotRow& s, int index) {
+    std::string admin = one_line(trim(s.name_admin_override));
+    if (!admin.empty()) return admin;
+    std::string user = one_line(trim(s.name_user));
+    if (!user.empty()) return user;
+    return "Слот " + std::to_string(index + 1);
+}
+
+std::string json_str_list(const std::vector<std::string>& items) {
+    std::ostringstream o;
+    o << '[';
+    for (size_t i = 0; i < items.size(); i++) {
+        if (i) o << ',';
+        o << jstr(items[i]).dump();
+    }
+    o << ']';
+    return o.str();
+}
+
+std::vector<std::string> split_csv(const std::string& text) {
+    std::vector<std::string> out;
+    size_t at = 0;
+    while (at <= text.size()) {
+        size_t comma = text.find(',', at);
+        std::string one = trim(text.substr(at, comma == std::string::npos ? std::string::npos : comma - at));
+        if (!one.empty()) out.push_back(one);
+        if (comma == std::string::npos) break;
+        at = comma + 1;
+    }
+    return out;
+}
+
+// IPv4-адреса интерфейсов узла, кроме петли: админке нужны все, а не только
+// connect_ip (по нему клиенты подключаются, у узла их может быть больше).
+std::vector<std::string> local_ips() {
+    std::vector<std::string> out;
+    ifaddrs* ifa = nullptr;
+    if (getifaddrs(&ifa) != 0) return out;
+    for (ifaddrs* p = ifa; p; p = p->ifa_next) {
+        if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
+        if (!(p->ifa_flags & IFF_UP)) continue;
+        char buf[64];
+        auto* sin = reinterpret_cast<sockaddr_in*>(p->ifa_addr);
+        if (!inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) continue;
+        std::string a = buf;
+        if (a.rfind("127.", 0) == 0 || a == "0.0.0.0") continue;
+        if (std::find(out.begin(), out.end(), a) == out.end()) out.push_back(a);
+    }
+    freeifaddrs(ifa);
+    return out;
+}
+
+std::string os_name() {
+    std::ifstream in("/etc/os-release");
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.rfind("PRETTY_NAME=", 0) != 0) continue;
+        std::string v = line.substr(12);
+        if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+        if (!v.empty()) return v;
+    }
+    utsname u{};
+    if (uname(&u) == 0) return std::string(u.sysname) + " " + u.release;
+    return "Linux";
+}
+
+int64_t uptime_seconds() {
+    std::ifstream in("/proc/uptime");
+    double up = 0;
+    if (in >> up) return (int64_t)up;
+    return 0;
+}
+
+// Swap в килобайтах: total и used (total - free).
+void read_swap_kb(long long& total, long long& used) {
+    total = 0;
+    used = 0;
+    std::ifstream mem("/proc/meminfo");
+    std::string k, unit;
+    long long v = 0;
+    long long free_kb = 0;
+    while (mem >> k >> v >> unit) {
+        if (k == "SwapTotal:") total = v;
+        if (k == "SwapFree:") free_kb = v;
+    }
+    if (total > 0 && free_kb >= 0 && free_kb <= total) used = total - free_kb;
+}
+
+std::string load_avg_text() {
+    std::ifstream in("/proc/loadavg");
+    std::string a, b, c;
+    if (in >> a >> b >> c) return a + " " + b + " " + c;
+    return {};
+}
+
 std::string client_view_json(const ClientRow& c) {
     auto slots = G->store.slots_for(c.id);
     bool any_live = false, any_recent = false, any_ever = false;
@@ -1075,7 +1332,7 @@ std::string client_view_json(const ClientRow& c) {
     else if (any_ever) state = "не подключено";
     bool has_geo = false;
     double lat = 0, lon = 0;
-    std::string place;
+    std::string place, city, country;
     if (!ip.empty()) {
         std::lock_guard<std::mutex> g(G->mu);
         auto git = G->geo.find(ip);
@@ -1084,25 +1341,159 @@ std::string client_view_json(const ClientRow& c) {
             lat = git->second.lat;
             lon = git->second.lon;
             place = git->second.place;
+            city = git->second.city;
+            country = git->second.country;
         }
     }
     std::ostringstream o;
-    o << "{\"id\":" << c.id << ",\"username\":\"" << c.username << "\",\"note\":\"" << c.note
-      << "\",\"state\":\"" << state << "\",\"ip\":\"" << ip << "\",\"last_seen\":" << (best_last < 0 ? 0 : best_last)
+    o << "{\"id\":" << c.id << ",\"username\":" << jstr(c.username).dump() << ",\"note\":" << jstr(c.note).dump()
+      << ",\"state\":" << jstr(state).dump() << ",\"ip\":" << jstr(ip).dump()
+      << ",\"last_seen\":" << (best_last < 0 ? 0 : best_last)
       << ",\"up_bytes\":" << up << ",\"down_bytes\":" << down << ",\"up_bps\":" << up_bps << ",\"down_bps\":" << down_bps;
-    if (has_geo) o << ",\"lat\":" << lat << ",\"lon\":" << lon << ",\"place\":" << jstr(place).dump();
+    if (has_geo)
+        o << ",\"lat\":" << lat << ",\"lon\":" << lon << ",\"place\":" << jstr(place).dump()
+          << ",\"city\":" << jstr(city).dump() << ",\"country\":" << jstr(country).dump();
     o << ",\"slots\":[";
     for (size_t i = 0; i < slots.size(); i++) {
         if (i) o << ',';
         uint8_t sec[32];
         std::memcpy(sec, slots[i].secret.data(), 32);
         std::string key = format_key(slots[i].public_id, sec);
-        o << "{\"public_id\":\"" << slots[i].public_id << "\",\"key\":";
-        J js = jstr(key);
-        o << js.dump() << "}";
+        o << "{\"public_id\":" << jstr(slots[i].public_id).dump()
+          << ",\"key\":" << jstr(key).dump()
+          << ",\"label\":" << jstr(slots[i].name_user).dump()
+          << ",\"admin_label\":" << jstr(slots[i].name_admin_override).dump()
+          << ",\"admin_note\":" << jstr(slots[i].admin_note).dump()
+          << ",\"name\":" << jstr(slot_name(slots[i], (int)i)).dump() << "}";
     }
     o << "]}";
     return o.str();
+}
+
+// Слоты клиента для его кабинета: имя, состояние и трафик по каждому слоту.
+// admin_label/admin_note пользователю не отдаются — только эффективное name.
+std::string portal_slots_json(const std::vector<SlotRow>& slots) {
+    int64_t now = (int64_t)std::time(nullptr);
+    std::ostringstream o;
+    o << '[';
+    for (size_t i = 0; i < slots.size(); i++) {
+        if (i) o << ',';
+        bool live = false;
+        int64_t last = 0;
+        uint64_t up = 0, down = 0;
+        int chains = 0;
+        {
+            std::lock_guard<std::mutex> g(G->mu);
+            auto it = G->slots_live.find(slots[i].public_id);
+            if (it != G->slots_live.end()) {
+                last = it->second.last_unix;
+                up = it->second.up;
+                down = it->second.down;
+                if (it->second.conns > 0) live = true;
+            }
+            auto steady = std::chrono::steady_clock::now();
+            for (auto& kv : G->chains) {
+                if (kv.second.slot != slots[i].public_id) continue;
+                chains++;
+                if (steady - kv.second.seen < std::chrono::seconds(120)) live = true;
+            }
+        }
+        std::string state = "ожидает";
+        if (live) state = "подключено";
+        else if (last > 0 && now - last <= 45) state = "переподключается";
+        else if (last > 0) state = "не подключено";
+        uint8_t sec[32];
+        std::memcpy(sec, slots[i].secret.data(), 32);
+        o << "{\"public_id\":" << jstr(slots[i].public_id).dump()
+          << ",\"key\":" << jstr(format_key(slots[i].public_id, sec)).dump()
+          << ",\"label\":" << jstr(slots[i].name_user).dump()
+          << ",\"name\":" << jstr(slot_name(slots[i], (int)i)).dump()
+          << ",\"online\":" << (live ? "true" : "false")
+          << ",\"state\":" << jstr(state).dump()
+          << ",\"up_bytes\":" << up << ",\"down_bytes\":" << down
+          << ",\"last_seen\":" << last << ",\"chains\":" << chains << "}";
+    }
+    o << ']';
+    return o.str();
+}
+
+// Ответ кабинета: всё, что нужно странице и приложению. Заметка админа и
+// его переименование сюда не попадают (переименование видно только как name).
+std::string portal_session_json(const ClientRow& c) {
+    auto slots = G->store.slots_for(c.id);
+    std::ostringstream o;
+    o << "{\"username\":" << jstr(c.username).dump()
+      << ",\"display_name\":" << jstr(G->store.get("display_name", "node")).dump()
+      << ",\"server_id\":" << jstr(G->store.get("server_id")).dump()
+      << ",\"domains\":" << json_str_list({first_domain()})
+      << ",\"public_port\":" << jstr(G->store.get("public_port", G->peer_port)).dump()
+      << ",\"slots\":" << portal_slots_json(slots) << "}";
+    return o.str();
+}
+
+// Слоты с владельцем: для цепочек в админке нужны имена и клиент.
+struct SlotIndexEntry {
+    SlotRow slot;
+    std::string username;
+    int index = 0;
+};
+
+std::map<std::string, SlotIndexEntry> slot_index() {
+    std::map<std::string, SlotIndexEntry> out;
+    for (auto& c : G->store.clients()) {
+        auto slots = G->store.slots_for(c.id);
+        for (size_t i = 0; i < slots.size(); i++) {
+            SlotIndexEntry e;
+            e.slot = slots[i];
+            e.username = c.username;
+            e.index = (int)i;
+            out[slots[i].public_id] = std::move(e);
+        }
+    }
+    return out;
+}
+
+// Один элемент цепочки для админки. Кроме прежних полей отдаём имя
+// подключения, клиента, публичный IP клиента и гео — из этого мобильная
+// админка рисует общую карту и точку выбранного подключения.
+// Вызывается под G->mu (читает живое состояние слотов и кэш гео).
+void chain_json_fields(std::ostringstream& o, const App::Chain& ch, const std::string& id,
+                       const std::map<std::string, SlotIndexEntry>& idx,
+                       const std::map<std::string, App::GeoFix>& geo,
+                       const std::map<std::string, App::SlotLive>& live) {
+    o << "{\"id\":" << jstr(id).dump() << ",\"exit\":" << (ch.exit ? "true" : "false")
+      << ",\"degraded\":" << (ch.degraded ? "true" : "false")
+      << ",\"profile\":" << jstr(ch.profile).dump()
+      << ",\"next\":" << jstr(ch.next).dump()
+      << ",\"slot\":" << jstr(ch.slot).dump()
+      << ",\"up_bytes\":" << ch.up_bytes << ",\"down_bytes\":" << ch.down_bytes
+      << ",\"up_bps\":" << ch.up_bps << ",\"down_bps\":" << ch.down_bps;
+    std::string label, admin_label, name = ch.slot, client;
+    auto si = idx.find(ch.slot);
+    if (si != idx.end()) {
+        label = si->second.slot.name_user;
+        admin_label = si->second.slot.name_admin_override;
+        name = slot_name(si->second.slot, si->second.index);
+        client = si->second.username;
+    }
+    o << ",\"label\":" << jstr(label).dump()
+      << ",\"admin_label\":" << jstr(admin_label).dump()
+      << ",\"name\":" << jstr(name).dump()
+      << ",\"client\":" << jstr(client).dump();
+    std::string ip;
+    auto li = live.find(ch.slot);
+    if (li != live.end()) ip = li->second.ip;
+    o << ",\"ip\":" << jstr(ip).dump();
+    if (!ip.empty()) {
+        auto gi = geo.find(ip);
+        if (gi != geo.end() && gi->second.ready) {
+            o << ",\"lat\":" << gi->second.lat << ",\"lon\":" << gi->second.lon
+              << ",\"place\":" << jstr(gi->second.place).dump()
+              << ",\"city\":" << jstr(gi->second.city).dump()
+              << ",\"country\":" << jstr(gi->second.country).dump();
+        }
+    }
+    o << "}";
 }
 
 std::string cover_kind() {
@@ -1117,8 +1508,7 @@ bool cover_kind_ok(const std::string& k) {
 
 std::string cover_name() {
     std::string n = one_line(trim(G->store.get("cover_name")));
-    if (n.size() > 64) n.resize(64);
-    return n;
+    return utf8_truncate(n, 64);
 }
 
 bool redirect_on() { return !trim(G->store.get("redirect_host")).empty(); }
@@ -1392,9 +1782,16 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
                 }
             }
             for (auto& kv : in.o) {
+                // Служебные поля только для чтения: клиент может прислать их
+                // обратно, но в настройки они не попадают.
+                if (kv.first == "version" || kv.first == "os" || kv.first == "uptime_seconds" ||
+                    kv.first == "swap_total_kb" || kv.first == "swap_used_kb" || kv.first == "ips_list" ||
+                    kv.first == "domains_list" || kv.first == "cpu_cores" || kv.first == "load_avg" ||
+                    kv.first == "disk_total" || kv.first == "disk_used" || kv.first == "mem_total_kb" ||
+                    kv.first == "mem_used_kb")
+                    continue;
                 if (kv.first == "cover_name") {
-                    std::string v = one_line(kv.second.s);
-                    if (v.size() > 64) v.resize(64);
+                    std::string v = utf8_truncate(one_line(kv.second.s), 64);
                     G->store.set(kv.first, v);
                 } else if (kv.first == "cover_kind") G->store.set(kv.first, kv.second.s);
                 else if (kv.second.type == J::BOOL) G->store.set(kv.first, kv.second.b ? "1" : "0");
@@ -1407,14 +1804,37 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
         }
         bool relay = G->store.get("allow_relay", "1") != "0";
         bool ex = G->store.get("allow_exit", "1") != "0";
-        r.body = std::string("{\"server_id\":\"") + G->store.get("server_id") + "\",\"display_name\":\"" + G->store.get("display_name", "node") +
-                 "\",\"domains\":\"" + G->store.get("domains") + "\",\"ips\":\"" + G->store.get("ips") + "\",\"profiles\":\"" +
-                 G->store.get("profiles", "http2_site,background_sync") + "\",\"allow_relay\":" + (relay ? "true" : "false") +
-                 ",\"allow_exit\":" + (ex ? "true" : "false") + ",\"public_port\":\"" + G->store.get("public_port", G->peer_port) +
-                 "\",\"connect_ip\":\"" + G->store.get("connect_ip") + "\",\"redirect_host\":\"" + G->store.get("redirect_host") +
-                 "\",\"redirect_port\":\"" + G->store.get("redirect_port", "80") + "\",\"cover_kind\":\"" + cover_kind() +
-                 "\",\"cover_name\":" + jstr(cover_name()).dump() + ",\"update_url\":\"" +
-                 G->store.get("update_url", "https://llight3d.ru:18443") + "\",\"version\":\"" + kServerVersion + "\"}";
+        std::string domains_csv = G->store.get("domains");
+        std::string ips_csv = G->store.get("ips");
+        std::vector<std::string> ips_list = local_ips();
+        if (ips_list.empty()) ips_list = split_csv(ips_csv);
+        std::string connect_ip = trim(G->store.get("connect_ip"));
+        if (!connect_ip.empty() && std::find(ips_list.begin(), ips_list.end(), connect_ip) == ips_list.end())
+            ips_list.push_back(connect_ip);
+        long long swap_total = 0, swap_used = 0;
+        read_swap_kb(swap_total, swap_used);
+        std::ostringstream so;
+        so << "{\"server_id\":" << jstr(G->store.get("server_id")).dump()
+           << ",\"display_name\":" << jstr(G->store.get("display_name", "node")).dump()
+           << ",\"domains\":" << jstr(domains_csv).dump()
+           << ",\"domains_list\":" << json_str_list(split_csv(domains_csv))
+           << ",\"ips\":" << jstr(ips_csv).dump()
+           << ",\"ips_list\":" << json_str_list(ips_list)
+           << ",\"profiles\":" << jstr(G->store.get("profiles", "http2_site,background_sync")).dump()
+           << ",\"allow_relay\":" << (relay ? "true" : "false")
+           << ",\"allow_exit\":" << (ex ? "true" : "false")
+           << ",\"public_port\":" << jstr(G->store.get("public_port", G->peer_port)).dump()
+           << ",\"connect_ip\":" << jstr(connect_ip).dump()
+           << ",\"redirect_host\":" << jstr(G->store.get("redirect_host")).dump()
+           << ",\"redirect_port\":" << jstr(G->store.get("redirect_port", "80")).dump()
+           << ",\"cover_kind\":" << jstr(cover_kind()).dump()
+           << ",\"cover_name\":" << jstr(cover_name()).dump()
+           << ",\"update_url\":" << jstr(G->store.get("update_url", "https://llight3d.ru:18443")).dump()
+           << ",\"version\":" << jstr(std::string(kServerVersion)).dump()
+           << ",\"os\":" << jstr(os_name()).dump()
+           << ",\"uptime_seconds\":" << uptime_seconds()
+           << ",\"swap_total_kb\":" << swap_total << ",\"swap_used_kb\":" << swap_used << "}";
+        r.body = so.str();
         return r;
     }
     if (path == "/admin/api/version") {
@@ -1526,6 +1946,46 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
         r.body = o.str();
         return r;
     }
+    // Переименование админом и/или локальная заметка. Заметка остаётся только
+    // в админских ответах, в кабинет и клиенты не уходит. Пустая строка
+    // снимает переименование/заметку. Слот — по public_id, либо все слоты
+    // клиента по id.
+    if (path == "/admin/api/clients/label" && method == "POST") {
+        if (!admin_ok(headers, api_key)) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        J in = json_body();
+        const J* av = in.get("admin_label");
+        const J* nv = in.get("admin_note");
+        if (!av && !nv) {
+            r.status = 400; r.body = "{\"error\":\"no fields\"}"; r.type = "application/json"; return r;
+        }
+        bool has_admin = false, has_note = false;
+        std::string admin_label, admin_note;
+        if (av) {
+            if (av->type != J::STR) { r.status = 400; r.body = "{\"error\":\"bad admin_label\"}"; r.type = "application/json"; return r; }
+            admin_label = clean_label(av->s, 32);
+            has_admin = true;
+        }
+        if (nv) {
+            if (nv->type != J::STR) { r.status = 400; r.body = "{\"error\":\"bad admin_note\"}"; r.type = "application/json"; return r; }
+            admin_note = clean_label(nv->s, 200);
+            has_note = true;
+        }
+        std::string pub = in.str("public_id");
+        bool ok = false;
+        if (!pub.empty()) {
+            ok = G->store.set_slot_admin(pub, has_admin ? &admin_label : nullptr, has_note ? &admin_note : nullptr);
+        } else {
+            int64_t id = in.num("id");
+            if (id <= 0) {
+                r.status = 400; r.body = "{\"error\":\"need public_id or id\"}"; r.type = "application/json"; return r;
+            }
+            ok = G->store.set_client_slots_admin(id, has_admin ? &admin_label : nullptr, has_note ? &admin_note : nullptr);
+        }
+        if (!ok) { r.status = 404; r.body = "{\"error\":\"not found\"}"; r.type = "application/json"; return r; }
+        r.type = "application/json";
+        r.body = "{\"ok\":\"1\"}";
+        return r;
+    }
     if (path == "/admin/api/clients/delete" && method == "POST") {
         if (!admin_ok(headers, api_key)) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
         J in = json_body();
@@ -1602,16 +2062,35 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
         statvfs("/", &fs);
         unsigned long long disk_total = (unsigned long long)fs.f_blocks * fs.f_frsize;
         unsigned long long disk_free = (unsigned long long)fs.f_bavail * fs.f_frsize;
+        long long swap_total = 0, swap_used = 0;
+        read_swap_kb(swap_total, swap_used);
+        std::string configured_ips = G->store.get("ips");
+        std::string configured_domains = G->store.get("domains");
+        std::vector<std::string> ips_list = local_ips();
+        if (ips_list.empty()) ips_list = split_csv(configured_ips);
+        std::string connect_ip = trim(G->store.get("connect_ip"));
+        if (!connect_ip.empty() && std::find(ips_list.begin(), ips_list.end(), connect_ip) == ips_list.end())
+            ips_list.push_back(connect_ip);
+        std::map<std::string, SlotIndexEntry> idx = slot_index();
         int64_t server_now = now_unix();
         std::ostringstream o;
-        o << "{\"server_id\":\"" << G->store.get("server_id") << "\",\"display_name\":\"" << G->store.get("display_name", "node")
-          << "\",\"version\":\"" << kServerVersion
-          << "\",\"domains\":\"" << G->store.get("domains") << "\",\"ips\":\"" << G->store.get("ips")
-          << "\",\"connect_ip\":\"" << trim(G->store.get("connect_ip"))
-          << "\",\"public_port\":\"" << G->store.get("public_port", G->peer_port)
-          << "\",\"time_unix\":" << server_now << ",\"time_utc\":" << jstr(iso_utc(server_now)).dump()
+        o << "{\"server_id\":" << jstr(G->store.get("server_id")).dump()
+          << ",\"display_name\":" << jstr(G->store.get("display_name", "node")).dump()
+          << ",\"version\":" << jstr(std::string(kServerVersion)).dump()
+          << ",\"os\":" << jstr(os_name()).dump()
+          << ",\"cpu_cores\":" << (long long)sysconf(_SC_NPROCESSORS_ONLN)
+          << ",\"load_avg\":" << jstr(load_avg_text()).dump()
+          << ",\"uptime_seconds\":" << uptime_seconds()
+          << ",\"domains\":" << jstr(configured_domains).dump()
+          << ",\"domains_list\":" << json_str_list(split_csv(configured_domains))
+          << ",\"ips\":" << jstr(configured_ips).dump()
+          << ",\"ips_list\":" << json_str_list(ips_list)
+          << ",\"connect_ip\":" << jstr(connect_ip).dump()
+          << ",\"public_port\":" << jstr(G->store.get("public_port", G->peer_port)).dump()
+          << ",\"time_unix\":" << server_now << ",\"time_utc\":" << jstr(iso_utc(server_now)).dump()
           << ",\"tz\":\"UTC\",\"cpu\":" << cpu
           << ",\"mem_total_kb\":" << mem_total << ",\"mem_used_kb\":" << (mem_total - mem_avail)
+          << ",\"swap_total_kb\":" << swap_total << ",\"swap_used_kb\":" << swap_used
           << ",\"disk_total\":" << disk_total << ",\"disk_used\":" << (disk_total - disk_free) << ",\"chains\":[";
         {
             std::lock_guard<std::mutex> g(G->mu);
@@ -1619,11 +2098,7 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
             for (auto& kv : G->chains) {
                 if (!first) o << ',';
                 first = false;
-                o << "{\"id\":\"" << hex_encode(kv.second.id.data(), 16) << "\",\"exit\":" << (kv.second.exit ? "true" : "false")
-                  << ",\"degraded\":" << (kv.second.degraded ? "true" : "false") << ",\"profile\":\"" << kv.second.profile
-                  << "\",\"next\":\"" << kv.second.next << "\",\"slot\":\"" << kv.second.slot
-                  << "\",\"up_bytes\":" << kv.second.up_bytes << ",\"down_bytes\":" << kv.second.down_bytes
-                  << ",\"up_bps\":" << kv.second.up_bps << ",\"down_bps\":" << kv.second.down_bps << "}";
+                chain_json_fields(o, kv.second, hex_encode(kv.second.id.data(), 16), idx, G->geo, G->slots_live);
             }
             o << "],\"chain_count\":" << G->chains.size() << ",\"up_bytes\":" << G->total_up << ",\"down_bytes\":" << G->total_down
               << ",\"up_bps\":" << G->up_bps << ",\"down_bps\":" << G->down_bps << ",\"series\":[";
@@ -1638,6 +2113,7 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
     }
     if (path == "/admin/api/chains") {
         if (!admin_ok(headers, api_key)) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        std::map<std::string, SlotIndexEntry> idx = slot_index();
         std::ostringstream o;
         o << '[';
         bool first = true;
@@ -1645,11 +2121,7 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
         for (auto& kv : G->chains) {
             if (!first) o << ',';
             first = false;
-            o << "{\"id\":\"" << hex_encode(kv.second.id.data(), 16) << "\",\"exit\":" << (kv.second.exit ? "true" : "false")
-              << ",\"degraded\":" << (kv.second.degraded ? "true" : "false") << ",\"profile\":\"" << kv.second.profile
-              << "\",\"slot\":\"" << kv.second.slot << "\",\"next\":\"" << kv.second.next
-              << "\",\"up_bytes\":" << kv.second.up_bytes << ",\"down_bytes\":" << kv.second.down_bytes
-              << ",\"up_bps\":" << kv.second.up_bps << ",\"down_bps\":" << kv.second.down_bps << "}";
+            chain_json_fields(o, kv.second, hex_encode(kv.second.id.data(), 16), idx, G->geo, G->slots_live);
         }
         o << ']';
         r.body = o.str();
@@ -1683,20 +2155,7 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
         { std::lock_guard<std::mutex> g(G->mu); G->cookies[tok] = "client:" + c.username; cookie_seen[tok] = (int64_t)std::time(nullptr); }
         remember_cookie(tok, "client:" + c.username);
         r.extra = cookie_header(tok);
-        r.body = std::string("{\"username\":\"") + c.username + "\",\"slots\":" + client_view_json(c) + "}";
-        // client_view already is an object; portal expects slots array at top. Rebuild simply:
-        r.body = "{\"username\":\"" + c.username + "\",\"display_name\":\"" + G->store.get("display_name", "node") +
-                 "\",\"server_id\":\"" + G->store.get("server_id") + "\",\"domains\":[\"" + first_domain() +
-                 "\"],\"public_port\":\"" + G->store.get("public_port", G->peer_port) + "\",\"slots\":";
-        auto slots = G->store.slots_for(c.id);
-        r.body += "[";
-        for (size_t i = 0; i < slots.size(); i++) {
-            if (i) r.body += ",";
-            uint8_t sec[32];
-            std::memcpy(sec, slots[i].secret.data(), 32);
-            r.body += "{\"public_id\":\"" + slots[i].public_id + "\",\"key\":" + jstr(format_key(slots[i].public_id, sec)).dump() + "}";
-        }
-        r.body += "]}";
+        r.body = portal_session_json(c);
         return r;
     }
     if (path == "/portal/api/session") {
@@ -1704,17 +2163,34 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
         if (who.rfind("client:", 0) != 0) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
         auto c = G->store.client_by_name(who.substr(7));
         if (c.id == 0) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
-        r.body = "{\"username\":\"" + c.username + "\",\"display_name\":\"" + G->store.get("display_name", "node") +
-                 "\",\"server_id\":\"" + G->store.get("server_id") + "\",\"domains\":[\"" + first_domain() +
-                 "\"],\"public_port\":\"" + G->store.get("public_port", G->peer_port) + "\",\"slots\":[";
-        auto slots = G->store.slots_for(c.id);
-        for (size_t i = 0; i < slots.size(); i++) {
-            if (i) r.body += ",";
-            uint8_t sec[32];
-            std::memcpy(sec, slots[i].secret.data(), 32);
-            r.body += "{\"public_id\":\"" + slots[i].public_id + "\",\"key\":" + jstr(format_key(slots[i].public_id, sec)).dump() + "}";
+        r.body = portal_session_json(c);
+        r.extra = "Cache-Control: no-cache\r\n";
+        return r;
+    }
+    // Пользователь задаёт имя своему подключению. Только свои слоты; пустая
+    // строка возвращает имя по умолчанию («Слот N»).
+    if (path == "/portal/api/slots/label" && method == "POST") {
+        std::string who = role_of(cookie_token(headers));
+        if (who.rfind("client:", 0) != 0) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        auto c = G->store.client_by_name(who.substr(7));
+        if (c.id == 0) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }
+        J in = json_body();
+        const J* label = in.get("label");
+        if (!label || label->type != J::STR) {
+            r.status = 400; r.body = "{\"error\":\"bad label\"}"; r.type = "application/json"; return r;
         }
-        r.body += "]}";
+        std::string pub = in.str("public_id");
+        std::string name = clean_label(label->s, 32);
+        bool own = false;
+        for (auto& sl : G->store.slots_for(c.id)) {
+            if (sl.public_id == pub) { own = true; break; }
+        }
+        if (!own) { r.status = 404; r.body = "{\"error\":\"no such slot\"}"; r.type = "application/json"; return r; }
+        if (!G->store.set_slot_user_name(pub, name)) {
+            r.status = 404; r.body = "{\"error\":\"no such slot\"}"; r.type = "application/json"; return r;
+        }
+        r.type = "application/json";
+        r.body = std::string("{\"ok\":\"1\",\"label\":") + jstr(name).dump() + "}";
         return r;
     }
     if (path.rfind("/portal/api/qr", 0) == 0) {
@@ -1790,7 +2266,9 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
               << ",\"port\":" << jstr(G->store.get("public_port", G->peer_port)).dump()
               << ",\"ip\":" << jstr(trim(G->store.get("connect_ip"))).dump()
               << ",\"slot_public\":" << jstr(slots[i].public_id).dump()
-              << ",\"slot_key\":" << jstr(encode_key(sec)).dump() << "}";
+              << ",\"slot_key\":" << jstr(encode_key(sec)).dump()
+              << ",\"label\":" << jstr(slots[i].name_user).dump()
+              << ",\"slot_name\":" << jstr(slot_name(slots[i], (int)i)).dump() << "}";
         }
         o << "]}";
         r.body = o.str();
@@ -1846,6 +2324,8 @@ struct H2Stream {
     std::chrono::steady_clock::time_point udp_last{};
     uint64_t udp_pkts = 0;
     uint64_t udp_bytes = 0;
+    // Профиль маскировки цепочки этого потока: от него зависит вид TLS-записей.
+    std::string profile;
 };
 
 struct H2Conn;
@@ -1874,6 +2354,10 @@ struct H2Conn {
     nghttp2_session* session = nullptr;
     std::map<int32_t, H2Stream> streams;
     std::set<int32_t> refused;
+    // Для шейпера: последний профиль цепочки на соединении и поток, куда
+    // недавно писали данные (в него же добавляется добивка kPad).
+    std::string last_profile;
+    int32_t last_out_sid = -1;
 };
 
 H2Stream* stream_find(H2Conn* c, int32_t sid) {
@@ -2013,6 +2497,8 @@ void queue_geo(const std::string& ip) {
         fix.lat = lat;
         fix.lon = lon;
         fix.place = place;
+        fix.city = city;
+        fix.country = country;
     }).detach();
 }
 
@@ -2140,7 +2626,9 @@ void pump_link(H2Conn* c, int32_t sid) {
     H2Stream* sp = stream_find(c, sid);
     if (!sp || !sp->link || !sp->link->post) return;
     auto& s = *sp;
-    uint8_t buf[8192];
+    // Читаем крупными порциями: из нескольких кадров следующего узла сразу
+    // набирается TLS-запись 12–16 КиБ, и добивать её не приходится.
+    uint8_t buf[16384];
     for (;;) {
         int r = s.link->post->read_some(buf, sizeof(buf), 0);
         if (r < 0) {
@@ -2150,6 +2638,7 @@ void pump_link(H2Conn* c, int32_t sid) {
         if (r == 0) return;
         s.out.insert(s.out.end(), buf, buf + r);
         s.down_acc.insert(s.down_acc.end(), buf, buf + r);
+        c->last_out_sid = sid;
         Frame fr;
         while (take_frame(s.down_acc, fr)) {
             if (fr.type != kData) continue;
@@ -2212,6 +2701,10 @@ bool open_link(H2Stream& s, App::Chain& ch) {
             return false;
         }
         s.link->post = new H2Post(&s.link->pipe);
+        // Канал к следующему узлу живёт долго: копим открытый текст до
+        // записи 12–16 КиБ (у «сайта» — 1–4 КиБ), а не шлём по кадру 8 КБ.
+        s.link->pipe.set_relay(true);
+        s.link->pipe.set_mode(ch.profile == "http2_site" ? TlsShaper::kSite : TlsShaper::kLarge);
         if (!s.link->post->open(hop.domain, camouflage_path(ch.profile), camouflage_type(ch.profile))) {
             s.link.reset();
             G->add_log("hop refused " + hop.domain);
@@ -2265,6 +2758,8 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                             if (!want_profile.empty() && profile_allowed(want_profile)) ch.profile = want_profile;
                             else ch.profile = pick_profile();
                             client_v = an.num("v", 1);
+                            s.profile = ch.profile;
+                            c->last_profile = ch.profile;
                             const J* skip = an.get("skip");
                             if (skip) {
                                 ch.skip_mode = skip->str("mode", "auto");
@@ -2432,6 +2927,8 @@ void handle_proxy_bytes(H2Conn* c, int32_t sid) {
                 break;
             }
             if (ch.session.size() != 32) continue;
+            s.profile = ch.profile;
+            c->last_profile = ch.profile;
             touch_slot(c, ch.slot);
             // Один слот может держать несколько живых цепочек: владелец вправе
             // подключить телефон и компьютер одним ключом. Старые цепочки
@@ -2705,6 +3202,7 @@ void pump_redirect(H2Conn* c, int32_t sid) {
         submit_headers(c, sid, std::move(meta), false);
     }
     bool wake = !chunks.empty();
+    if (wake) c->last_out_sid = sid;
     for (auto& ch : chunks) s.out.insert(s.out.end(), ch.begin(), ch.end());
     if (up.failed) {
         // обрыв после заголовков — просто закрываем поток
@@ -2806,6 +3304,49 @@ int h2_on_stream_close(nghttp2_session*, int32_t stream_id, uint32_t, void* ud) 
     return 0;
 }
 
+// Сколько держать неполную TLS-запись, ожидая продолжения: это добавляет не
+// больше 10 мс к первому байту, зато записи успевают набрать 12–16 КиБ.
+constexpr long long kTailHoldMs = 10;
+// Для «видео» даём потоку добрать запись естественным темпом: на медленном
+// канале 12–16 КиБ набираются за десятки миллисекунд, и без этого окна
+// каждый хвост пришлось бы добивать kPad — лишний трафик на проводе.
+constexpr long long kPadHoldMs = 40;
+
+// Вид TLS-записей задаёт профиль маскировки цепочки: у «видео» и обычных
+// профилей — крупные записи 12–16 КиБ, у «сайта» — 1–4 КиБ.
+TlsShaper::Mode shape_mode_for(const std::string& profile) {
+    return profile == "http2_site" ? TlsShaper::kSite : TlsShaper::kLarge;
+}
+bool shape_pads(const std::string& profile) { return profile == "video"; }
+
+// У «видео» недобранный хвост добиваем кадром kPad до крупной записи: живой
+// видеострим не отдаёт по 2 КБ. kPad получатель выбрасывает, формат MPX1
+// не меняется.
+bool pad_stream_tail(H2Conn* c, TlsShaper& sh, const std::string& profile) {
+    if (profile != "video" || sh.pending() == 0) return false;
+    if (sh.pending() >= sh.target()) return false;
+    int32_t sid = c->last_out_sid;
+    if (sid < 0) return false;
+    auto it = c->streams.find(sid);
+    if (it == c->streams.end()) return false;
+    H2Stream& s = it->second;
+    if (!s.proxy || s.end_out) return false;
+    size_t need = sh.target() - sh.pending();
+    // 9 байт — заголовок DATA HTTP/2, 26 — заголовок кадра MPX1.
+    if (need <= 9 + 26 + 64) return false;
+    size_t fill = need - 9 - 26;
+    if (fill > 16384) fill = 16384;
+    Frame pad;
+    pad.type = kPad;
+    pad.payload.assign(fill, 0);
+    Bytes enc;
+    append_frame(enc, pad);
+    s.out.insert(s.out.end(), enc.begin(), enc.end());
+    c->last_out_sid = sid;
+    nghttp2_session_resume_data(c->session, sid);
+    return true;
+}
+
 void serve_h2(SSL* ssl, int fd) {
     H2Conn conn;
     conn.ssl = ssl;
@@ -2823,16 +3364,32 @@ void serve_h2(SSL* ssl, int fd) {
                                    {NGHTTP2_SETTINGS_MAX_FRAME_SIZE, 1u << 20},
                                    {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, kMaxConcurrentStreams}};
     nghttp2_submit_settings(conn.session, NGHTTP2_FLAG_NONE, iv, 3);
-    while (true) {
+    TlsShaper shaper(ssl);
+    // Отдать в nghttp2 всё, что он сериализовал, и записать полные записи.
+    auto send_pending = [&]() -> bool {
         const uint8_t* data = nullptr;
         nghttp2_ssize n;
-        while ((n = nghttp2_session_mem_send2(conn.session, &data)) > 0) {
-            int off = 0;
-            while (off < n) {
-                int w = SSL_write(ssl, data + off, (int)n - off);
-                if (w <= 0) goto done;
-                off += w;
-            }
+        while ((n = nghttp2_session_mem_send2(conn.session, &data)) > 0) shaper.feed(data, (size_t)n);
+        return shaper.pump_full() >= 0;
+    };
+    // Дослать хвост: у «видео» сначала добить его kPad-кадром до полной записи.
+    auto flush_shaped_tail = [&]() -> bool {
+        if (!shaper.pending()) return true;
+        for (int i = 0; i < 4 && pad_stream_tail(&conn, shaper, conn.last_profile); i++)
+            if (!send_pending()) return false;
+        return shaper.flush_tail() >= 0;
+    };
+    while (true) {
+        shaper.set_mode(shape_mode_for(conn.last_profile));
+        shaper.set_padding(shape_pads(conn.last_profile));
+        if (!send_pending()) break;
+        if (shaper.pending()) {
+            // «Видео» на медленном канале: сначала даём добрать запись хотя бы
+            // до половины, и только потом добиваем kPad, иначе каждый хвост
+            // превращается в лишние килобайты на проводе.
+            long long hold = kTailHoldMs;
+            if (shaper.wants_padding() && shaper.pending() >= shaper.target() / 2) hold = kPadHoldMs;
+            if (shaper.age_ms() >= hold && !flush_shaped_tail()) break;
         }
         std::vector<pollfd> fds;
         fds.reserve(1 + 3 * conn.streams.size());
@@ -2860,7 +3417,23 @@ void serve_h2(SSL* ssl, int fd) {
                 fds.push_back({s.upstream->fd, POLLIN, 0});
             }
         }
-        if (poll(fds.data(), fds.size(), 200) < 0) break;
+        // Ожидание: пока в шейпере остался хвост, просыпаемся к сроку
+        // удержания (чтобы не задерживать первый байт); недописанную запись к
+        // следующему узлу досылаем через пару миллисекунд.
+        int poll_ms = 200;
+        if (shaper.pending()) {
+            long long hold = kTailHoldMs;
+            if (shaper.wants_padding() && shaper.pending() >= shaper.target() / 2) hold = kPadHoldMs;
+            long long left = hold - shaper.age_ms();
+            if (left < 1) left = 1;
+            if (left < poll_ms) poll_ms = (int)left;
+        }
+        for (auto& kv : conn.streams) {
+            if (!kv.second.link || !kv.second.link->pipe.has_pending()) continue;
+            if (kv.second.link->pipe.pending_age_ms() >= 6) kv.second.link->pipe.flush_pending(false);
+            else if (poll_ms > 6) poll_ms = 6;
+        }
+        if (poll(fds.data(), fds.size(), poll_ms) < 0) break;
         if (fds[0].revents & POLLIN) {
             uint8_t buf[16384];
             int r = SSL_read(ssl, buf, sizeof(buf));
@@ -2873,7 +3446,9 @@ void serve_h2(SSL* ssl, int fd) {
             H2Stream* sp = stream_find(&conn, up.second);
             if (!sp || sp->up < 0) continue;
             auto& s = *sp;
-            uint8_t buf[8192];
+            // Крупная порция из интернета сразу даёт кадр под TLS-запись
+            // 12–16 КиБ; размер записи задаёт шейпер, а не этот буфер.
+            uint8_t buf[16384];
             int r = (int)::recv(s.up, buf, sizeof(buf), 0);
             if (r <= 0) {
                 ::close(s.up);
@@ -2893,6 +3468,7 @@ void serve_h2(SSL* ssl, int fd) {
             Bytes enc;
             append_frame(enc, f);
             s.out.insert(s.out.end(), enc.begin(), enc.end());
+            conn.last_out_sid = up.second;
             note_traffic(hex_encode(s.chain.data(), 16), 0, (uint64_t)r);
             nghttp2_session_resume_data(conn.session, up.second);
         }
@@ -2932,6 +3508,7 @@ void serve_h2(SSL* ssl, int fd) {
             Bytes enc;
             append_frame(enc, f);
             s.out.insert(s.out.end(), enc.begin(), enc.end());
+            conn.last_out_sid = ud.second;
             s.udp_last = std::chrono::steady_clock::now();
             s.udp_pkts++;
             s.udp_bytes += (uint64_t)r;
@@ -2946,6 +3523,10 @@ void serve_h2(SSL* ssl, int fd) {
             if (!(fds[rd.first].revents & (POLLIN | POLLERR | POLLHUP))) continue;
             pump_redirect(&conn, rd.second);
         }
+        // Недописанные записи к следующему узлу не должны ждать следующего
+        // события: досылаем, как только истекло время удержания.
+        for (auto& kv : conn.streams)
+            if (kv.second.link) kv.second.link->pipe.flush_pending(false);
         // UDP-поток без датаграмм дольше kUdpIdleSecs закрываем: и сокет, и
         // H2-поток. Проверяем каждый виток poll (таймаут 200 мс).
         auto udp_now = std::chrono::steady_clock::now();

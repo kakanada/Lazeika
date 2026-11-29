@@ -12,6 +12,12 @@ struct SlotRow {
     int64_t client_id = 0;
     std::string public_id;
     std::vector<uint8_t> secret;
+    // Имя подключения: как назвал пользователь (name_user) и принудительное
+    // имя админа (name_admin_override). Заметка админа в клиентский API не
+    // попадает. Пустые поля — значения по умолчанию.
+    std::string name_user;
+    std::string name_admin_override;
+    std::string admin_note;
 };
 
 struct ClientRow {
@@ -36,6 +42,13 @@ public:
     std::vector<SlotRow> add_slots(int64_t client_id, int n);
     bool delete_client(int64_t client_id);
     bool delete_slot(const std::string& public_id);
+    // Имя подключения от пользователя: пустая строка сбрасывает на «Слот N».
+    bool set_slot_user_name(const std::string& public_id, const std::string& name);
+    // Переименование админом и/или его локальная заметка. nullptr — не менять
+    // это поле. Пустая строка снимает переименование/заметку.
+    bool set_slot_admin(const std::string& public_id, const std::string* admin_name, const std::string* admin_note);
+    // То же сразу для всех слотов клиента (переименование админом).
+    bool set_client_slots_admin(int64_t client_id, const std::string* admin_name, const std::string* admin_note);
 
 private:
     sqlite3* db_ = nullptr;

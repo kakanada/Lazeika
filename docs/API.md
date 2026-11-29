@@ -16,15 +16,28 @@
 |---|---|---|---|
 | POST | `/admin/api/login` | `{"password":"..."}` | `200 {"ok":"1"}` и кука, либо `401`, либо `429` |
 | POST | `/admin/api/password` | `{"old":"...","new":"..."}` | смена пароля, новый не короче 8 символов |
-| GET, POST | `/admin/api/settings` | поля `display_name`, `domains`, `ips`, `public_port`, `connect_ip`, `profiles`, `allow_relay`, `allow_exit`, `cover_kind`, `cover_name`, `redirect_host`, `redirect_port`, `update_url` | текущие настройки узла |
-| GET, POST | `/admin/api/clients` | `{"username","password","note","slots"}` | список или новый клиент. У клиента есть `state` (`подключено`, `переподключается`, `ожидает`, `не подключено`), `ip`, `last_seen`, общий `up_bytes`/`down_bytes` и текущие `up_bps`/`down_bps` |
-| GET | `/admin/api/dashboard` | — | загрузка узла, скорости и ряд `series` из 300 точек (5 минут, раз в секунду): `[выгрузка, загрузка]` в байтах/с, новее справа. Ещё отдаёт `display_name`, `domains`, `ips`, `connect_ip`, `version`, `time_unix`, `time_utc` и `tz` (`UTC`) |
-| GET | `/admin/api/chains` | — | цепочки на узле: `up_bytes`/`down_bytes` сколько прошло, `up_bps`/`down_bps` скорость выгрузки и загрузки |
+| GET, POST | `/admin/api/settings` | поля `display_name`, `domains`, `ips`, `public_port`, `connect_ip`, `profiles`, `allow_relay`, `allow_exit`, `cover_kind`, `cover_name`, `redirect_host`, `redirect_port`, `update_url` | текущие настройки узла. Только для чтения добавлены `version`, `os`, `uptime_seconds`, `swap_total_kb`, `swap_used_kb`, `domains_list`, `ips_list` |
+| GET, POST | `/admin/api/clients` | `{"username","password","note","slots"}` | список или новый клиент. У клиента есть `state` (`подключено`, `переподключается`, `ожидает`, `не подключено`), `ip`, `last_seen`, общий `up_bytes`/`down_bytes` и текущие `up_bps`/`down_bps`, гео `lat`/`lon`/`place`/`city`/`country`. У каждого слота — `public_id`, `key`, `label`, `admin_label`, `admin_note`, `name` (эффективное имя) |
+| POST | `/admin/api/clients/label` | `{"public_id":"slt_...","admin_label":"...","admin_note":"..."}` или `{"id":N,"admin_label":"...","admin_note":"..."}` | принудительное имя админа и/или локальная заметка. Пустая строка снимает значение. `admin_note` отдаётся только в админских ответах |
+| GET | `/admin/api/dashboard` | — | загрузка узла, скорости и ряд `series` из 300 точек (5 минут, раз в секунду): `[выгрузка, загрузка]` в байтах/с, новее справа. Ещё отдаёт `display_name`, `domains`/`domains_list`, `ips`/`ips_list`, `connect_ip`, `public_port`, `version`, `os`, `uptime_seconds`, `cpu_cores`, `load_avg`, `swap_total_kb`, `swap_used_kb`, `time_unix`, `time_utc` и `tz` (`UTC`) |
+| GET | `/admin/api/chains` | — | цепочки на узле: `up_bytes`/`down_bytes` сколько прошло, `up_bps`/`down_bps` скорость выгрузки и загрузки, а для карты — `label`/`admin_label`/`name` подключения, `client` (логин), `ip` (публичный IP клиента), `lat`/`lon`/`place`/`city`/`country` |
 | GET | `/admin/api/log` | — | кольцевой журнал узла: у каждой записи `t` (ISO-8601 UTC, например `2026-11-29T00:21:08Z`), `ts` (то же в unix time), `level`, `msg` |
+
+`ips_list` — все IPv4-адреса интерфейсов узла, `domains_list` — домены из
+настройки `domains` по одному. Строки `ips` и `domains` оставлены для старых
+страниц и клиентов.
 
 `profiles` — список через запятую. Рабочие: `http2_site`, `background_sync`,
 `video`, `api_chat`. Узел берёт их по кругу на каждое объявление.
 `http3_site` сохраняется, но QUIC этот узел не поднимает.
+
+### Имена подключений
+
+Слот (подключение) может иметь имя, заданное пользователем (`label`), и
+принудительное имя админа (`admin_label`). Эффективное имя `name` считается
+так: `admin_label` → `label` → «Слот N». Пользователь меняет только `label`
+своих слотов через кабинет; админ — `admin_label` и `admin_note`. Заметка
+админа (`admin_note`) в клиентский API не попадает никогда.
 
 ### Время в API
 
@@ -40,8 +53,14 @@
 |---|---|---|---|
 | POST | `/portal/api/login` | `{"username","password"}` | кука и ключи слотов |
 | GET | `/portal/api/session` | кука | то же без пароля, для обновления страницы |
+| POST | `/portal/api/slots/label` | `{"public_id":"slt_...","label":"..."}` | сохранить имя своего подключения; пустая строка сбрасывает. Чужие слоты недоступны |
 | GET | `/portal/api/qr?slot=<public_id>` | кука | SVG с ключом |
-| GET | `/portal/api/config` | кука | JSON для приложения |
+| GET | `/portal/api/config` | кука | JSON для приложения; в `servers[]` есть `label` и `slot_name` |
+
+В ответах кабинета у каждого слота: `public_id`, `key`, `label` (имя от
+пользователя), `name` (эффективное имя), `online`, `state`, `up_bytes` и
+`down_bytes` (сколько прошло), `last_seen` (unix time), `chains` (сколько
+живых цепочек). `admin_label` и `admin_note` кабинету не отдаются никогда.
 
 Ключ слота — текст `mpx-slot-v1` с полями `server_id`, `domain`, `slot_public`, `slot_key`.
 

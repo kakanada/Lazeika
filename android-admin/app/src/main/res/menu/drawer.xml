@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <group android:checkableBehavior="single">
+        <item
+            android:id="@+id/nav_dashboard"
+            android:title="@string/nav_dashboard" />
+        <item
+            android:id="@+id/nav_clients"
+            android:title="@string/nav_clients" />
+        <item
+            android:id="@+id/nav_connections"
+            android:title="@string/nav_connections" />
+        <item
+            android:id="@+id/nav_logs"
+            android:title="@string/nav_logs" />
+        <item
+            android:id="@+id/nav_update"
+            android:title="@string/nav_update" />
+        <item
+            android:id="@+id/nav_config"
+            android:title="@string/nav_config" />
+        <item
+            android:id="@+id/nav_filter"
+            android:title="@string/nav_filter" />
+        <item
+            android:id="@+id/nav_servers"
+            android:title="@string/nav_servers" />
+    </group>
+</menu>

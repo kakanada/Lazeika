@@ -1,0 +1,29 @@
+<resources>
+    <string name="app_name">Лазейка · админ</string>
+
+    <string name="nav_dashboard">Обзор</string>
+    <string name="nav_servers">Серверы</string>
+    <string name="nav_clients">Клиенты и ключи</string>
+    <string name="nav_connections">Подключения</string>
+    <string name="nav_logs">Журнал</string>
+    <string name="nav_update">Обновление</string>
+    <string name="nav_config">Ключи для цепочки</string>
+    <string name="nav_filter">Фильтр адресов</string>
+    <string name="nav_theme">Тема</string>
+
+    <string name="drawer_open">Меню</string>
+    <string name="refresh">Обновить</string>
+    <string name="add">Добавить</string>
+    <string name="cancel">Отмена</string>
+    <string name="save">Сохранить</string>
+    <string name="ok">ОК</string>
+    <string name="delete">Удалить</string>
+    <string name="copy">Копировать</string>
+    <string name="copied">Скопировано</string>
+    <string name="close">Закрыть</string>
+    <string name="all_servers">Все серверы</string>
+    <string name="no_servers">Серверов пока нет. Откройте «Серверы» и добавьте адрес и ключ доступа.</string>
+    <string name="loading">Загрузка…</string>
+    <string name="server">Сервер</string>
+    <string name="version">Версия</string>
+</resources>

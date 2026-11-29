@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand">#F0B97C</color>
+    <color name="on_brand">#4A2800</color>
+    <color name="brand_container">#6A3E12</color>
+    <color name="on_brand_container">#FFDDB8</color>
+    <color name="bg">#141009</color>
+    <color name="surface">#1E1810</color>
+    <color name="surface_var">#2A2117</color>
+    <color name="line">#3D3226</color>
+    <color name="text">#F3E7D8</color>
+    <color name="muted">#C0AE9A</color>
+    <color name="ok">#8BC98F</color>
+    <color name="warn">#F0B97C</color>
+    <color name="bad">#FFB4AB</color>
+    <color name="map_water">#1B2430</color>
+    <color name="map_land">#2B2318</color>
+    <color name="map_stroke">#4A3D2C</color>
+</resources>

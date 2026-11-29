@@ -17,7 +17,13 @@ class H2Post {
 public:
     explicit H2Post(BytePipe* pipe);
     ~H2Post();
-    bool open(const std::string& authority, const std::string& path, const std::string& content_type);
+    // method — "POST" для MPX1-потоков и "GET" для коротких проверок (пинг
+    // узла без «голого» TCP). Для GET тело не отправляется, поток сразу
+    // закрывается (END_STREAM).
+    bool open(const std::string& authority, const std::string& path, const std::string& content_type,
+              const std::string& method = "POST");
+    // Для пинга статус ответа не важен: важен сам TLS-обмен.
+    void set_accept_any_status(bool v) { accept_any_status_ = v; }
     bool write(const uint8_t* data, size_t n);
     int read_some(uint8_t* buf, int cap, int timeout_ms);
     void close();
@@ -41,6 +47,7 @@ private:
     bool resp_closed_ = false;
     bool req_closed_ = false;
     bool failed_ = false;
+    bool accept_any_status_ = false;
 };
 
 // Долгоживущее соединение версии 2: одна TLS/HTTP2-сессия на цепочку,

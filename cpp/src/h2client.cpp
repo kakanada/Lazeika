@@ -65,10 +65,13 @@ bool H2Post::flush() {
     const uint8_t* data = nullptr;
     while (true) {
         nghttp2_ssize n = nghttp2_session_mem_send2(session_, &data);
-        if (n == 0) return true;
+        if (n == 0) break;
         if (n < 0) return false;
         if (pipe_->write_all(data, (int)n) != (int)n) return false;
     }
+    // Одноразовый POST: ждать накопления записи некому, отдаём сразу.
+    pipe_->flush_pending(true);
+    return true;
 }
 
 bool H2Post::pump(int timeout_ms, bool want_resp) {
@@ -83,7 +86,8 @@ bool H2Post::pump(int timeout_ms, bool want_resp) {
     return flush();
 }
 
-bool H2Post::open(const std::string& authority, const std::string& path, const std::string& content_type) {
+bool H2Post::open(const std::string& authority, const std::string& path, const std::string& content_type,
+                  const std::string& method) {
     nghttp2_session_callbacks* cb = nullptr;
     nghttp2_session_callbacks_new(&cb);
     nghttp2_session_callbacks_set_on_header_callback(cb, on_header_cb);
@@ -98,9 +102,9 @@ bool H2Post::open(const std::string& authority, const std::string& path, const s
     nghttp2_submit_settings(session_, NGHTTP2_FLAG_NONE, iv, 2);
     nghttp2_session_set_local_window_size(session_, NGHTTP2_FLAG_NONE, 0, 16 << 20);
 
-    std::string scheme = "https", method = "POST";
+    std::string scheme = "https", meth = method.empty() ? "POST" : method;
     std::vector<std::pair<std::string, std::string>> hdrs = {
-        {":method", method}, {":scheme", scheme}, {":authority", authority}, {":path", path},
+        {":method", meth}, {":scheme", scheme}, {":authority", authority}, {":path", path},
         {"content-type", content_type}, {"user-agent", "Mozilla/5.0"}};
     std::vector<nghttp2_nv> nv(hdrs.size());
     for (size_t i = 0; i < hdrs.size(); i++) {
@@ -113,14 +117,18 @@ bool H2Post::open(const std::string& authority, const std::string& path, const s
     nghttp2_data_provider2 prd;
     prd.source.ptr = this;
     prd.read_callback = pull_cb;
-    stream_ = nghttp2_submit_request2(session_, nullptr, nv.data(), nv.size(), &prd, this);
+    // GET/HEAD без тела: провайдер не нужен, иначе поток повиснет без
+    // END_STREAM и узел не ответит.
+    const bool bodyless = meth == "GET" || meth == "HEAD";
+    nghttp2_data_provider2* prd_p = bodyless ? nullptr : &prd;
+    stream_ = nghttp2_submit_request2(session_, nullptr, nv.data(), nv.size(), prd_p, this);
     if (stream_ < 0) return false;
     nghttp2_session_set_local_window_size(session_, NGHTTP2_FLAG_NONE, stream_, 16 << 20);
     for (int i = 0; i < 20 && status_ == 0 && !failed_; i++) {
         if (!pump(200, true)) return false;
         if (status_ != 0) break;
     }
-    return status_ > 0 && status_ < 400;
+    return status_ > 0 && (accept_any_status_ || status_ < 400);
 }
 
 bool H2Post::write(const uint8_t* data, size_t n) {
@@ -247,10 +255,15 @@ struct H2Mux::Core {
         const uint8_t* data = nullptr;
         while (true) {
             nghttp2_ssize n = nghttp2_session_mem_send2(session, &data);
-            if (n == 0) return true;
+            if (n == 0) break;
             if (n < 0) return false;
             if (pipe->write_all(data, (int)n) != (int)n) return false;
         }
+        // Шейпер длинного соединения: если накопилась крупная запись или
+        // прошло время удержания, байты уходят на провод; иначе ждём
+        // следующего витка насоса, чтобы не дробить поток на мелкие записи.
+        pipe->flush_pending(false);
+        return true;
     }
 
     // Колбэки nghttp2. Все вызываются в потоке-насосе, поэтому session

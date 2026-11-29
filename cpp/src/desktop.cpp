@@ -70,6 +70,8 @@
 #include <QNetworkRequest>
 #include <QSslConfiguration>
 #include <QSslSocket>
+#include <QSslCipher>
+#include <QSslEllipticCurve>
 #include <QSaveFile>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -128,12 +130,97 @@ struct ServerInfo {
 
 // Клиентское TLS-соединение с раздельными адресом TCP и TLS-именем:
 // TCP идёт на host, а SNI/ALPN/проверка сертификата — на tlsName.
+//
+// Профиль провода задаёт и вид TLS-рукопожатия, и размеры исходящих
+// TLS-записей. Раньше каждый write_all уходил отдельной записью: на проводе
+// получались мелкие записи, по которым видна мозаика кадров MPX1. Теперь
+// байты копятся и уходят крупными записями 12–16 КиБ (у профиля «сайт» —
+// 1–4 КиБ) со случайным хвостом, без квантования.
+struct WireProfile {
+    bool browser = false;  // браузероподобный ClientHello
+    int rec_lo = 12288;    // нижняя граница полезной части TLS-записи
+    int rec_hi = 16184;    // верхняя: 16 КиБ минус случайный хвост
+    int tail_max = 200;    // случайный хвост к каждой записи, байт
+};
+
+WireProfile wireProfileFor(const QString& profile) {
+    WireProfile w;
+    if (profile == "video") {
+        w.browser = true;  // 12–16 КиБ, как у видеострима
+    } else if (profile == "http2_site") {
+        w.browser = true;
+        w.rec_lo = 1024;   // сайт: записи 1–4 КиБ + джиттер
+        w.rec_hi = 3896;
+    } else if (profile == "auto" || profile.isEmpty()) {
+        // В «авто» профиль выбирает узел, и по умолчанию это веб-профили
+        // (http2_site/video/...): браузерный отпечаток там уместнее, чем
+        // Schannel-клиент с фиксированным порядком шифров.
+        w.browser = true;
+    }
+    return w;
+}
+
+// На Windows Qt по умолчанию берёт Schannel: он не даёт ни порядка шифров, ни
+// групп. OpenSSL-плагин (windeployqt кладёт его в каталог tls/ рядом с exe)
+// даёт TLS 1.3, ALPN h2 и браузерный порядок шифров/групп. GREASE нет ни в
+// OpenSSL, ни в Schannel — это ограничение, а не забытый код.
+void ensureTlsBackend() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        if (QSslSocket::availableBackends().contains(QStringLiteral("openssl")))
+            QSslSocket::setActiveBackend(QStringLiteral("openssl"));
+    });
+}
+
+// Браузерный ClientHello в тех пределах, что даёт OpenSSL через Qt:
+// TLS 1.3 предлагается (TlsV1_2OrLater), ALPN h2, шифры в браузерном порядке
+// AES128-GCM → AES256-GCM → CHACHA20, группы X25519/P-256/P-384.
+void logTlsProbe(const QSslConfiguration& conf, const QSslSocket& sock, const WireProfile& wp,
+                 const QString& sni);
+
+void applyBrowserTls(QSslConfiguration& conf) {
+    conf.setProtocol(QSsl::TlsV1_2OrLater);
+    static const char* const kCiphers[] = {
+        "ECDHE-ECDSA-AES128-GCM-SHA256", "ECDHE-RSA-AES128-GCM-SHA256",
+        "ECDHE-ECDSA-AES256-GCM-SHA384", "ECDHE-RSA-AES256-GCM-SHA384",
+        "ECDHE-ECDSA-CHACHA20-POLY1305", "ECDHE-RSA-CHACHA20-POLY1305"};
+    QList<QSslCipher> want;
+    const QList<QSslCipher> supported = QSslConfiguration::supportedCiphers();
+    for (const char* name : kCiphers) {
+        for (const QSslCipher& c : supported) {
+            if (c.name().compare(QLatin1String(name), Qt::CaseInsensitive) == 0) {
+                want.push_back(c);
+                break;
+            }
+        }
+    }
+    if (!want.isEmpty()) conf.setCiphers(want);
+    // Группы: Qt описывает только классические кривые, X25519 в его списке
+    // может отсутствовать. Если так, не трогаем список вовсе: у OpenSSL по
+    // умолчанию браузерный порядок (X25519 + P-256 + P-384 и постквантовый
+    // гибрид), а урезание до одной P-384 сделало бы отпечаток редким.
+    QList<QSslEllipticCurve> curves;
+    bool hasX25519 = false;
+    for (const QSslEllipticCurve& c : QSslConfiguration::supportedEllipticCurves()) {
+        const QString n = c.shortName();
+        if (n == "X25519") hasX25519 = true;
+        if (n == "X25519" || n == "secp256r1" || n == "secp384r1") curves.push_back(c);
+    }
+    if (hasX25519 && !curves.isEmpty()) conf.setEllipticCurves(curves);
+}
+
 class ClientPipe : public mpx::BytePipe {
 public:
-    bool connect_host(const QString& host, quint16 port, bool insecure, const QString& tlsName = QString()) {
+    void set_profile(const WireProfile& wp) { prof_ = wp; }
+
+    bool connect_host(const QString& host, quint16 port, bool insecure,
+                      const QString& tlsName = QString(), const WireProfile& wp = WireProfile()) {
+        prof_ = wp;
+        ensureTlsBackend();
         QSslConfiguration conf = QSslConfiguration::defaultConfiguration();
         conf.setProtocol(QSsl::SecureProtocols);
         conf.setAllowedNextProtocols({QByteArrayLiteral("h2")});
+        if (prof_.browser) applyBrowserTls(conf);
         if (insecure) conf.setPeerVerifyMode(QSslSocket::VerifyNone);
         sock_.setProxy(QNetworkProxy::NoProxy);
         sock_.setSslConfiguration(conf);
@@ -143,6 +230,8 @@ public:
             err_ = sock_.errorString();
             return false;
         }
+        logTlsProbe(conf, sock_, prof_, sni);
+        target_ = next_target();
         return true;
     }
     int read_some(uint8_t* buf, int cap, int timeout_ms) override {
@@ -151,16 +240,22 @@ public:
         return (int)sock_.read(reinterpret_cast<char*>(buf), cap);
     }
     int write_all(const uint8_t* buf, int n) override {
-        int off = 0;
-        while (off < n) {
-            qint64 w = sock_.write(reinterpret_cast<const char*>(buf + off), n - off);
-            if (w < 0) return -1;
-            if (!sock_.waitForBytesWritten(8000)) return -1;
-            off += (int)w;
+        if (failed_) return -1;
+        if (n <= 0) return n;
+        if (out_.size() == off_) {
+            out_.clear();
+            off_ = 0;
+            since_ = std::chrono::steady_clock::now();
         }
-        return n;
+        out_.insert(out_.end(), buf, buf + (size_t)n);
+        return pump(false) ? n : -1;
     }
-    void close() override { sock_.disconnectFromHost(); }
+    void flush_pending(bool force) override { pump(force); }
+    void close() override {
+        // Не терять уже накопленное: досылаем и только потом рвём.
+        if (!failed_) pump(true);
+        sock_.disconnectFromHost();
+    }
     QString error() const { return err_; }
     QString peer_ip() const {
         QHostAddress a = sock_.peerAddress();
@@ -173,8 +268,86 @@ public:
     }
 
 private:
+    // Сколько держать неполную запись, чтобы дождаться соседних кадров:
+    // короткая пауза не мешает протоколу, но убирает мозаику мелких записей.
+    static std::chrono::milliseconds hold_ms() { return std::chrono::milliseconds(6); }
+
+    size_t next_target() {
+        const mpx::Bytes r = mpx::random_bytes(6);
+        const uint32_t a = (uint32_t)r[0] | ((uint32_t)r[1] << 8) | ((uint32_t)r[2] << 16) |
+                           ((uint32_t)r[3] << 24);
+        const uint32_t b = (uint32_t)r[4] | ((uint32_t)r[5] << 8);
+        int span = prof_.rec_hi - prof_.rec_lo + 1;
+        if (span < 1) span = 1;
+        const int base = prof_.rec_lo + (int)(a % (uint32_t)span);
+        const int tail = prof_.tail_max > 0 ? (int)(b % (uint32_t)(prof_.tail_max + 1)) : 0;
+        size_t t = (size_t)std::max(1, base + tail);
+        if (t > 16384) t = 16384;  // предел полезной части записи TLS
+        return t;
+    }
+
+    bool write_raw(size_t n) {
+        size_t sent = 0;
+        while (sent < n) {
+            const qint64 w = sock_.write(reinterpret_cast<const char*>(out_.data() + off_ + sent),
+                                         (qint64)(n - sent));
+            if (w <= 0) return false;
+            if (!sock_.waitForBytesWritten(8000)) return false;
+            sent += (size_t)w;
+        }
+        return true;
+    }
+
+    // Отправить готовые записи. force — не ждать накопления (короткие
+    // одноразовые запросы), иначе отдаём, когда набралась запись или вышло
+    // время удержания.
+    bool pump(bool force) {
+        if (failed_) return false;
+        while (true) {
+            if (target_ == 0) target_ = next_target();
+            size_t have = out_.size() - off_;
+            if (have == 0) {
+                out_.clear();
+                off_ = 0;
+                target_ = next_target();
+                since_ = {};
+                return true;
+            }
+            bool due = force || have >= target_;
+            if (!due) {
+                auto since = since_.time_since_epoch().count() != 0 ? since_
+                                                                   : std::chrono::steady_clock::now();
+                if (std::chrono::steady_clock::now() - since >= hold_ms()) due = true;
+            }
+            if (!due) return true;
+            const size_t n = have >= target_ ? target_ : have;
+            if (!write_raw(n)) {
+                failed_ = true;
+                return false;
+            }
+            off_ += n;
+            target_ = next_target();
+            since_ = std::chrono::steady_clock::now();
+            if (off_ == out_.size()) {
+                out_.clear();
+                off_ = 0;
+                since_ = {};
+            } else if (off_ >= (256u << 10)) {
+                out_.erase(out_.begin(), out_.begin() + (std::ptrdiff_t)off_);
+                off_ = 0;
+            }
+            if (force && (out_.size() - off_) < target_) return true;
+        }
+    }
+
     QSslSocket sock_;
     QString err_;
+    WireProfile prof_;
+    std::vector<uint8_t> out_;
+    size_t off_ = 0;
+    size_t target_ = 0;
+    std::chrono::steady_clock::time_point since_{};
+    bool failed_ = false;
 };
 
 struct Rule {
@@ -192,6 +365,9 @@ struct ChainCfg {
     QString skip_mode = "auto";
     // Профиль маскировки объявления: auto — узел выбирает сам.
     QString profile = "auto";
+    // Профиль, который узел подтвердил в ack (в «авто» — его выбор). От него
+    // зависят TLS-отпечаток и размеры записей на проводе.
+    QString eff_profile;
     // Версия протокола этого соединения: 0 — ещё не знаем, 1 — прежний
     // одиночный POST, 2 — общее соединение (H2Mux). В config.json не пишется.
     int proto = 0;
@@ -309,6 +485,7 @@ struct State {
     QString peer = "18443";
     int reannounce = 60;
     int rotate_sec = 0;
+    int mux_conn = 3;
     bool layout_changed = false;
     std::chrono::steady_clock::time_point last_rotate{};
     bool bypass_global = true;
@@ -482,6 +659,26 @@ void logm(const QString& m) {
     if (f.open(QIODevice::Append | QIODevice::Text)) f.write((line + "\n").toUtf8());
 }
 
+// Один раз в журнал: что реально получилось на TLS-рукопожатии. По этой
+// строке видно, применён ли браузерный порядок шифров/групп (OpenSSL
+// применяет, Schannel игнорирует) и какой протокол/ALPN согласованы.
+void logTlsProbe(const QSslConfiguration& conf, const QSslSocket& sock, const WireProfile& wp,
+                 const QString& sni) {
+    static std::atomic<int> calls{0};
+    if (calls.fetch_add(1) >= 12) return;
+    const QString proto = sock.sessionProtocol() == QSsl::TlsV1_3
+                              ? QString("TLS 1.3")
+                              : sock.sessionProtocol() == QSsl::TlsV1_2 ? QString("TLS 1.2")
+                                                                         : QString("иное");
+    logm(QString("TLS: %1 (%2), профиль %3, бэкенд %4, %5, шифр %6, ALPN %7, "
+                 "шифров задано %8, групп задано %9.")
+             .arg(sni, sock.peerAddress().toString(), wp.browser ? "браузерный" : "приложение",
+                  QSslSocket::activeBackend(), proto, sock.sessionCipher().name(),
+                  QString::fromLatin1(sock.sslConfiguration().nextNegotiatedProtocol()))
+             .arg(conf.ciphers().size())
+             .arg(conf.ellipticCurves().size()));
+}
+
 QStringList jstrings(const mpx::J* v) {
     QStringList out;
     if (!v) return out;
@@ -510,6 +707,7 @@ void save_state() {
     QString peer;
     int reannounce = 60;
     int rotate_sec = 0;
+    int mux_conn = 3;
     bool bypass = true, insecure = true;
     {
         std::lock_guard<std::mutex> g(S->mu);
@@ -518,6 +716,7 @@ void save_state() {
         peer = S->peer;
         reannounce = S->reannounce;
         rotate_sec = S->rotate_sec;
+        mux_conn = S->mux_conn;
         bypass = S->bypass_global;
         insecure = S->insecure;
     }
@@ -573,6 +772,7 @@ void save_state() {
                              {"peer_port", mpx::jstr(peer.toStdString())},
                              {"reannounce_sec", mpx::jnum(reannounce)},
                              {"rotate_sec", mpx::jnum(rotate_sec)},
+                             {"mux_conn", mpx::jnum(mux_conn)},
                              {"bypass_global", mpx::jbool(bypass)},
                              {"insecure_tls", mpx::jbool(insecure)}});
     QDir().mkpath(dataDir());
@@ -663,6 +863,10 @@ void load_state() {
     if (!j.str("peer_port").empty()) S->peer = QString::fromStdString(j.str("peer_port"));
     if (j.get("reannounce_sec")) S->reannounce = (int)j.num("reannounce_sec", 60);
     if (j.get("rotate_sec")) S->rotate_sec = (int)j.num("rotate_sec", 0);
+    // Сколько независимых TLS-соединений держать на цепочку (задача 3).
+    if (j.get("mux_conn")) S->mux_conn = (int)j.num("mux_conn", 3);
+    if (S->mux_conn < 2) S->mux_conn = 2;
+    if (S->mux_conn > 6) S->mux_conn = 6;
     if (j.get("bypass_global")) S->bypass_global = j.flag("bypass_global", true);
     if (S->reannounce < 15) S->reannounce = 15;
 }
@@ -741,11 +945,13 @@ QString dialTlsName(const ServerInfo& s, const QString& domain) {
     return s.connect_ip.trimmed().isEmpty() ? QString() : domain;
 }
 
-bool dialServer(ClientPipe& pipe, const ServerInfo& s, const QString& domain, bool insecure) {
+bool dialServer(ClientPipe& pipe, const ServerInfo& s, const QString& domain, bool insecure,
+                const WireProfile& wp = WireProfile()) {
     if (domain.isEmpty()) return false;
     quint16 port = portOf(s).toUShort();
     if (port == 0) port = 18443;
-    return pipe.connect_host(dialHost(s, domain), port, insecure, dialTlsName(s, domain));
+    pipe.set_profile(wp);
+    return pipe.connect_host(dialHost(s, domain), port, insecure, dialTlsName(s, domain), wp);
 }
 
 QString host_ip(const QString& host) {
@@ -761,24 +967,94 @@ QString host_ip(const QString& host) {
     return {};
 }
 
-// --- Общее соединение версии 2 (одно на цепочку) ---------------------------
+// --- Общие соединения версии 2 (несколько на цепочку) ----------------------
 // Ключ пула — идентификатор цепочки плюс первый узел: ротация, новый chain_id
-// или смена первого узла дают новый ключ, и announce_chain поднимает новый
-// TLS/HTTP2. Потоки прокси берут пул отсюда, поэтому объявление и данные не
-// плодят по соединению на каждый поток.
+// или смена первого узла дают новый ключ, и announce_chain поднимает новые
+// TLS/HTTP2-соединения.
+//
+// На цепочку держим N независимых соединений (по умолчанию 3, минимум 2):
+// объявление уходит в каждое, новые потоки раскидываются round-robin. Так на
+// проводе видно несколько параллельных TLS-соединений к одному узлу, как у
+// обычного браузера, а сбой одного соединения не рвёт остальные.
+struct MuxGroup {
+    QString key;
+    std::mutex mu;
+    std::vector<std::shared_ptr<mpx::H2Mux>> muxes;
+    size_t rr = 0;
+    std::chrono::steady_clock::time_point born = std::chrono::steady_clock::now();
+
+    // Следующее живое соединение по кругу. Пусто — все мертвы.
+    std::shared_ptr<mpx::H2Mux> pick() {
+        std::lock_guard<std::mutex> g(mu);
+        if (muxes.empty()) return {};
+        for (size_t i = 0; i < muxes.size(); i++) {
+            const size_t at = (rr + i) % muxes.size();
+            if (muxes[at] && muxes[at]->alive()) {
+                rr = (at + 1) % muxes.size();
+                return muxes[at];
+            }
+        }
+        return {};
+    }
+    void add(const std::shared_ptr<mpx::H2Mux>& m) {
+        if (!m) return;
+        std::lock_guard<std::mutex> g(mu);
+        muxes.push_back(m);
+    }
+    size_t aliveCount() {
+        std::lock_guard<std::mutex> g(mu);
+        size_t n = 0;
+        for (auto& m : muxes)
+            if (m && m->alive()) n++;
+        return n;
+    }
+    size_t size() {
+        std::lock_guard<std::mutex> g(mu);
+        return muxes.size();
+    }
+    std::vector<std::shared_ptr<mpx::H2Mux>> snapshot() {
+        std::lock_guard<std::mutex> g(mu);
+        return muxes;
+    }
+    // Убрать мёртвые из группы, вернув их закрыть вызывающему.
+    std::vector<std::shared_ptr<mpx::H2Mux>> pruneDead() {
+        std::vector<std::shared_ptr<mpx::H2Mux>> dead;
+        std::lock_guard<std::mutex> g(mu);
+        std::vector<std::shared_ptr<mpx::H2Mux>> keep;
+        for (auto& m : muxes) {
+            if (!m) continue;
+            if (m->alive()) keep.push_back(m);
+            else dead.push_back(m);
+        }
+        muxes.swap(keep);
+        if (rr >= muxes.size()) rr = 0;
+        return dead;
+    }
+    size_t streamCount() {
+        size_t n = 0;
+        for (auto& m : snapshot())
+            if (m) n += m->streamCount();
+        return n;
+    }
+    void closeAll() {
+        for (auto& m : snapshot())
+            if (m) m->close();
+    }
+};
+
 struct MuxRegistry {
     std::mutex mu;
     struct Entry {
-        std::shared_ptr<mpx::H2Mux> mux;
+        std::shared_ptr<MuxGroup> group;
         QString key;
     };
-    // Пул прежней цепочки после смены. Не рвём его сразу: потоки, начатые до
+    // Группа прежней цепочки после смены. Не рвём её сразу: потоки, начатые до
     // ротации, должны дожить до конца, иначе каждый переход рвёт загрузки.
     // Закрываем, когда потоков не осталось (с небольшим запасом) или когда
     // истекает срок жизни прежней цепочки на узле (150 с).
     struct Retired {
         int uid = 0;
-        std::shared_ptr<mpx::H2Mux> mux;
+        std::shared_ptr<MuxGroup> group;
         std::chrono::steady_clock::time_point born{};
         std::chrono::steady_clock::time_point until{};
     };
@@ -792,81 +1068,85 @@ QString muxKeyFor(const std::array<uint8_t, 16>& chain, const ServerInfo& srv, c
            portOf(srv) + "|" + srv.connect_ip.trimmed();
 }
 
-// Живой пул цепочки с тем же ключом. Мёртвый пул не возвращаем: его заменит
+// Живая группа цепочки с тем же ключом. Мёртвую не возвращаем: её заменит
 // следующее объявление.
-std::shared_ptr<mpx::H2Mux> muxGet(int uid, const QString& key) {
+std::shared_ptr<MuxGroup> muxGet(int uid, const QString& key) {
     std::lock_guard<std::mutex> g(g_mux.mu);
     auto it = g_mux.byUid.find(uid);
     if (it == g_mux.byUid.end() || it->second.key != key) return {};
-    if (!it->second.mux->alive()) return {};
-    return it->second.mux;
+    auto group = it->second.group;
+    if (!group || group->aliveCount() == 0) return {};
+    return group;
 }
 
-// Поставить новый пул вместо прежнего. Живой прежний не закрываем сразу —
+// Поставить новую группу вместо прежней. Живую прежнюю не закрываем сразу —
 // уводим в отставку, чтобы уже открытые потоки не оборвались на ровном месте.
-void muxInstall(int uid, const QString& key, const std::shared_ptr<mpx::H2Mux>& mux) {
-    std::shared_ptr<mpx::H2Mux> dead;
+void muxInstall(int uid, const QString& key, const std::shared_ptr<MuxGroup>& group) {
+    if (!group) return;
+    std::vector<std::shared_ptr<MuxGroup>> closeNow;
     {
         std::lock_guard<std::mutex> g(g_mux.mu);
         auto it = g_mux.byUid.find(uid);
         if (it != g_mux.byUid.end()) {
-            if (it->second.mux == mux) {
+            if (it->second.group == group) {
                 it->second.key = key;
                 return;
             }
-            std::shared_ptr<mpx::H2Mux> old = it->second.mux;
-            if (old->alive()) {
-                MuxRegistry::Retired r;
-                r.uid = uid;
-                r.mux = old;
-                r.born = std::chrono::steady_clock::now();
-                r.until = r.born + std::chrono::seconds(150);
-                g_mux.retired.push_back(r);
-            } else {
-                dead = old;
+            auto old = it->second.group;
+            if (old) {
+                if (old->aliveCount() > 0) {
+                    MuxRegistry::Retired r;
+                    r.uid = uid;
+                    r.group = old;
+                    r.born = std::chrono::steady_clock::now();
+                    r.until = r.born + std::chrono::seconds(150);
+                    g_mux.retired.push_back(r);
+                } else {
+                    closeNow.push_back(old);
+                }
             }
         }
-        g_mux.byUid[uid] = {mux, key};
+        g_mux.byUid[uid] = {group, key};
     }
-    if (dead) dead->close();
+    for (auto& g2 : closeNow) g2->closeAll();
 }
 
-// Закрыть отставные пулы, у которых кончились потоки или срок.
+// Закрыть отставные группы, у которых кончились потоки или срок.
 void muxPruneRetired() {
-    std::vector<std::shared_ptr<mpx::H2Mux>> closeNow;
+    std::vector<std::shared_ptr<MuxGroup>> closeNow;
     {
         std::lock_guard<std::mutex> g(g_mux.mu);
         auto now = std::chrono::steady_clock::now();
         std::vector<MuxRegistry::Retired> keep;
         for (const auto& r : g_mux.retired) {
-            bool emptyLongEnough = now - r.born >= std::chrono::seconds(10) && r.mux->streamCount() == 0;
-            if (now >= r.until || emptyLongEnough) closeNow.push_back(r.mux);
+            bool emptyLongEnough = now - r.born >= std::chrono::seconds(10) && r.group->streamCount() == 0;
+            if (now >= r.until || emptyLongEnough) closeNow.push_back(r.group);
             else keep.push_back(r);
         }
         g_mux.retired.swap(keep);
     }
-    for (auto& m : closeNow) m->close();
+    for (auto& grp : closeNow) grp->closeAll();
 }
 
-// Закрыть конкретное соединение, только если оно лежит в реестре под этим uid.
+// Закрыть конкретную группу, только если она лежит в реестре под этим uid.
 // Соседнюю (прежнюю) цепочку того же uid не трогаем.
-void muxDropIf(int uid, const std::shared_ptr<mpx::H2Mux>& mux) {
-    if (!mux) return;
+void muxDropIf(int uid, const std::shared_ptr<MuxGroup>& group) {
+    if (!group) return;
     bool ours = false;
     {
         std::lock_guard<std::mutex> g(g_mux.mu);
         auto it = g_mux.byUid.find(uid);
-        if (it != g_mux.byUid.end() && it->second.mux == mux) {
+        if (it != g_mux.byUid.end() && it->second.group == group) {
             g_mux.byUid.erase(it);
             ours = true;
         }
     }
-    if (ours) mux->close();
+    if (ours) group->closeAll();
 }
 
-// Закрыть соединения цепочек, которых больше нет в рабочем наборе.
+// Закрыть группы цепочек, которых больше нет в рабочем наборе.
 void muxPrune(const std::vector<int>& keep) {
-    std::vector<std::shared_ptr<mpx::H2Mux>> old;
+    std::vector<std::shared_ptr<MuxGroup>> old;
     {
         std::lock_guard<std::mutex> g(g_mux.mu);
         for (auto it = g_mux.byUid.begin(); it != g_mux.byUid.end();) {
@@ -874,7 +1154,7 @@ void muxPrune(const std::vector<int>& keep) {
                 ++it;
                 continue;
             }
-            old.push_back(it->second.mux);
+            old.push_back(it->second.group);
             it = g_mux.byUid.erase(it);
         }
         for (auto it = g_mux.retired.begin(); it != g_mux.retired.end();) {
@@ -882,11 +1162,11 @@ void muxPrune(const std::vector<int>& keep) {
                 ++it;
                 continue;
             }
-            old.push_back(it->mux);
+            old.push_back(it->group);
             it = g_mux.retired.erase(it);
         }
     }
-    for (auto& m : old) m->close();
+    for (auto& grp : old) grp->closeAll();
 }
 
 void muxCloseAll() { muxPrune({}); }
@@ -959,7 +1239,8 @@ void publish_hop_ips(std::vector<ChainCfg>& chains, const std::vector<ServerInfo
         }
 }
 
-bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const QString& peer, bool insecure, bool bypass_global, int reannounce_sec) {
+bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const QString& peer, bool insecure,
+                    bool bypass_global, int reannounce_sec, int want_conns) {
     if (c.hops.empty()) { c.status = "Нет звеньев"; logm("«" + c.name + "»: в маршруте нет звеньев, подключение пропущено."); return false; }
     std::vector<int> old_picks;
     for (auto& h : c.hops) {
@@ -1125,26 +1406,43 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
     mpx::append_frame(req, f);
     pad_random(req, c.live, face);
     // --- транспорт --------------------------------------------------------
-    // v2: объявление и данные — потоки одного общего соединения цепочки.
-    // v1 (сервер 0.4.x, ack без v/mux): прежний одиночный POST на соединение.
+    // v2: объявление и данные — потоки нескольких общих соединений цепочки
+    // (N = want_conns, по умолчанию 3, минимум 2). v1 (сервер 0.4.x, ack без
+    // v/mux): прежний одиночный POST на соединение.
     QString mux_key = muxKeyFor(c.live, first, first_domain);
-    std::shared_ptr<mpx::H2Mux> pool;
-    // Штатное переобъявление идёт по уже открытому соединению, а не поднимает
-    // новое: иначе каждое объявление рвало живые потоки и провоцировало шторм.
-    if (c.proto == 2) pool = muxGet(c.uid, mux_key);
+    // Профиль влияет и на TLS-рукопожатие, и на размеры записей на проводе.
+    const WireProfile wire = wireProfileFor(c.profile);
+    {
+        static bool loggedShape = false;
+        if (!loggedShape) {
+            loggedShape = true;
+            logm(QString("Профиль провода: «%1», браузерный=%2, записи %3–%4 Б.")
+                     .arg(c.profile)
+                     .arg(wire.browser ? "да" : "нет")
+                     .arg(wire.rec_lo)
+                     .arg(wire.rec_hi));
+        }
+    }
+    std::shared_ptr<MuxGroup> group;
+    // Штатное переобъявление идёт по уже открытым соединениям: новые
+    // поднимаем только вместо сломанных, иначе каждое объявление рвало живые
+    // потоки и провоцировало шторм TLS-рукопожатий.
+    if (c.proto == 2) group = muxGet(c.uid, mux_key);
+    if (!group) group = std::make_shared<MuxGroup>();
+    group->key = mux_key;
     bool usedPool = false;
     std::string why;
     QString firstPeerIp;
 
-    auto ensurePool = [&]() -> bool {
-        if (pool && pool->alive()) return true;
+    auto makeMux = [&]() -> std::shared_ptr<mpx::H2Mux> {
         auto mux = std::make_shared<mpx::H2Mux>();
         ServerInfo fs = first;
         QString fd = first_domain;
         bool ins = insecure;
-        mpx::H2Mux::DialFn dial = [fs, fd, ins]() -> mpx::BytePipe* {
+        WireProfile wp = wire;
+        mpx::H2Mux::DialFn dial = [fs, fd, ins, wp]() -> mpx::BytePipe* {
             auto* p = new ClientPipe;
-            if (!dialServer(*p, fs, fd, ins)) {
+            if (!dialServer(*p, fs, fd, ins, wp)) {
                 delete p;
                 return nullptr;
             }
@@ -1152,41 +1450,40 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
         };
         if (!mux->open(dial, first_domain.toStdString(), "/api/v1/sync", "application/json")) {
             mux->close();
-            return false;
+            return {};
         }
-        pool = mux;
-        return true;
+        return mux;
     };
 
-    auto dropLocalPool = [&]() {
-        if (!pool) return;
-        // Зарегистрированный пул не рвём из-за неудачного объявления: им ещё
-        // пользуются потоки. Закроем его ниже, только если сервер окажется v1.
+    auto dropLocalGroup = [&]() {
+        if (!group) return;
+        // Зарегистрированную группу не рвём из-за неудачного объявления: ею
+        // ещё пользуются потоки. Закроем её ниже, только если сервер окажется v1.
         bool registered = false;
         {
             std::lock_guard<std::mutex> g(g_mux.mu);
             auto it = g_mux.byUid.find(c.uid);
-            if (it != g_mux.byUid.end() && it->second.mux == pool) registered = true;
+            if (it != g_mux.byUid.end() && it->second.group == group) registered = true;
         }
         if (registered) return;
-        pool->close();
-        pool.reset();
+        group->closeAll();
+        group.reset();
     };
 
-    auto dropPoolForced = [&]() {
-        if (!pool) return;
-        muxDropIf(c.uid, pool);
-        pool->close();
-        pool.reset();
+    auto dropGroupForced = [&]() {
+        if (!group) return;
+        muxDropIf(c.uid, group);
+        group->closeAll();
+        group.reset();
     };
 
-    auto announceOverPool = [&](mpx::Frame& ack) -> bool {
-        if (!ensurePool()) { why = "не удалось установить защищённое соединение"; return false; }
-        int32_t sid = pool->openStream(face_path, face_type);
-        if (sid < 0) { why = "сервер не открыл поток"; return false; }
-        if (!pool->writeStream(sid, req.data(), req.size())) {
-            pool->closeStream(sid);
-            why = "сервер не принял подключение";
+    // Одно объявление по одному соединению.
+    auto announceOne = [&](const std::shared_ptr<mpx::H2Mux>& mux, mpx::Frame* out) -> bool {
+        if (!mux || !mux->alive()) return false;
+        int32_t sid = mux->openStream(face_path, face_type);
+        if (sid < 0) return false;
+        if (!mux->writeStream(sid, req.data(), req.size())) {
+            mux->closeStream(sid);
             return false;
         }
         mpx::Bytes resp;
@@ -1194,21 +1491,73 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         bool got = false;
         while (std::chrono::steady_clock::now() < deadline) {
-            if (mpx::take_frame(resp, ack)) { got = true; break; }
-            int n = pool->readStream(sid, buf, sizeof(buf), 200);
+            mpx::Frame tmp;
+            if (mpx::take_frame(resp, tmp)) {
+                if (out) *out = std::move(tmp);
+                got = true;
+                break;
+            }
+            int n = mux->readStream(sid, buf, sizeof(buf), 200);
             if (n > 0) resp.insert(resp.end(), buf, buf + n);
-            else if (n == 0) { if (mpx::take_frame(resp, ack)) got = true; break; }
-            else if (n == -1) break;
+            else if (n == 0) {
+                if (mpx::take_frame(resp, tmp)) {
+                    if (out) *out = std::move(tmp);
+                    got = true;
+                }
+                break;
+            } else if (n == -1) {
+                break;
+            }
         }
-        pool->closeStream(sid);
-        if (!got) why = "сервер не ответил";
+        mux->closeStream(sid);
         return got;
+    };
+
+    // Объявить во всех живых соединениях группы и добрать её до want_conns.
+    // Чинится только сломанное: живые соединения не пересоздаются.
+    auto announceOverGroup = [&](mpx::Frame& ack) -> bool {
+        for (auto& dead : group->pruneDead()) {
+            logm(QString("«%1»: соединение с %2 потеряно, поднимаю замену.").arg(c.name, first_domain));
+            dead->close();
+        }
+        int okCount = 0;
+        auto attempt = [&](const std::shared_ptr<mpx::H2Mux>& mux) -> bool {
+            mpx::Frame got;
+            if (!announceOne(mux, &got)) return false;
+            if (ack.payload.empty()) ack = std::move(got);
+            okCount++;
+            return true;
+        };
+        for (auto& mux : group->snapshot()) {
+            if (!mux->alive()) { mux->close(); continue; }
+            // Медленный ack на живом соединении — не повод его рвать: по нему
+            // может идти загрузка пользователя. Повторим объявление в
+            // следующий срок, а не устроим шторм TLS-рукопожатий.
+            attempt(mux);
+        }
+        for (auto& dead : group->pruneDead()) dead->close();
+        int guard = 0;
+        while (group->aliveCount() < (size_t)want_conns && guard++ < want_conns + 2) {
+            auto mux = makeMux();
+            if (!mux) continue;
+            if (!attempt(mux)) {
+                mux->close();
+                continue;
+            }
+            group->add(mux);
+        }
+        const int need = std::min(want_conns, 2);
+        // Достаточно одного подтверждения (в нём session и признак v2), но
+        // живых соединений в группе должно быть не меньше двух.
+        const bool enough = okCount >= 1 && (int)group->aliveCount() >= need;
+        if (!enough) why = "не удалось объявить маршрут и держать два соединения";
+        return enough;
     };
 
     // Прежний путь v1: отдельное соединение и один POST, как в клиенте 0.4.x.
     auto announceOverPost = [&](mpx::Frame& ack) -> bool {
         ClientPipe pipe;
-        if (!dialServer(pipe, first, first_domain, insecure)) { why = "нет связи с первым сервером"; return false; }
+        if (!dialServer(pipe, first, first_domain, insecure, wire)) { why = "нет связи с первым сервером"; return false; }
         mpx::H2Post post(&pipe);
         if (!post.open(first_domain.toStdString(), face_path, face_type)) { why = "сервер не принял маршрут"; return false; }
         if (!post.write(req.data(), req.size())) { why = "Связь оборвалась"; return false; }
@@ -1228,9 +1577,9 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
     mpx::Frame ackf;
     bool announced = false;
     if (c.proto == 2) {
-        announced = announceOverPool(ackf);
+        announced = announceOverGroup(ackf);
         usedPool = announced;
-        if (!announced) dropLocalPool();
+        if (!announced) dropLocalGroup();
     }
     if (!announced) {
         if (!announceOverPost(ackf))
@@ -1241,26 +1590,32 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
     if (!ok) return fail("не удалось прочитать ответ сервера");
     if (!ack.str("error").empty()) return fail(QString::fromStdString(ack.str("error")));
 
+    // Действующий профиль выбирает узел; запоминаем его для журнала/настроек.
+    {
+        const QString eff = QString::fromStdString(ack.str("profile"));
+        if (coverProfileKnown(eff)) c.eff_profile = eff;
+    }
+
     // Мультиплекс включаем, только если сервер прямо подтвердил версию 2.
     int ackV = ack.get("v") ? (int)ack.num("v", 1) : 1;
     int ackMux = ack.get("mux") ? (int)ack.num("mux", 0) : (ackV >= 2 ? 1 : 0);
     bool muxAck = ackV >= 2 && ackMux >= 1;
     if (muxAck && !usedPool) {
-        // Сервер умеет v2, а объявились ещё одиночным POST. Поднимаем общее
-        // соединение и повторяем объявление уже в нём: дальше цепочка живёт
-        // одним TLS-соединением, а не новым на каждый поток.
+        // Сервер умеет v2, а объявились ещё одиночным POST. Поднимаем общие
+        // соединения и повторяем объявление уже в них: дальше цепочка живёт
+        // несколькими TLS-соединениями, а не новым на каждый поток.
         mpx::Frame poolAck;
-        if (announceOverPool(poolAck)) {
+        if (announceOverGroup(poolAck)) {
             bool ok2 = false;
             mpx::J a2 = mpx::J::parse(std::string(poolAck.payload.begin(), poolAck.payload.end()), &ok2);
             if (ok2 && a2.str("error").empty()) c.proto = 2;
-            else { dropLocalPool(); c.proto = 1; }
-        } else { dropLocalPool(); c.proto = 1; }
+            else { dropLocalGroup(); c.proto = 1; }
+        } else { dropLocalGroup(); c.proto = 1; }
     } else if (muxAck && usedPool) {
         c.proto = 2;
     } else {
-        // Сервер не подтвердил v2 — общее соединение не нужно.
-        dropPoolForced();
+        // Сервер не подтвердил v2 — общие соединения не нужны.
+        dropGroupForced();
         c.proto = 1;
     }
 
@@ -1296,23 +1651,24 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
             mpx::append_frame(enc, cf);
             return send(enc);
         };
-        if (c.proto == 2 && pool && pool->alive()) {
-            // Проба — отдельным потоком того же общего соединения.
-            int32_t sid = pool->openStream("/api/v1/sync", "application/json");
+        auto probeMux = c.proto == 2 && group ? group->pick() : nullptr;
+        if (c.proto == 2 && probeMux && probeMux->alive()) {
+            // Проба — отдельным потоком одного из общих соединений.
+            int32_t sid = probeMux->openStream("/api/v1/sync", "application/json");
             if (sid >= 0) {
                 started = true;
-                probeOk = sendControl([&](const mpx::Bytes& enc) { return pool->writeStream(sid, enc.data(), enc.size()); });
+                probeOk = sendControl([&](const mpx::Bytes& enc) { return probeMux->writeStream(sid, enc.data(), enc.size()); });
                 if (probeOk) {
                     uint8_t pbuf[512];
-                    int pn = pool->readStream(sid, pbuf, sizeof(pbuf), 1500);
+                    int pn = probeMux->readStream(sid, pbuf, sizeof(pbuf), 1500);
                     if (pn == -1) probeOk = false;
                 }
-                pool->closeStream(sid);
+                probeMux->closeStream(sid);
             }
         } else {
             ClientPipe probePipe;
             mpx::H2Post probe(&probePipe);
-            started = dialServer(probePipe, first, first_domain, insecure) &&
+            started = dialServer(probePipe, first, first_domain, insecure, wire) &&
                       probe.open(first_domain.toStdString(), "/api/v1/sync", "application/json");
             if (started) {
                 probeOk = sendControl([&](const mpx::Bytes& enc) { return probe.write(enc.data(), enc.size()); });
@@ -1346,10 +1702,10 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
             c.hops[hi].live_for = c.hops[hi].domain;
         }
     }
-    // Пул ставим только после успешной проверки: прежний уходит в отставку,
-    // его начатые потоки доживают, новые идут уже в новый пул.
-    if (c.proto == 2 && pool && pool->alive()) muxInstall(c.uid, mux_key, pool);
-    else if (pool) dropPoolForced();
+    // Группу ставим только после успешной проверки: прежняя уходит в
+    // отставку, её начатые потоки доживают, новые идут уже в новую.
+    if (c.proto == 2 && group && group->aliveCount() > 0) muxInstall(c.uid, mux_key, group);
+    else if (group) dropGroupForced();
     // Ротация удалась — снимаем пометку о прошлом неудачном выборе.
     if (rotate)
         for (auto& h : c.hops) {
@@ -1375,6 +1731,7 @@ void announce_all() {
     QString peer;
     bool insecure = true, bypass = true, on = false;
     int every = 60;
+    int want_conns = 3;
     {
         std::lock_guard<std::mutex> g(S->mu);
         on = S->enabled;
@@ -1384,6 +1741,7 @@ void announce_all() {
         insecure = S->insecure;
         bypass = S->bypass_global;
         every = S->reannounce;
+        want_conns = S->mux_conn;
     }
     publish_hop_ips(chains, servers);
     if (!on) {
@@ -1427,9 +1785,9 @@ void announce_all() {
                     }
                 }
         }
-        announce_chain(c, servers, peer, insecure, bypass, every);
+        announce_chain(c, servers, peer, insecure, bypass, every, want_conns);
     }
-    std::vector<std::shared_ptr<mpx::H2Mux>> staleMux;
+    std::vector<std::shared_ptr<MuxGroup>> staleMux;
     {
         std::lock_guard<std::mutex> g(S->mu);
         bool any = false, bad = false, deg = false;
@@ -1456,6 +1814,7 @@ void announce_all() {
                 dst.next_try = src.next_try;
                 dst.fail_streak = src.fail_streak;
                 dst.proto = src.proto;
+                dst.eff_profile = src.eff_profile;
                 if (dst.force_gen < src.force_gen) dst.force_gen = src.force_gen;
                 dst.status = src.status;
                 dst.hops = src.hops;
@@ -1474,7 +1833,7 @@ void announce_all() {
                 ++it;
                 continue;
             }
-            staleMux.push_back(it->second.mux);
+            staleMux.push_back(it->second.group);
             it = g_mux.byUid.erase(it);
         }
         for (auto it = g_mux.retired.begin(); it != g_mux.retired.end();) {
@@ -1482,13 +1841,13 @@ void announce_all() {
                 ++it;
                 continue;
             }
-            staleMux.push_back(it->mux);
+            staleMux.push_back(it->group);
             it = g_mux.retired.erase(it);
         }
     }
     // Закрываем вне S->mu: close() ждёт поток-насос, а он не должен упираться
     // в блокировки состояния приложения.
-    for (auto& m : staleMux) m->close();
+    for (auto& grp : staleMux) grp->closeAll();
     muxPruneRetired();
 }
 
@@ -2524,7 +2883,10 @@ struct TunChainRef {
     int uid = 0;
     std::array<uint8_t, 16> chain{};
     mpx::Bytes session;
-    std::shared_ptr<mpx::H2Mux> pool;
+    // Группа общих соединений цепочки: поток берёт любое живое по кругу.
+    std::shared_ptr<MuxGroup> pool;
+    // Профиль провода (TLS-отпечаток и размеры записей) этой цепочки.
+    WireProfile wire;
     bool udp_ok = false;
     // Параметры первого узла: нужны, чтобы поднять отдельное соединение для
     // DNS (см. tunDnsPoolFor) — общий пул занят пользовательским трафиком.
@@ -2572,13 +2934,14 @@ bool tunPickChain(TunChainRef* out) {
         QString domain = hop.domain;
         if (domain.isEmpty() && !srv->domains.isEmpty()) domain = srv->domains.first();
         if (domain.isEmpty()) continue;
-        std::shared_ptr<mpx::H2Mux> pool = muxGet(pick->uid, muxKeyFor(pick->live, *srv, domain));
-        if (!pool || !pool->alive()) continue;
+        std::shared_ptr<MuxGroup> pool = muxGet(pick->uid, muxKeyFor(pick->live, *srv, domain));
+        if (!pool || pool->aliveCount() == 0) continue;
         out->ok = true;
         out->uid = pick->uid;
         out->chain = pick->live;
         out->session = pick->session;
         out->pool = pool;
+        out->wire = wireProfileFor(pick->profile);
         out->udp_ok = pick->udp_ok;
         out->srv = *srv;
         out->domain = domain;
@@ -2614,9 +2977,10 @@ std::shared_ptr<mpx::H2Mux> tunDnsPoolCreateLocked(const TunChainRef& ref) {
     ServerInfo s = ref.srv;
     QString domain = ref.domain;
     bool insecure = ref.insecure;
-    mpx::H2Mux::DialFn dial = [s, domain, insecure]() -> mpx::BytePipe* {
+    WireProfile wp = ref.wire;
+    mpx::H2Mux::DialFn dial = [s, domain, insecure, wp]() -> mpx::BytePipe* {
         auto* p = new ClientPipe;
-        if (!dialServer(*p, s, domain, insecure)) {
+        if (!dialServer(*p, s, domain, insecure, wp)) {
             delete p;
             return nullptr;
         }
@@ -2870,24 +3234,34 @@ bool tunSendSealed(const std::shared_ptr<mpx::H2Mux>& pool, int32_t sid,
 }
 
 // Открыть поток общего соединения и послать kControl с JSON-описанием.
-bool tunOpenControl(const TunChainRef& ref, const QByteArray& meta, int32_t* sid) {
+// muxOut — соединение, на котором открыт поток: читать и закрывать его нужно
+// там же, ведь новые потоки раскидываются по группе round-robin.
+bool tunOpenControl(const TunChainRef& ref, const QByteArray& meta, int32_t* sid,
+                    std::shared_ptr<mpx::H2Mux>* muxOut = nullptr) {
     if (!ref.ok || !ref.pool || ref.session.size() != 32) return false;
-    int32_t id = ref.pool->openStream("/api/v1/sync", "application/json");
+    auto mux = ref.pool->pick();
+    if (!mux) {
+        chainNeedsReannounce(ref.uid, ref.chain);
+        return false;
+    }
+    int32_t id = mux->openStream("/api/v1/sync", "application/json");
     if (id < 0) {
         chainNeedsReannounce(ref.uid, ref.chain);
         return false;
     }
-    if (!tunSendSealed(ref.pool, id, ref.session.data(), ref.chain, mpx::kControl,
+    if (!tunSendSealed(mux, id, ref.session.data(), ref.chain, mpx::kControl,
                        (const uint8_t*)meta.data(), (size_t)meta.size())) {
-        ref.pool->closeStream(id);
+        mux->closeStream(id);
         return false;
     }
+    if (muxOut) *muxOut = mux;
     *sid = id;
     return true;
 }
 
-bool tunSendData(const TunChainRef& ref, int32_t sid, const uint8_t* data, size_t len) {
-    return tunSendSealed(ref.pool, sid, ref.session.data(), ref.chain, mpx::kData, data, len);
+bool tunSendData(const std::shared_ptr<mpx::H2Mux>& mux, const TunChainRef& ref, int32_t sid,
+                 const uint8_t* data, size_t len) {
+    return tunSendSealed(mux, sid, ref.session.data(), ref.chain, mpx::kData, data, len);
 }
 
 // DNS через UDP-релей цепочки (kControl proto=udp, кадр = датаграмма).
@@ -2900,15 +3274,16 @@ bool dnsOverUdp(const TunChainRef& ref, const uint8_t* query, int len,
         if (why) *why = text;
     };
     int32_t sid = -1;
+    std::shared_ptr<mpx::H2Mux> mux;
     if (!tunOpenControl(ref, QByteArray("{\"proto\":\"udp\",\"target\":\"") +
-                                 QByteArray(kDnsTarget) + QByteArray("\"}"), &sid)) {
+                                 QByteArray(kDnsTarget) + QByteArray("\"}"), &sid, &mux)) {
         setWhy("не удалось открыть UDP-соединение через маршрут");
         return false;
     }
     bool got = false;
-    if (!tunSendData(ref, sid, query, (size_t)len)) {
+    if (!tunSendData(mux, ref, sid, query, (size_t)len)) {
         setWhy("не удалось отправить UDP-запрос");
-        ref.pool->closeStream(sid);
+        mux->closeStream(sid);
         return false;
     }
     {
@@ -2920,7 +3295,7 @@ bool dnsOverUdp(const TunChainRef& ref, const uint8_t* query, int len,
             int wait = (int)std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
             if (wait < 1) wait = 1;
             uint8_t buf[4096];
-            int n = ref.pool->readStream(sid, buf, sizeof(buf), wait);
+            int n = mux->readStream(sid, buf, sizeof(buf), wait);
             if (n > 0) raw.insert(raw.end(), buf, buf + n);
             mpx::Frame fr;
             bool stop = false;
@@ -2954,7 +3329,7 @@ bool dnsOverUdp(const TunChainRef& ref, const uint8_t* query, int len,
             }
         }
     }
-    ref.pool->closeStream(sid);
+    mux->closeStream(sid);
     if (!got && why && why->isEmpty())
         setWhy(QString("нет ответа за %1 мс (UDP)")
                    .arg(timeout_ms > 0 ? timeout_ms : kDnsUdpTimeoutMs));
@@ -2968,8 +3343,9 @@ bool dnsOverTcp(const TunChainRef& ref, const uint8_t* query, int len,
         if (why) *why = text;
     };
     int32_t sid = -1;
+    std::shared_ptr<mpx::H2Mux> mux;
     if (!tunOpenControl(ref, QByteArray("{\"proto\":\"tcp\",\"target\":\"") +
-                                 QByteArray(kDnsTarget) + QByteArray("\"}"), &sid)) {
+                                 QByteArray(kDnsTarget) + QByteArray("\"}"), &sid, &mux)) {
         setWhy("не удалось открыть соединение через маршрут");
         return false;
     }
@@ -2979,9 +3355,9 @@ bool dnsOverTcp(const TunChainRef& ref, const uint8_t* query, int len,
     msg.push_back((uint8_t)((len >> 8) & 0xFF));
     msg.push_back((uint8_t)(len & 0xFF));
     msg.insert(msg.end(), query, query + len);
-    if (!tunSendData(ref, sid, msg.data(), msg.size())) {
+    if (!tunSendData(mux, ref, sid, msg.data(), msg.size())) {
         setWhy("не удалось отправить запрос");
-        ref.pool->closeStream(sid);
+        mux->closeStream(sid);
         return false;
     }
     {
@@ -2994,7 +3370,7 @@ bool dnsOverTcp(const TunChainRef& ref, const uint8_t* query, int len,
             int wait = (int)std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
             if (wait < 1) wait = 1;
             uint8_t buf[4096];
-            int n = ref.pool->readStream(sid, buf, sizeof(buf), wait);
+            int n = mux->readStream(sid, buf, sizeof(buf), wait);
             if (n > 0) raw.insert(raw.end(), buf, buf + n);
             mpx::Frame fr;
             bool stop = false;
@@ -3030,7 +3406,7 @@ bool dnsOverTcp(const TunChainRef& ref, const uint8_t* query, int len,
             }
         }
     }
-    ref.pool->closeStream(sid);
+    mux->closeStream(sid);
     if (!got && why && why->isEmpty())
         setWhy(QString("нет ответа за %1 мс (TCP)")
                    .arg(timeout_ms > 0 ? timeout_ms : kDnsTcpTimeoutMs));
@@ -3056,9 +3432,11 @@ public:
         // раньше каждый SYN мог вставать на секунды, а стек (и TUN-поток)
         // всё это время стоял.
         if (!ref_.ok || !ref_.pool || !usable()) { noteFail(); return false; }
+        auto mux = ref_.pool->pick();
+        if (!mux) { noteFail(); return false; }
         auto* f = new (std::nothrow) TunTcpFlow();
         if (!f) return false;
-        f->pool = ref_.pool;
+        f->pool = mux;
         f->chain = ref_.chain;
         std::memcpy(f->key, ref_.session.data(), 32);
         f->sid = f->pool->openStream("/api/v1/sync", "application/json");
@@ -3132,9 +3510,11 @@ public:
             noteFail();
             return false;
         }
+        auto mux = ref_.pool->pick();
+        if (!mux) { noteFail(); return false; }
         auto* f = new (std::nothrow) TunUdpFlow();
         if (!f) return false;
-        f->pool = ref_.pool;
+        f->pool = mux;
         f->chain = ref_.chain;
         std::memcpy(f->key, ref_.session.data(), 32);
         f->sid = f->pool->openStream("/api/v1/sync", "application/json");
@@ -3211,7 +3591,13 @@ public:
         // tunDnsPoolFor). Если отдельного соединения нет — общий пул, как
         // раньше.
         TunChainRef dnsRef = ref;
-        if (ref.dnsPool && ref.dnsPool->alive()) dnsRef.pool = ref.dnsPool;
+        if (ref.dnsPool && ref.dnsPool->alive()) {
+            // Отдельное соединение для DNS оборачиваем в группу из одного
+            // элемента: дальше весь код работает с группой единообразно.
+            auto only = std::make_shared<MuxGroup>();
+            only->add(ref.dnsPool);
+            dnsRef.pool = only;
+        }
         const auto started = tunNow();
         auto elapsedMs = [&] {
             return (int)std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -3268,7 +3654,9 @@ public:
     }
 
 private:
-    bool usable() const { return ref_.ok && ref_.pool && ref_.pool->alive() && ref_.session.size() == 32; }
+    bool usable() const {
+        return ref_.ok && ref_.pool && ref_.pool->aliveCount() > 0 && ref_.session.size() == 32;
+    }
 
     void noteFail() {
         auto now = tunNow();
@@ -5658,6 +6046,7 @@ public:
         std::array<uint8_t, 16> chain{};
         mpx::Bytes sess;
         QString peer;
+        QString chainProfile;
         bool insecure = true;
         bool found = false;
         bool muxProto = false;
@@ -5677,6 +6066,7 @@ public:
                     }
                     chain = c.live;
                     sess = c.session;
+                    chainProfile = c.profile;
                     muxProto = (c.proto == 2);
                     if (!c.hops[0].domain.isEmpty()) srv.domains = QStringList{c.hops[0].domain};
                     found = !srv.id.isEmpty();
@@ -5695,8 +6085,10 @@ public:
             return;
         }
         QString domain = srv.domains.isEmpty() ? QString() : srv.domains.first();
+        const WireProfile wire = wireProfileFor(chainProfile);
         if (muxProto) {
-            std::shared_ptr<mpx::H2Mux> pool = muxGet(wantUid, muxKeyFor(chain, srv, domain));
+            auto group = muxGet(wantUid, muxKeyFor(chain, srv, domain));
+            auto pool = group ? group->pick() : std::shared_ptr<mpx::H2Mux>();
             if (!pool) {
                 // Общее соединение ещё не готово или умерло. Локальный прокси
                 // не держим в ожидании: идём прежним одиночным POST и просим
@@ -5716,7 +6108,7 @@ public:
             }
         }
         ClientPipe pipe;
-        if (!dialServer(pipe, srv, domain, insecure)) {
+        if (!dialServer(pipe, srv, domain, insecure, wire)) {
             local->write("HTTP/1.1 502 Upstream\r\nContent-Length: 0\r\n\r\n");
             local->disconnectFromHost();
             logm("Нет связи с сервером " + domain + ".");
@@ -6271,6 +6663,7 @@ QPixmap menuIcon(const QString& kind, const QColor& ink) {
 struct PingJob {
     int uid = 0;
     QString domain, port, connect_ip;
+    QString profile;
     bool insecure = true;
     std::array<uint8_t, 16> chain{};
     mpx::Bytes session;
@@ -6333,7 +6726,8 @@ public:
         }
         ClientPipe pipe;
         if (!pipe.connect_host(job.connect_ip.trimmed().isEmpty() ? job.domain : job.connect_ip.trimmed(),
-                               job.port.toUShort(), job.insecure, job.domain)) return -2;
+                               job.port.toUShort(), job.insecure, job.domain, wireProfileFor(job.profile)))
+            return -2;
         mpx::H2Post post(&pipe);
         if (!post.open(job.domain.toStdString(), "/api/v1/sync", "application/json")) return -2;
         auto send = [&](uint8_t type, const QByteArray& plain) {
@@ -6369,6 +6763,42 @@ public:
 };
 
 static bool g_tunSkipConfirm = false;  // авто-включение TUN (--tun-on) без диалога
+
+// Пинг узла в списке серверов БЕЗ «голого» TCP-подключения. Раньше здесь был
+// QTcpSocket::connectToHost на :18443 без TLS: узел отвечал 7-байтным
+// TLS-alert, и на проводе это выглядело как чужой сканер. Теперь — обычное
+// TLS-рукопожатие с тем же SNI/ALPN, что у основного канала, и короткий
+// HTTP/2-запрос GET /health. Отдельное соединение живёт миллисекунды.
+class ServerTlsPing : public QThread {
+public:
+    QString key, host, tlsName;
+    int port = 0;
+    WireProfile wire;
+    QString error;
+    int result = -2;  // мс или -2 (не отвечает)
+
+    void run() override {
+        const auto t0 = std::chrono::steady_clock::now();
+        ClientPipe pipe;
+        if (!pipe.connect_host(host, (quint16)port, true, tlsName, wire)) {
+            error = pipe.error();
+            result = -2;
+            return;
+        }
+        // Рукопожатие уже доказало связь; запрос нужен, чтобы узел увидел
+        // обычный TLS-трафик, а не обрыв после хендшейка.
+        mpx::H2Post post(&pipe);
+        post.set_accept_any_status(true);
+        if (post.open(tlsName.isEmpty() ? host.toStdString() : tlsName.toStdString(), "/health",
+                      "application/json", "GET")) {
+            uint8_t buf[512];
+            post.read_some(buf, sizeof(buf), 800);
+        }
+        result = std::max(1, (int)std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - t0).count());
+    }
+};
+
 class Win : public QMainWindow {
 public:
     // Автотест: включить TUN после старта (--tun-on), только если режим доступен.
@@ -7352,6 +7782,9 @@ public:
         QString cc, country;
         bool geoBusy = false;
         std::chrono::steady_clock::time_point geoNext{};
+        // Проверка связи только по TLS и не чаще раза в 30–60 с (рандом):
+        // раньше был «голый» TCP-connect каждые ~10 с.
+        std::chrono::steady_clock::time_point nextPing{};
     };
 
     static QPixmap dotIcon(const QColor& color) {
@@ -7580,30 +8013,19 @@ public:
         patchServerRow(key);
     }
 
-    void startPing(const QString& key, const QString& host, int port) {
+    void startPing(const QString& key, const QString& host, const QString& tlsName, int port) {
         if (host.isEmpty() || port <= 0) { finishPing(key, -2); return; }
-        auto* sock = new QTcpSocket(this);
-        sock->setProxy(QNetworkProxy::NoProxy);
-        auto* timer = new QTimer(this);
-        timer->setSingleShot(true);
-        auto started = std::make_shared<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now());
-        auto done = std::make_shared<bool>(false);
-        auto finish = [=](int ms) {
-            if (*done) return;
-            *done = true;
-            timer->stop();
-            sock->abort();
-            sock->deleteLater();
-            timer->deleteLater();
-            finishPing(key, ms);
-        };
-        connect(sock, &QTcpSocket::connected, this, [=] {
-            finish((int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - *started).count());
+        auto* th = new ServerTlsPing;
+        th->key = key;
+        th->host = host;
+        th->tlsName = tlsName;
+        th->port = port;
+        th->wire = wireProfileFor("auto");
+        connect(th, &QThread::finished, this, [this, th] {
+            finishPing(th->key, th->result);
+            th->deleteLater();
         });
-        connect(sock, &QTcpSocket::errorOccurred, this, [=](QAbstractSocket::SocketError) { finish(-2); });
-        connect(timer, &QTimer::timeout, this, [=] { finish(-2); });
-        timer->start(2500);
-        sock->connectToHost(host, port);
+        th->start();
     }
 
     void askCountry(const QString& key, const QString& ip) {
@@ -7805,9 +8227,12 @@ public:
             int port = portOf(s).toInt();
             if (port <= 0) port = 18443;
             auto& live = serverLive[key];
-            if (!live.pinging) {
+            const QString tlsName = s.connect_ip.trimmed().isEmpty() ? QString() : domain;
+            if (!live.pinging &&
+                (live.nextPing.time_since_epoch().count() == 0 || now >= live.nextPing)) {
                 live.pinging = true;
-                startPing(key, host, port);
+                live.nextPing = now + std::chrono::seconds(30 + (int)(mpx::random_bytes(1)[0] % 31));
+                startPing(key, host, tlsName, port);
             }
             if (live.cc.isEmpty() && !live.geoBusy && !host.isEmpty() && now >= live.geoNext) {
                 live.geoBusy = true;
@@ -8620,9 +9045,13 @@ public:
             job.chain = c.live;
             job.session = c.session;
             job.target = target;
-            // Цепочка v2 уже держит соединение — пинг пойдёт его потоком.
-            if (c.proto == 2 && !job.domain.isEmpty())
-                job.mux = muxGet(c.uid, muxKeyFor(c.live, *srv, job.domain));
+            job.profile = c.profile;
+            // Цепочка v2 уже держит соединения — пинг пойдёт потоком одного
+            // из них (новое TLS-соединение не поднимаем).
+            if (c.proto == 2 && !job.domain.isEmpty()) {
+                auto group = muxGet(c.uid, muxKeyFor(c.live, *srv, job.domain));
+                if (group) job.mux = group->pick();
+            }
             if (!job.domain.isEmpty()) jobs.push_back(job);
             else chainPingMs.insert(c.uid, -2);
         }

@@ -45,6 +45,22 @@
 
 Ключ слота — текст `mpx-slot-v1` с полями `server_id`, `domain`, `slot_public`, `slot_key`.
 
+## Обновление Android-клиента
+
+Без авторизации. Отдаётся любым узлом из его `data/release/`; источник —
+третий узел, на узлы 1 и 2 файлы копируются отдельно.
+
+| Метод | Путь | Результат |
+|---|---|---|
+| GET | `/api/v1/app/version` | JSON `{"app","version","version_code","apk","sha256","size"}` из `data/release/app.json`; нет файла — 404 |
+| GET | `/api/v1/app/release.apk` | `data/release/lazeyka.apk`, `application/vnd.android.package-archive`, `Cache-Control: no-store`; нет файла — 404 |
+
+`app.json` пишется при выпуске: `app` — `lazeyka-android`, `version` —
+`versionName` APK, `version_code` — `versionCode`, `apk` — путь
+`/api/v1/app/release.apk` (можно полный https-адрес), `sha256` и `size` — от
+самого файла APK. Пути `/api/v1/app/...` входят в `served_locally()`, поэтому
+маскировка их не перехватывает.
+
 ## Локальный API приложения
 
 Слушает только `127.0.0.1:19080`. Заголовок `X-API-Key` из `%APPDATA%\myproxy\client-api.key`.

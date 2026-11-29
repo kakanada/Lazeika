@@ -48,7 +48,8 @@ namespace mpx {
 // 0.5.0 — протокол v2: мультиплексирование, профили, cover_kind.
 // 0.5.2 — версия и итог обновления видны в админке и мобильной панели.
 // 0.5.3 — журнал и служебное время только в UTC, у каждого узла своё имя.
-const char* kServerVersion = "0.5.3";
+// 0.5.4 — раздача Android-клиента: /api/v1/app/version и /api/v1/app/release.apk.
+const char* kServerVersion = "0.5.4";
 
 std::vector<int> version_parts(const std::string& v) {
     std::vector<int> out;
@@ -1127,6 +1128,7 @@ bool redirect_on() { return !trim(G->store.get("redirect_host")).empty(); }
 // разбираются в HTTP/2-потоке до этой развилки.
 bool served_locally(const std::string& path) {
     return path == "/api/v1/version" || path == "/api/v1/release" || path == "/api/v1/release.sha256" ||
+           path.rfind("/api/v1/app/", 0) == 0 ||
            path == "/v1/health" || path == "/admin" || path == "/admin/" || path.rfind("/admin/", 0) == 0 ||
            path == "/portal" || path == "/portal/" || path.rfind("/portal/", 0) == 0 ||
            path.rfind("/panel/", 0) == 0;
@@ -1276,6 +1278,46 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
             r.body = sha256_hex(bin) + "  myproxy-server\n";
         }
         r.extra = "Cache-Control: no-store\r\n";
+        return r;
+    }
+    // Android-клиент: версию, sha256 и размер держим в data/release/app.json,
+    // чтобы выпускать обновление телефона без пересборки сервера. Ответ
+    // собираем сами — лишние поля файла наружу не попадают.
+    if (path == "/api/v1/app/version") {
+        std::string meta = read_file(G->data_dir + "/release/app.json");
+        bool ok = false;
+        J in = J::parse(meta, &ok);
+        std::string version = ok ? in.str("version") : std::string();
+        if (version.empty()) {
+            r.status = 404;
+            r.type = "text/plain; charset=utf-8";
+            r.body = "нет описания приложения";
+            return r;
+        }
+        std::string apk = in.str("apk");
+        if (apk.empty()) apk = "/api/v1/app/release.apk";
+        std::string app = in.str("app");
+        if (app.empty()) app = "lazeyka-android";
+        std::ostringstream o;
+        o << "{\"app\":" << jstr(app).dump() << ",\"version\":" << jstr(version).dump()
+          << ",\"version_code\":" << in.num("version_code") << ",\"apk\":" << jstr(apk).dump()
+          << ",\"sha256\":" << jstr(in.str("sha256")).dump() << ",\"size\":" << in.num("size") << "}";
+        r.type = "application/json";
+        r.extra = "Cache-Control: no-store\r\n";
+        r.body = o.str();
+        return r;
+    }
+    if (path == "/api/v1/app/release.apk") {
+        std::string apk = read_file(G->data_dir + "/release/lazeyka.apk");
+        if (apk.empty()) {
+            r.status = 404;
+            r.type = "text/plain; charset=utf-8";
+            r.body = "нет файла обновления";
+            return r;
+        }
+        r.type = "application/vnd.android.package-archive";
+        r.extra = "Cache-Control: no-store\r\n";
+        r.body = std::move(apk);
         return r;
     }
     if (path.rfind("/panel/", 0) == 0) {

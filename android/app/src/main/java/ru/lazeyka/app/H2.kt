@@ -106,6 +106,9 @@ private fun h2Tls(raw: Socket, host: String, port: Int): SSLSocket {
     params.applicationProtocols = arrayOf("h2")
     params.serverNames = listOf(SNIHostName(host))
     s.sslParameters = params
+    // Провайдер может молча съесть ClientHello (блокировка по SNI): без таймаута
+    // рукопожатие висело бы и задерживало объявление цепочки.
+    s.soTimeout = 8000
     s.startHandshake()
     return s
 }

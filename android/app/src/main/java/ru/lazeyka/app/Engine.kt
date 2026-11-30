@@ -233,13 +233,30 @@ object Engine {
         // Любая неудача возвращает прежний выбор в звеньях, чтобы следующий
         // круг объявил рабочую цепочку и не дал узлу её забыть.
         val fail = { why: String ->
-            advanced?.let { picks ->
-                for (i in picks.indices) {
+            val adv = advanced
+            if (adv != null) {
+                // Неудачная плановая смена сервера: возвращаем прежний выбор.
+                for (i in adv.indices) {
                     if (i < c.hops.size) {
-                        c.hops[i].pick = picks[i]
+                        c.hops[i].pick = adv[i]
                         c.hops[i].sync()
                     }
                 }
+            } else if (!keep) {
+                // Цепочка ещё не поднималась: если в звене есть варианты, пробуем
+                // следующий сервер. Иначе при недоступном первом входе (например,
+                // из-за SNI-блокировки у провайдера) клиент застревал на нём.
+                var moved = false
+                synchronized(AppState) {
+                    for (h in c.hops) {
+                        if (h.choices.size > 1) {
+                            h.advance()
+                            moved = true
+                        }
+                    }
+                    if (moved) AppState.touch()
+                }
+                if (moved) AppState.debug("Вход не ответил, пробую следующий сервер звена.")
             }
             failed(c, keep, why)
             fastRetry = true

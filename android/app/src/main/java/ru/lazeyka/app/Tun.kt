@@ -442,7 +442,13 @@ class TunNat(private val vpn: VpnService, private val input: java.io.FileInputSt
         val sum = checksum(ip, 20)
         ip[10] = (sum shr 8).toByte(); ip[11] = sum.toByte()
         payload.copyInto(ip, 20)
-        synchronized(output) { output.write(ip); output.flush() }
+        try {
+            synchronized(output) { output.write(ip); output.flush() }
+        } catch (_: Exception) {
+            // При выключении tun уже закрыт, а фоновый поток успел собрать
+            // последний пакет: это штатная гонка, процесс ронять нельзя.
+            running = false
+        }
     }
 
     private fun tcpSum(src: ByteArray, dst: ByteArray, segment: ByteArray, proto: Int = 6): Int {

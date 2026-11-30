@@ -16,6 +16,7 @@
 |---|---|---|---|
 | POST | `/admin/api/login` | `{"password":"..."}` | `200 {"ok":"1"}` и кука, либо `401`, либо `429` |
 | POST | `/admin/api/password` | `{"old":"...","new":"..."}` | смена пароля, новый не короче 8 символов |
+| GET, POST | `/admin/api/web-access` | `POST {"password":"..."}` | данные для входа в веб-панель; только с админ-ключом `X-API-Key`, см. ниже |
 | GET, POST | `/admin/api/settings` | поля `display_name`, `domains`, `ips`, `public_port`, `connect_ip`, `profiles`, `allow_relay`, `allow_exit`, `cover_kind`, `cover_name`, `redirect_host`, `redirect_port`, `update_url` | текущие настройки узла. Только для чтения добавлены `version`, `os`, `uptime_seconds`, `swap_total_kb`, `swap_used_kb`, `domains_list`, `ips_list` |
 | GET, POST | `/admin/api/clients` | `{"username","password","note","slots"}` | список или новый клиент. У клиента есть `state` (`подключено`, `переподключается`, `ожидает`, `не подключено`), `ip`, `last_seen`, общий `up_bytes`/`down_bytes` и текущие `up_bps`/`down_bps`, гео `lat`/`lon`/`place`/`city`/`country`. У каждого слота — `public_id`, `key`, `label`, `admin_label`, `admin_note`, `name` (эффективное имя) |
 | POST | `/admin/api/clients/label` | `{"public_id":"slt_...","admin_label":"...","admin_note":"..."}` или `{"id":N,"admin_label":"...","admin_note":"..."}` | принудительное имя админа и/или локальная заметка. Пустая строка снимает значение. `admin_note` отдаётся только в админских ответах |
@@ -26,6 +27,37 @@
 `ips_list` — все IPv4-адреса интерфейсов узла, `domains_list` — домены из
 настройки `domains` по одному. Строки `ips` и `domains` оставлены для старых
 страниц и клиентов.
+
+### Доступ к веб-панели
+
+`GET /admin/api/web-access` (заголовок `X-API-Key` с ключом управления,
+кука панели не принимается) отдаёт JSON, по которому мобильная админка
+показывает адреса и данные для входа:
+
+```json
+{
+  "admin_url": "https://llight3d.ru:18443/admin",
+  "portal_url": "https://llight3d.ru:18443/portal",
+  "login": "admin",
+  "api_key": "<ключ управления этого узла>",
+  "key": "<то же значение, старое имя поля>",
+  "has_password": true
+}
+```
+
+Адреса собираются по хосту текущего запроса: `Host` в HTTP/1.1 или
+`:authority` в HTTP/2; если хост не пришёл, берётся `connect_ip`, затем
+первый IP из `ips`, затем первый домен. Схема всегда `https`, порт — из
+`Host` либо `public_port`. `login` — `admin_login` из настроек, по умолчанию
+`admin`. Сам пароль сервер не отдаёт: в базе только его хеш, поэтому в ответе
+`has_password`. `api_key` — содержимое `data/management.key`, его можно
+скопировать в телефон. Ответ идёт с `Cache-Control: no-store`. Ключ и пароль
+в журнал не пишутся.
+
+`POST /admin/api/web-access` с `{"password":"..."}` (та же авторизация)
+задаёт или меняет пароль администратора без старого пароля: он не короче
+8 и не длиннее 200 символов. Ответ `{"ok":"1","has_password":true}`; короткий
+пароль — `400`. Старый способ со старым паролем — `POST /admin/api/password`.
 
 `profiles` — список через запятую. Рабочие: `http2_site`, `background_sync`,
 `video`, `api_chat`. Узел берёт их по кругу на каждое объявление.
@@ -79,6 +111,22 @@
 `/api/v1/app/release.apk` (можно полный https-адрес), `sha256` и `size` — от
 самого файла APK. Пути `/api/v1/app/...` входят в `served_locally()`, поэтому
 маскировка их не перехватывает.
+
+## Обновление Android-админки
+
+Устроено так же, как обновление клиента, но файлы свои и без авторизации.
+Источник — также третий узел, на узлы 1 и 2 файлы копируются отдельно.
+
+| Метод | Путь | Результат |
+|---|---|---|
+| GET | `/api/v1/admin-app/version` | JSON `{"app","version","version_code","apk","sha256","size"}` из `data/release/admin-app.json`; нет файла — 404 |
+| GET | `/api/v1/admin-app/release.apk` | `data/release/admin-app.apk`, `application/vnd.android.package-archive`, `Cache-Control: no-store`; нет файла — 404 |
+
+`admin-app.json` пишется при выпуске админки: `app` — `lazeyka-admin`,
+`version` — `versionName` APK, `version_code` — `versionCode`, `apk` — путь
+`/api/v1/admin-app/release.apk` (можно полный https-адрес), `sha256` и
+`size` — от самого файла APK. Пути `/api/v1/admin-app/...` входят в
+`served_locally()`, маскировка их не перехватывает.
 
 ## Локальный API приложения
 

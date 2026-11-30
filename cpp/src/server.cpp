@@ -60,7 +60,11 @@ namespace mpx {
 // 0.5.7 — подробный журнал с уровнями debug/info/warning/error/critical:
 //         стабильные маркеры и UTC-время в journalctl, level/t/ts и фильтры
 //         в /admin/api/log, отбор по уровням в веб-панели и мобильной админке.
-const char* kServerVersion = "0.5.7";
+// 0.5.8 — раздача обновлений админ-приложения (/api/v1/admin-app/...) и
+//         данные входа в веб-панель (/admin/api/web-access): адреса панели и
+//         кабинета по текущему хосту, логин, админ-API-ключ и has_password;
+//         этим же путём пароль администратора можно задать или сменить.
+const char* kServerVersion = "0.5.8";
 
 std::vector<int> version_parts(const std::string& v) {
     std::vector<int> out;
@@ -1621,11 +1625,11 @@ std::string cover_name() {
 bool redirect_on() { return !trim(G->store.get("redirect_host")).empty(); }
 
 // Пути, которые узел обслуживает сам и никогда не отдаёт в redirect:
-// админка, портал, панель, версия и релиз. Цепочки на POST /api/v1/*
-// разбираются в HTTP/2-потоке до этой развилки.
+// админка, портал, панель, версия и релиз (клиента и админ-приложения).
+// Цепочки на POST /api/v1/* разбираются в HTTP/2-потоке до этой развилки.
 bool served_locally(const std::string& path) {
     return path == "/api/v1/version" || path == "/api/v1/release" || path == "/api/v1/release.sha256" ||
-           path.rfind("/api/v1/app/", 0) == 0 ||
+           path.rfind("/api/v1/app/", 0) == 0 || path.rfind("/api/v1/admin-app/", 0) == 0 ||
            path == "/v1/health" || path == "/admin" || path == "/admin/" || path.rfind("/admin/", 0) == 0 ||
            path == "/portal" || path == "/portal/" || path.rfind("/portal/", 0) == 0 ||
            path.rfind("/panel/", 0) == 0;
@@ -1751,6 +1755,59 @@ HttpOut cover_response(const std::string& path) {
     return json(404, "{\"error\":\"not_found\"}");
 }
 
+// Хост из запроса: в HTTP/1.1 это Host, в HTTP/2 — :authority. Нужен, чтобы
+// /admin/api/web-access собрал адреса панели и кабинета по тому хосту, к
+// которому подключился админ (имя узла или IP, с портом или без).
+std::string request_host(const std::string& headers) {
+    std::istringstream in(headers);
+    std::string line, authority;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        auto colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        std::string name = line.substr(0, colon);
+        if (name.empty() && line[0] == ':') {
+            auto next = line.find(':', 1);
+            if (next == std::string::npos) continue;
+            name = line.substr(0, next);
+            colon = next;
+        }
+        name = lower_copy(name);
+        std::string value = trim(line.substr(colon + 1));
+        if (name == "host" && !value.empty()) return value;
+        if (name == ":authority" && authority.empty()) authority = value;
+    }
+    return authority;
+}
+
+// Внешний адрес узла для ссылок в ответах API: всегда https (TLS-порт
+// :18443). Если клиент не прислал хост, берём адрес подключения, затем
+// первый IP из настроек, затем первый домен. Порт из Host сохраняем как есть,
+// без порта добавляем публичный (кроме 443).
+std::string web_base_url(const std::string& headers) {
+    std::string host = request_host(headers);
+    bool valid = !host.empty() && host.size() <= 255;
+    for (unsigned char c : host) {
+        if (!(std::isalnum(c) || c == '.' || c == '-' || c == ':' || c == '[' || c == ']')) {
+            valid = false;
+            break;
+        }
+    }
+    if (!valid) host.clear();
+    if (host.empty()) {
+        host = trim(G->store.get("connect_ip"));
+        if (host.empty()) {
+            auto ips = split_csv(G->store.get("ips"));
+            if (!ips.empty()) host = ips.front();
+        }
+        if (host.empty()) host = first_domain();
+    }
+    std::string port = trim(G->store.get("public_port", G->peer_port));
+    if (host.find(':') == std::string::npos && !port.empty() && port != "443") host += ":" + port;
+    return "https://" + host;
+}
+
 HttpOut handle_http(const std::string& method, const std::string& path, const std::string& headers, const std::string& body) {
     HttpOut r;
     auto json_body = [&] { bool ok=false; return J::parse(body, &ok); };
@@ -1817,6 +1874,47 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
         r.body = std::move(apk);
         return r;
     }
+    // Админ-приложение: та же схема, что у клиента, но свои файлы в
+    // data/release/admin-app.json и data/release/admin-app.apk. Версию и
+    // sha256 пишет выпуск админки; ответ собираем сами, лишние поля файла
+    // наружу не попадают. Пути локальные, маскировка их не перехватывает.
+    if (path == "/api/v1/admin-app/version") {
+        std::string meta = read_file(G->data_dir + "/release/admin-app.json");
+        bool ok = false;
+        J in = J::parse(meta, &ok);
+        std::string version = ok ? in.str("version") : std::string();
+        if (version.empty()) {
+            r.status = 404;
+            r.type = "text/plain; charset=utf-8";
+            r.body = "нет описания админ-приложения";
+            return r;
+        }
+        std::string apk = in.str("apk");
+        if (apk.empty()) apk = "/api/v1/admin-app/release.apk";
+        std::string app = in.str("app");
+        if (app.empty()) app = "lazeyka-admin";
+        std::ostringstream o;
+        o << "{\"app\":" << jstr(app).dump() << ",\"version\":" << jstr(version).dump()
+          << ",\"version_code\":" << in.num("version_code") << ",\"apk\":" << jstr(apk).dump()
+          << ",\"sha256\":" << jstr(in.str("sha256")).dump() << ",\"size\":" << in.num("size") << "}";
+        r.type = "application/json";
+        r.extra = "Cache-Control: no-store\r\n";
+        r.body = o.str();
+        return r;
+    }
+    if (path == "/api/v1/admin-app/release.apk") {
+        std::string apk = read_file(G->data_dir + "/release/admin-app.apk");
+        if (apk.empty()) {
+            r.status = 404;
+            r.type = "text/plain; charset=utf-8";
+            r.body = "нет файла обновления";
+            return r;
+        }
+        r.type = "application/vnd.android.package-archive";
+        r.extra = "Cache-Control: no-store\r\n";
+        r.body = std::move(apk);
+        return r;
+    }
     if (path.rfind("/panel/", 0) == 0) {
         std::string rel = path.substr(7);
         if (rel.empty() || rel.find("..") != std::string::npos || rel.find('\\') != std::string::npos) {
@@ -1847,6 +1945,61 @@ HttpOut handle_http(const std::string& method, const std::string& path, const st
     if (hk != std::string::npos) {
         auto eol = headers.find('\n', hk);
         api_key = trim(headers.substr(hk + 10, eol - hk - 10));
+    }
+    // Данные для входа в веб-панель: только с админ-ключом (X-API-Key).
+    // Отдаём адреса панели и кабинета по хосту текущего запроса, логин и
+    // админ-API-ключ, чтобы их можно было скопировать в телефон. Пароль в
+    // базе хранится только хешем, поэтому вместо него — has_password; задать
+    // или сменить пароль можно этим же путём: POST {"password":"..."}.
+    // Ни ключ, ни пароль в журнал не пишем.
+    if (path == "/admin/api/web-access") {
+        if (G->mgmt_key.empty() || api_key.empty() || api_key != G->mgmt_key) {
+            r.status = 401;
+            r.type = "text/plain; charset=utf-8";
+            r.body = "unauthorized";
+            return r;
+        }
+        if (method == "POST") {
+            J in = json_body();
+            const J* pv = in.get("password");
+            if (!pv || pv->type != J::STR) {
+                r.status = 400;
+                r.type = "application/json";
+                r.body = "{\"error\":\"need password\"}";
+                return r;
+            }
+            std::string next = pv->s;
+            if (next.size() < 8 || next.size() > 200) {
+                r.status = 400;
+                r.type = "application/json";
+                r.body = "{\"error\":\"password must be 8..200 chars\"}";
+                return r;
+            }
+            G->store.set_admin_password(next);
+            G->add_log("info", "Пароль администратора задан через API доступа к панели: " + req_ip);
+            r.type = "application/json";
+            r.extra = "Cache-Control: no-store\r\n";
+            r.body = "{\"ok\":\"1\",\"has_password\":true}";
+            return r;
+        }
+        std::string base = web_base_url(headers);
+        std::string login = trim(G->store.get("admin_login"));
+        if (login.empty()) login = "admin";
+        bool has_password = !trim(G->store.get("admin_hash")).empty() && !trim(G->store.get("admin_salt")).empty();
+        std::ostringstream o;
+        o << "{\"admin_url\":" << jstr(base + "/admin").dump()
+          << ",\"portal_url\":" << jstr(base + "/portal").dump()
+          << ",\"login\":" << jstr(login).dump()
+          << ",\"api_key\":" << jstr(G->mgmt_key).dump()
+          // То же значение под старым именем: так поле читает уже собранная
+          // мобильная админка. Каноническое имя — api_key.
+          << ",\"key\":" << jstr(G->mgmt_key).dump()
+          << ",\"has_password\":" << (has_password ? "true" : "false") << "}";
+        G->log_debug("Запрошены данные входа в веб-панель: " + req_ip);
+        r.type = "application/json";
+        r.extra = "Cache-Control: no-store\r\n";
+        r.body = o.str();
+        return r;
     }
     if (path == "/admin/api/password" && method == "POST") {
         if (!admin_ok(headers, api_key)) { r.status = 401; r.body = "unauthorized"; r.type = "text/plain"; return r; }

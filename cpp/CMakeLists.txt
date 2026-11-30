@@ -19,6 +19,16 @@ add_executable(myproxy WIN32
     src/wire.cpp
     src/h2client.cpp
     src/qtpipe.cpp
+    src/client_log.cpp
+    src/client_settings.cpp
+    src/client_chains.cpp
+    src/client_sysproxy.cpp
+    src/client_tun.cpp
+    src/client_mask.cpp
+    src/client_api.cpp
+    src/client_flows.cpp
+    src/client_ui.cpp
+    src/client_version.cpp
     src/desktop.cpp
     src/app.qrc
     src/myproxy.rc)

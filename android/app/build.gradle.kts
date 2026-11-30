@@ -10,8 +10,8 @@ android {
         applicationId = "ru.lazeyka.app"
         minSdk = 29
         targetSdk = 33
-        versionCode = 3
-        versionName = "0.4"
+        versionCode = 4
+        versionName = "0.5"
     }
     buildTypes {
         release {

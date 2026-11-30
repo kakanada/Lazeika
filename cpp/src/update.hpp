@@ -26,6 +26,9 @@ namespace mpx {
 //         net, sessions, filters, profiles, cover, tls_shaper, chains,
 //         http_server, admin_api, portal, update, proxy_h2), новый код на Qt;
 //         протокол и API не менялись.
+// 0.5.10 — возвращены раздача админ-приложения (/api/v1/admin-app/...) и
+//          данные входа в веб-панель (/admin/api/web-access), потерянные
+//          при модуляризации; API прежний.
 extern const char* kServerVersion;
 
 std::vector<int> version_parts(const std::string& v);

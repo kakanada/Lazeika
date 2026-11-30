@@ -26,14 +26,15 @@ bool redirect_on() {
 }
 
 // Пути, которые узел обслуживает сам и никогда не отдаёт в redirect:
-// админка, портал, панель, версия и релиз. Цепочки на POST /api/v1/*
-// разбираются в HTTP/2-потоке до этой развилки.
+// админка, портал, панель, версия и релиз (клиента и админ-приложения).
+// Цепочки на POST /api/v1/* разбираются в HTTP/2-потоке до этой развилки.
 bool served_locally(const std::string& path) {
     return path == "/api/v1/version" || path == "/api/v1/release" ||
            path == "/api/v1/release.sha256" || path.rfind("/api/v1/app/", 0) == 0 ||
-           path == "/v1/health" || path == "/admin" || path == "/admin/" ||
-           path.rfind("/admin/", 0) == 0 || path == "/portal" || path == "/portal/" ||
-           path.rfind("/portal/", 0) == 0 || path.rfind("/panel/", 0) == 0;
+           path.rfind("/api/v1/admin-app/", 0) == 0 || path == "/v1/health" ||
+           path == "/admin" || path == "/admin/" || path.rfind("/admin/", 0) == 0 ||
+           path == "/portal" || path == "/portal/" || path.rfind("/portal/", 0) == 0 ||
+           path.rfind("/panel/", 0) == 0;
 }
 
 // Один раз при старте и при смене настроек, а не на каждый запрос.

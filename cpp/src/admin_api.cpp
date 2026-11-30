@@ -170,6 +170,103 @@ std::vector<std::string> ips_for_panel(const std::string& configured_ips,
     return list;
 }
 
+// Хост из запроса: Host в HTTP/1.1 или :authority в HTTP/2. Нужен, чтобы
+// /admin/api/web-access собрал адреса панели и кабинета по тому хосту, к
+// которому подключился админ (имя узла или IP, с портом или без).
+std::string request_host(const std::string& headers) {
+    const QStringList lines = QString::fromStdString(headers).split(QLatin1Char('\n'));
+    QString authority;
+    for (QString line : lines) {
+        if (line.endsWith(QLatin1Char('\r'))) line.chop(1);
+        if (line.isEmpty()) continue;
+        const int colon = line.indexOf(QLatin1Char(':'));
+        if (colon < 0) continue;
+        QString name = line.left(colon);
+        int value_at = colon + 1;
+        if (name.isEmpty() && line.startsWith(QLatin1Char(':'))) {
+            const int next = line.indexOf(QLatin1Char(':'), 1);
+            if (next < 0) continue;
+            name = line.left(next);
+            value_at = next + 1;
+        }
+        name = name.toLower();
+        const QString value = line.mid(value_at).trimmed();
+        if (name == QLatin1String("host") && !value.isEmpty()) return value.toStdString();
+        if (name == QLatin1String(":authority") && authority.isEmpty()) authority = value;
+    }
+    return authority.toStdString();
+}
+
+// Внешний адрес узла для ссылок в ответах API: всегда https (TLS-порт
+// :18443). Если клиент не прислал хост, берём адрес подключения, затем
+// первый IP из настроек, затем первый домен. Порт из Host сохраняем как есть,
+// без порта добавляем публичный (кроме 443).
+std::string web_base_url(const std::string& headers) {
+    std::string host = request_host(headers);
+    bool valid = !host.empty() && host.size() <= 255;
+    for (const unsigned char c : host) {
+        if (!(std::isalnum(c) || c == '.' || c == '-' || c == ':' || c == '[' || c == ']')) {
+            valid = false;
+            break;
+        }
+    }
+    if (!valid) host.clear();
+    if (host.empty()) {
+        host = trim(G->store.get("connect_ip"));
+        if (host.empty()) {
+            const auto ips = split_csv(G->store.get("ips"));
+            if (!ips.empty()) host = ips.front();
+        }
+        if (host.empty()) host = first_domain();
+    }
+    const std::string port = trim(G->store.get("public_port", G->peer_port));
+    if (host.find(':') == std::string::npos && !port.empty() && port != "443") host += ":" + port;
+    return "https://" + host;
+}
+
+// /admin/api/web-access: данные входа в веб-панель. Только с админ-ключом
+// (X-API-Key), кука панели не принимается. Отдаём адреса панели и кабинета по
+// хосту текущего запроса, логин и админ-API-ключ, чтобы их можно было
+// скопировать в телефон. Пароль в базе хранится только хешем, поэтому вместо
+// него — has_password; задать или сменить пароль можно этим же путём:
+// POST {"password":"..."}. Ни ключ, ни пароль в журнал не пишем.
+bool admin_web_access(HttpCtx& q) {
+    if (G->mgmt_key.empty() || q.api_key.empty() || q.api_key != G->mgmt_key)
+        return reply_unauthorized(q.out);
+    if (q.method == "POST") {
+        const J in = q.json();
+        const J* pv = in.get("password");
+        if (!pv || pv->type != J::STR) {
+            q.out.status = 400;
+            return reply_json(q.out, "{\"error\":\"need password\"}");
+        }
+        const std::string next = pv->s;
+        if (next.size() < 8 || next.size() > 200) {
+            q.out.status = 400;
+            return reply_json(q.out, "{\"error\":\"password must be 8..200 chars\"}");
+        }
+        G->store.set_admin_password(next);
+        G->add_log("info",
+                   "Пароль администратора задан через API доступа к панели: " + q.client_ip());
+        q.out.extra = "Cache-Control: no-store\r\n";
+        return reply_json(q.out, "{\"ok\":\"1\",\"has_password\":true}");
+    }
+    const std::string base = web_base_url(q.headers);
+    std::string login = trim(G->store.get("admin_login"));
+    if (login.empty()) login = "admin";
+    const bool has_password = !trim(G->store.get("admin_hash")).empty() &&
+                              !trim(G->store.get("admin_salt")).empty();
+    JsonBuf o;
+    o << "{\"admin_url\":" << jstr(base + "/admin") << ",\"portal_url\":" << jstr(base + "/portal")
+      << ",\"login\":" << jstr(login) << ",\"api_key\":" << jstr(G->mgmt_key)
+      // То же значение под старым именем: так поле читает уже собранная
+      // мобильная админка. Каноническое имя — api_key.
+      << ",\"key\":" << jstr(G->mgmt_key) << ",\"has_password\":" << has_password << '}';
+    G->log_debug("Запрошены данные входа в веб-панель: " + q.client_ip());
+    q.out.extra = "Cache-Control: no-store\r\n";
+    return reply_json(q.out, o.take().toStdString());
+}
+
 bool admin_password(HttpCtx& q) {
     if (!q.admin()) return reply_unauthorized(q.out);
     const J in = q.json();
@@ -659,6 +756,7 @@ bool admin_api_handle(HttpCtx& q) {
 
     if (q.path == "/admin/api/password" && q.method == "POST") return admin_password(q);
     if (q.path == "/admin/api/login" && q.method == "POST") return admin_login(q);
+    if (q.path == "/admin/api/web-access") return admin_web_access(q);
     if (q.path == "/admin/api/settings") return admin_settings(q);
     if (q.path == "/admin/api/filter") return admin_filter(q);
     if (q.path == "/admin/api/clients") return admin_clients(q);

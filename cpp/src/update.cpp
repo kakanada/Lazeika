@@ -36,7 +36,10 @@ namespace mpx {
 //         данные входа в веб-панель (/admin/api/web-access).
 // 0.5.9 — монолит server.cpp разложен по модулям, новый код на Qt; протокол
 //         MPX1, API и страницы не менялись.
-const char* kServerVersion = "0.5.9";
+// 0.5.10 — после модуляризации возвращены раздача админ-приложения
+//          (/api/v1/admin-app/...) и данные входа в веб-панель
+//          (/admin/api/web-access), потерянные в 0.5.9; API прежний.
+const char* kServerVersion = "0.5.10";
 
 std::vector<int> version_parts(const std::string& v) {
     QVector<int> out;
@@ -189,6 +192,38 @@ bool api_app_apk(HttpCtx& q) {
     return true;
 }
 
+// Админ-приложение: та же схема, что у Android-клиента, но свои файлы
+// data/release/admin-app.json и data/release/admin-app.apk. Версию и sha256
+// пишет выпуск админки; лишние поля файла наружу не попадают.
+bool api_admin_app_version(HttpCtx& q) {
+    const std::string meta = read_file(G->data_dir + "/release/admin-app.json");
+    bool ok = false;
+    const J in = J::parse(meta, &ok);
+    const std::string version = ok ? in.str("version") : std::string();
+    if (version.empty()) return reply_text(q.out, 404, "нет описания админ-приложения");
+    std::string apk = in.str("apk");
+    if (apk.empty()) apk = "/api/v1/admin-app/release.apk";
+    std::string app = in.str("app");
+    if (app.empty()) app = "lazeyka-admin";
+    JsonBuf o;
+    o << "{\"app\":" << jstr(app) << ",\"version\":" << jstr(version)
+      << ",\"version_code\":" << in.num("version_code") << ",\"apk\":" << jstr(apk)
+      << ",\"sha256\":" << jstr(in.str("sha256")) << ",\"size\":" << in.num("size") << '}';
+    q.out.type = "application/json";
+    q.out.extra = "Cache-Control: no-store\r\n";
+    q.out.body = o.take().toStdString();
+    return true;
+}
+
+bool api_admin_app_apk(HttpCtx& q) {
+    std::string apk = read_file(G->data_dir + "/release/admin-app.apk");
+    if (apk.empty()) return reply_text(q.out, 404, "нет файла обновления");
+    q.out.type = "application/vnd.android.package-archive";
+    q.out.extra = "Cache-Control: no-store\r\n";
+    q.out.body = std::move(apk);
+    return true;
+}
+
 bool admin_version(HttpCtx& q) {
     if (!q.admin()) return reply_unauthorized(q.out);
     const std::string base = trim(G->store.get("update_url", "https://llight3d.ru:18443"));
@@ -258,13 +293,15 @@ bool admin_update(HttpCtx& q) {
 
 }  // namespace
 
-// /api/v1/version, /api/v1/release*, /api/v1/app*, /admin/api/version,
-// /admin/api/update. Возвращает true, если путь обслужен.
+// /api/v1/version, /api/v1/release*, /api/v1/app*, /api/v1/admin-app*,
+// /admin/api/version, /admin/api/update. Возвращает true, если путь обслужен.
 bool update_handle(HttpCtx& q) {
     if (q.path == "/api/v1/version") return api_version(q);
     if (q.path == "/api/v1/release" || q.path == "/api/v1/release.sha256") return api_release(q);
     if (q.path == "/api/v1/app/version") return api_app_version(q);
     if (q.path == "/api/v1/app/release.apk") return api_app_apk(q);
+    if (q.path == "/api/v1/admin-app/version") return api_admin_app_version(q);
+    if (q.path == "/api/v1/admin-app/release.apk") return api_admin_app_apk(q);
     if (q.path == "/admin/api/version") return admin_version(q);
     if (q.path == "/admin/api/update" && q.method == "POST") return admin_update(q);
     return false;

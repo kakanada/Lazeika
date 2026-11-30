@@ -2,6 +2,8 @@
 
 Два независимых API. Сервер не управляет цепочками. Клиент объявляет их сам.
 
+Документ соответствует серверу 0.5.10 (`kServerVersion` в `cpp/src/update.cpp`).
+
 ## Панель сервера
 
 База: `https://<домен-узла>:18443`
@@ -16,7 +18,7 @@
 |---|---|---|---|
 | POST | `/admin/api/login` | `{"password":"..."}` | `200 {"ok":"1"}` и кука, либо `401`, либо `429` |
 | POST | `/admin/api/password` | `{"old":"...","new":"..."}` | смена пароля, новый не короче 8 символов |
-| GET, POST | `/admin/api/web-access` | `POST {"password":"..."}` | данные для входа в веб-панель; только с админ-ключом `X-API-Key`, см. ниже |
+| GET, POST | `/admin/api/web-access` | `POST {"password":"..."}` | данные для входа в веб-панель; только с админ-ключом `X-API-Key` (без него или с чужим — `401`), короткий пароль — `400`, см. ниже |
 | GET, POST | `/admin/api/settings` | поля `display_name`, `domains`, `ips`, `public_port`, `connect_ip`, `profiles`, `allow_relay`, `allow_exit`, `cover_kind`, `cover_name`, `redirect_host`, `redirect_port`, `update_url` | текущие настройки узла. Только для чтения добавлены `version`, `os`, `uptime_seconds`, `swap_total_kb`, `swap_used_kb`, `domains_list`, `ips_list` |
 | GET, POST | `/admin/api/clients` | `{"username","password","note","slots"}` | список или новый клиент. У клиента есть `state` (`подключено`, `переподключается`, `ожидает`, `не подключено`), `ip`, `last_seen`, общий `up_bytes`/`down_bytes` и текущие `up_bps`/`down_bps`, гео `lat`/`lon`/`place`/`city`/`country`. У каждого слота — `public_id`, `key`, `label`, `admin_label`, `admin_note`, `name` (эффективное имя) |
 | POST | `/admin/api/clients/label` | `{"public_id":"slt_...","admin_label":"...","admin_note":"..."}` или `{"id":N,"admin_label":"...","admin_note":"..."}` | принудительное имя админа и/или локальная заметка. Пустая строка снимает значение. `admin_note` отдаётся только в админских ответах |
@@ -32,7 +34,8 @@
 
 `GET /admin/api/web-access` (заголовок `X-API-Key` с ключом управления,
 кука панели не принимается) отдаёт JSON, по которому мобильная админка
-показывает адреса и данные для входа:
+показывает адреса и данные для входа. Без ключа или с чужим ключом — `401
+unauthorized`:
 
 ```json
 {
@@ -119,7 +122,7 @@
 
 | Метод | Путь | Результат |
 |---|---|---|
-| GET | `/api/v1/admin-app/version` | JSON `{"app","version","version_code","apk","sha256","size"}` из `data/release/admin-app.json`; нет файла — 404 |
+| GET | `/api/v1/admin-app/version` | JSON `{"app","version","version_code","apk","sha256","size"}` из `data/release/admin-app.json`, `Cache-Control: no-store`; нет файла — 404 |
 | GET | `/api/v1/admin-app/release.apk` | `data/release/admin-app.apk`, `application/vnd.android.package-archive`, `Cache-Control: no-store`; нет файла — 404 |
 
 `admin-app.json` пишется при выпуске админки: `app` — `lazeyka-admin`,

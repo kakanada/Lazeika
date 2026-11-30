@@ -4065,7 +4065,7 @@ private:
                 }
                 // Пул пропал дольше отведённого срока — гасим режим, служба
                 // вернёт маршруты и DNS, а в интерфейсе будет понятная ошибка.
-                if (!ok && noPoolSince.time_since_epoch().count() != 0 &&
+                if (!qEnvironmentVariableIsSet("LZ_TUN_KEEP") && !ok && noPoolSince.time_since_epoch().count() != 0 &&
                     now - noPoolSince > std::chrono::seconds(kTunNoPoolGraceSecs)) {
                     lostReason = hadPool
                         ? QString("маршрут перестал работать: связь "
@@ -4081,7 +4081,7 @@ private:
                 // не дошёл ни один колбэк: значит, в туннель идёт только
                 // IPv6/битый трафик, а IPv4 — мимо (или стек его выбрасывает).
                 // Это тот же отказ, что «10 пакетов, 0 колбэков».
-                if (sawAnyPacket && !usefulTrafficSeen &&
+                if (!qEnvironmentVariableIsSet("LZ_TUN_KEEP") && sawAnyPacket && !usefulTrafficSeen &&
                     now - runStart >
                         std::chrono::seconds(kTunFirstPacketGraceSecs)) {
                     const lazeyka_tun::Stack::Stats ss = stack.stats();
@@ -4110,7 +4110,7 @@ private:
             // адаптера не пропускают трафик. Ждать пользователя нельзя —
             // выключаем режим, возвращаем сеть (одна повторная попытка будет
             // в run()).
-            if (!sawAnyPacket && now - runStart > std::chrono::seconds(kTunFirstPacketGraceSecs)) {
+            if (!qEnvironmentVariableIsSet("LZ_TUN_KEEP") && !sawAnyPacket && now - runStart > std::chrono::seconds(kTunFirstPacketGraceSecs)) {
                 lostReason = QString("за %1 с из туннеля не пришло ни одного "
                                      "пакета: настройки сети или состояние "
                                      "адаптера не пропускают трафик")

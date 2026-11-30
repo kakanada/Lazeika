@@ -1,8 +1,11 @@
 package ru.lazeyka.admin
 
+import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.net.ConnectException
 import java.net.HttpURLConnection
@@ -63,6 +66,30 @@ object Api {
     fun update(server: Server) {
         call(server, "POST", "/admin/api/update", "{}")
     }
+
+    /** Версия APK самой админки на узле (GET /api/v1/admin-app/version). */
+    fun adminAppVersion(server: Server): AdminAppVersion =
+        AdminAppVersion.fromJson(JSONObject(call(server, "GET", "/api/v1/admin-app/version", null)))
+
+    /**
+     * Доступ к веб-панели узла (GET /admin/api/web-access под админ-ключом).
+     * На узлах без этого эндпоинта придёт ApiException с кодом 404 — экран
+     * показывает понятную заглушку.
+     */
+    fun webAccess(server: Server): WebAccess =
+        WebAccess.fromJson(JSONObject(call(server, "GET", "/admin/api/web-access", null)))
+
+    /**
+     * Задать или сменить пароль веб-панели: POST /admin/api/web-access
+     * `{"password": "..."}`. На узлах без эндпоинта придёт 404 — экран
+     * сообщает, что смена пароля там недоступна.
+     */
+    fun setWebPassword(server: Server, password: String) {
+        call(server, "POST", "/admin/api/web-access", JSONObject().put("password", password).toString())
+    }
+
+    /** Скачанный APK обновления: файл, SHA-256 и фактический размер. */
+    class Downloaded(val file: File, val sha256: String, val size: Long)
 
     fun filter(server: Server): FilterInfo =
         FilterInfo.fromJson(JSONObject(call(server, "GET", "/admin/api/filter", null)))
@@ -146,6 +173,90 @@ object Api {
             if (code in 200..299) return text
             if (code == 401) throw ApiException("Ключ доступа не подошёл. Проверьте ключ сервера.", code)
             throw ApiException(humanError(code, text), code)
+        } catch (e: ApiException) {
+            throw e
+        } catch (e: Exception) {
+            findCause<PinRequired>(e)?.let { throw it }
+            findCause<PinMismatch>(e)?.let { throw it }
+            throw ApiException(networkError(server, e))
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    /**
+     * Скачивает APK обновления админки с того же узла, что отдал версию.
+     * Путь обычно относительный (`/api/v1/admin-app/release.apk`); чужой
+     * абсолютный адрес не принимаем, иначе обновление пришло бы не с узла.
+     * Заявленный размер проверяется по ходу скачивания, SHA-256 считается,
+     * но сравнивает с серверным значением вызывающий.
+     * progress(процент или -1, если размер неизвестен; скачано байт) идёт
+     * из фонового потока.
+     */
+    fun downloadApk(
+        ctx: Context,
+        server: Server,
+        path: String,
+        expectedSize: Long,
+        progress: (Int, Long) -> Unit,
+    ): Downloaded {
+        val base = server.baseUrl
+        val urlText = if (path.startsWith("http://") || path.startsWith("https://")) {
+            if (!path.startsWith("$base/")) throw ApiException("Сервер прислал неожиданный адрес обновления.")
+            path
+        } else {
+            base + if (path.startsWith("/")) path else "/$path"
+        }
+        val pinned = sslContext(server)
+        var conn: HttpsURLConnection? = null
+        try {
+            conn = URL(urlText).openConnection() as HttpsURLConnection
+            conn.sslSocketFactory = pinned.socketFactory
+            conn.hostnameVerifier = HostnameVerifier { _, _ -> true }
+            conn.connectTimeout = CONNECT_TIMEOUT
+            conn.readTimeout = 60_000
+            conn.requestMethod = "GET"
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("Accept", "*/*")
+            val code = conn.responseCode
+            if (code == 404) throw ApiException("На сервере нет файла обновления админки.", code)
+            if (code !in 200..299) throw ApiException(humanError(code, ""), code)
+            val total = conn.contentLengthLong.takeIf { it > 0 } ?: expectedSize
+            val dir = File(ctx.cacheDir, "update")
+            if (!dir.exists() && !dir.mkdirs()) throw ApiException("Не удалось создать папку для обновления.")
+            val tmp = File(dir, "admin-app-update.apk")
+            val digest = MessageDigest.getInstance("SHA-256")
+            var done = 0L
+            val buf = ByteArray(16 * 1024)
+            try {
+                conn.inputStream.use { input ->
+                    FileOutputStream(tmp).use { out ->
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                            digest.update(buf, 0, n)
+                            done += n
+                            if (total > 0 && done > total + 4096) {
+                                throw ApiException("Файл обновления больше заявленного размера.")
+                            }
+                            progress(if (total > 0) ((done * 100) / total).toInt() else -1, done)
+                        }
+                    }
+                }
+            } catch (e: ApiException) {
+                tmp.delete()
+                throw e
+            } catch (_: Exception) {
+                tmp.delete()
+                throw ApiException("Скачивание обновления прервалось. Попробуйте ещё раз.")
+            }
+            if (total > 0 && done != total) {
+                tmp.delete()
+                throw ApiException("Скачалось не всё: $done из $total байт.")
+            }
+            val sha = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            return Downloaded(tmp, sha, done)
         } catch (e: ApiException) {
             throw e
         } catch (e: Exception) {

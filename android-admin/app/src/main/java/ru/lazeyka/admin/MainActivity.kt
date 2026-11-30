@@ -85,6 +85,7 @@ class MainActivity : AppCompatActivity() {
             "config" -> R.id.nav_config
             "filter" -> R.id.nav_filter
             "servers" -> R.id.nav_servers
+            "webaccess" -> R.id.nav_webaccess
             else -> null
         }
     }
@@ -129,6 +130,7 @@ class MainActivity : AppCompatActivity() {
             R.id.nav_update -> UpdateFragment()
             R.id.nav_config -> ConfigFragment()
             R.id.nav_filter -> FilterFragment()
+            R.id.nav_webaccess -> WebAccessFragment()
             else -> DashboardFragment()
         }
         val title = when (id) {
@@ -139,6 +141,7 @@ class MainActivity : AppCompatActivity() {
             R.id.nav_update -> getString(R.string.nav_update)
             R.id.nav_config -> getString(R.string.nav_config)
             R.id.nav_filter -> getString(R.string.nav_filter)
+            R.id.nav_webaccess -> getString(R.string.nav_webaccess)
             else -> getString(R.string.nav_dashboard)
         }
         b.toolbar.title = title

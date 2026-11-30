@@ -49,12 +49,27 @@ abstract class BaseFragment(layout: Int) : Fragment(layout) {
 
     /** Запрос с автоматическим предложением доверия сертификату. */
     protected fun <T> requestWithTrust(server: Server, work: (Server) -> T, done: (T) -> Unit) {
+        requestWithTrust(server, work, done, null)
+    }
+
+    /**
+     * То же, но с собственным обработчиком ошибки. Перегрузка нужна, чтобы
+     * привычная запись `requestWithTrust(s, work) { ... }` (лямбда в конце —
+     * это `done`) продолжала работать: в четырёхпараметрической версии
+     * последним стоит `fail`.
+     */
+    protected fun <T> requestWithTrust(
+        server: Server,
+        work: (Server) -> T,
+        done: (T) -> Unit,
+        fail: ((Throwable) -> Unit)?,
+    ) {
         load({ work(server) }, done) { e ->
             if (!isAdded) return@load
             when (e) {
                 is Api.PinRequired -> showTrust(server, e.fingerprint) {
                     val fresh = Store.servers().firstOrNull { it.id == server.id } ?: return@showTrust
-                    requestWithTrust(fresh, work, done)
+                    requestWithTrust(fresh, work, done, fail)
                 }
                 is Api.PinMismatch -> {
                     MaterialAlertDialogBuilder(requireContext())
@@ -68,11 +83,11 @@ abstract class BaseFragment(layout: Int) : Fragment(layout) {
                         .setPositiveButton("Доверять новому") { _, _ ->
                             Store.updatePin(server.id, e.fingerprint)
                             val fresh = Store.servers().firstOrNull { it.id == server.id } ?: return@setPositiveButton
-                            requestWithTrust(fresh, work, done)
+                            requestWithTrust(fresh, work, done, fail)
                         }
                         .show()
                 }
-                else -> Ui.error(requireContext(), e)
+                else -> (fail ?: { Ui.error(requireContext(), it) }).invoke(e)
             }
         }
     }

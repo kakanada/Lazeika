@@ -1,22 +1,39 @@
 package ru.lazeyka.admin
 
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.view.View
+import androidx.core.content.FileProvider
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import ru.lazeyka.admin.databinding.FragmentUpdateBinding
+import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
-/** Версия ПО узла и запуск обновления с узла-источника. */
+/**
+ * Обновление: самой админки (APK с узла, прогресс, проверка sha256/размера,
+ * системный установщик через FileProvider) и программы узла (как раньше —
+ * узел скачивает обновление и перезапускает службу).
+ */
 class UpdateFragment : BaseFragment(R.layout.fragment_update) {
 
     private lateinit var b: FragmentUpdateBinding
     private val handler = Handler(Looper.getMainLooper())
     private var server: Server? = null
+    private var adminVersion: AdminAppVersion? = null
+    private var downloading = false
 
     override fun onReady(view: View) {
         b = FragmentUpdateBinding.bind(view)
         b.switchServer.setOnClickListener { pickServer { refresh() } }
         b.check.setOnClickListener { refresh() }
         b.update.setOnClickListener { askUpdate() }
+        b.appCheck.setOnClickListener { checkApp() }
+        b.appUpdate.setOnClickListener { askAppUpdate() }
+        b.appCurrent.text = installedText()
     }
 
     override fun onResume() {
@@ -26,6 +43,7 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
 
     override fun refresh() {
         if (!isAdded || !::b.isInitialized) return
+        b.appCurrent.text = installedText()
         val s = Store.activeServer()
         server = s
         if (s == null) {
@@ -35,6 +53,10 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
             b.sourceUrl.text = ""
             b.available.text = ""
             b.update.visibility = View.GONE
+            b.appServer.text = ""
+            b.appAvailable.text = ""
+            b.appUpdate.visibility = View.GONE
+            b.appMsg.text = if (downloading) "Идёт скачивание обновления…" else ""
             return
         }
         b.serverLabel.text = s.name
@@ -43,7 +65,10 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
             if (!isAdded) return@requestWithTrust
             render(v)
         }
+        checkApp()
     }
+
+    // ── программа узла ────────────────────────────────────────────────────
 
     private fun render(v: VersionInfo) {
         b.current.text = v.current.ifBlank { "Неизвестно" }
@@ -89,6 +114,189 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
             }, { e ->
                 b.msg.text = "Не удалось: " + Ui.errorText(e)
             })
+        }
+    }
+
+    // ── приложение админки ────────────────────────────────────────────────
+
+    private fun installedText(): String = "Версия ${BuildConfig.VERSION_NAME} (код ${BuildConfig.VERSION_CODE})"
+
+    private fun checkApp() {
+        if (!isAdded || !::b.isInitialized || downloading) return
+        val s = Store.activeServer()
+        if (s == null) {
+            adminVersion = null
+            b.appServer.text = ""
+            b.appAvailable.text = "Сервер не выбран"
+            b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.muted))
+            b.appUpdate.visibility = View.GONE
+            b.appMsg.text = "Добавьте сервер в разделе «Серверы» — обновление админки берётся с узла."
+            return
+        }
+        b.appMsg.text = "Проверка обновления приложения…"
+        requestWithTrust(
+            s,
+            { Api.adminAppVersion(it) },
+            { v ->
+                if (!isAdded) return@requestWithTrust
+                renderApp(v)
+            },
+            { e ->
+                if (!isAdded) return@requestWithTrust
+                adminVersion = null
+                b.appUpdate.visibility = View.GONE
+                if (e is Api.ApiException && e.httpCode == 404) {
+                    b.appServer.text = ""
+                    b.appAvailable.text = "Сервер не раздаёт обновление админки"
+                    b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.muted))
+                    b.appMsg.text = "Узел пока не умеет отдавать APK админки — нужен эндпоинт " +
+                        "/api/v1/admin-app/version и файлы в data/release/ на узле. " +
+                        "Обновление появится после обновления программы на узле."
+                } else {
+                    b.appServer.text = ""
+                    b.appAvailable.text = "Не удалось проверить обновление"
+                    b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.bad))
+                    b.appMsg.text = Ui.errorText(e)
+                }
+            },
+        )
+    }
+
+    private fun renderApp(v: AdminAppVersion) {
+        adminVersion = v
+        val newer = v.versionCode > BuildConfig.VERSION_CODE
+        val size = if (v.size > 0) " · ${Fmt.bytes(v.size)}" else ""
+        b.appServer.text = if (v.version.isNotBlank()) {
+            "На сервере: ${v.version} (код ${v.versionCode})$size"
+        } else {
+            "На сервере: код ${v.versionCode}$size"
+        }
+        if (newer) {
+            b.appAvailable.text = "Есть новая версия ${v.version.ifBlank { "код ${v.versionCode}" }}"
+            b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.warn))
+            b.appUpdate.visibility = View.VISIBLE
+        } else {
+            b.appAvailable.text = "Установлена последняя версия"
+            b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.ok))
+            b.appUpdate.visibility = View.GONE
+        }
+        b.appMsg.text = "Проверено " + fileTimeNow()
+    }
+
+    private fun askAppUpdate() {
+        val s = Store.activeServer() ?: return
+        val v = adminVersion ?: return
+        Ui.confirm(
+            requireContext(),
+            "Обновить приложение?",
+            "Скачать версию ${v.version.ifBlank { "код ${v.versionCode}" }} с узла и открыть установщик? " +
+                "Файл проверится по размеру и контрольной сумме.",
+            "Скачать",
+        ) {
+            if (canInstall()) downloadAndInstall(s, v) else askInstallPermission()
+        }
+    }
+
+    /** Android 8+ требует отдельное разрешение «установка из этого приложения». */
+    private fun canInstall(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.O || requireContext().packageManager.canRequestPackageInstalls()
+
+    private fun askInstallPermission() {
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle("Нужно разрешение")
+            .setMessage("Чтобы установить обновление, разрешите этому приложению установку программ. Откроются настройки — включите «Разрешить установку из этого источника» и вернитесь сюда.")
+            .setNegativeButton(R.string.cancel, null)
+            .setPositiveButton("Открыть настройки") { _, _ ->
+                try {
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:${requireContext().packageName}"),
+                        ),
+                    )
+                } catch (_: Exception) {
+                    Ui.toast(requireContext(), "Не удалось открыть настройки разрешений")
+                }
+            }
+            .show()
+    }
+
+    private fun downloadAndInstall(s: Server, v: AdminAppVersion) {
+        if (downloading) return
+        downloading = true
+        val ctx = requireContext().applicationContext
+        val lastPct = AtomicInteger(-2)
+        b.appCheck.isEnabled = false
+        b.appUpdate.isEnabled = false
+        b.appAvailable.text = "Скачивание обновления…"
+        b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.muted))
+        b.appProgress.visibility = View.VISIBLE
+        b.appProgress.progress = 0
+        b.appMsg.text = "0%"
+        Bg.io {
+            try {
+                val got = Api.downloadApk(ctx, s, v.apk, v.size) { pct, done ->
+                    if (pct != lastPct.get()) {
+                        lastPct.set(pct)
+                        Bg.ui { if (isAdded) showProgress(pct, done) }
+                    }
+                }
+                if (v.sha256.isNotBlank() && !got.sha256.equals(v.sha256.trim(), ignoreCase = true)) {
+                    got.file.delete()
+                    throw Api.ApiException(
+                        "Файл обновления повреждён: контрольная сумма не совпала " +
+                            "(получено ${got.sha256.take(16)}…).",
+                    )
+                }
+                Bg.ui {
+                    if (!isAdded) return@ui
+                    finishDownload()
+                    b.appMsg.text = "Файл проверен. Открываю установщик…"
+                    openInstaller(got.file)
+                }
+            } catch (e: Throwable) {
+                Bg.ui {
+                    if (!isAdded) return@ui
+                    finishDownload()
+                    b.appAvailable.text = "Обновление не удалось"
+                    b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.bad))
+                    b.appMsg.text = Ui.errorText(e)
+                }
+            }
+        }
+    }
+
+    private fun showProgress(pct: Int, done: Long) {
+        if (pct >= 0) {
+            b.appProgress.progress = pct
+            b.appMsg.text = "Скачивание: $pct% · ${Fmt.bytes(done)}"
+        } else {
+            b.appMsg.text = "Скачивание: ${Fmt.bytes(done)}"
+        }
+    }
+
+    private fun finishDownload() {
+        downloading = false
+        if (!::b.isInitialized) return
+        b.appProgress.visibility = View.GONE
+        b.appCheck.isEnabled = true
+        b.appUpdate.isEnabled = true
+    }
+
+    private fun openInstaller(file: File) {
+        try {
+            val uri = FileProvider.getUriForFile(requireContext(), requireContext().packageName + ".files", file)
+            startActivity(
+                Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(uri, "application/vnd.android.package-archive")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+            b.appMsg.text = "Установщик открыт. Подтвердите установку."
+        } catch (e: Throwable) {
+            b.appAvailable.text = "Не удалось открыть установщик"
+            b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.bad))
+            b.appMsg.text = "Разрешите установку из этого приложения в настройках телефона и повторите. " +
+                (e.message ?: "")
         }
     }
 

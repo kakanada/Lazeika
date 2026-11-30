@@ -359,3 +359,53 @@ data class FilterInfo(
         )
     }
 }
+
+/**
+ * Версия APK админки на узле: GET /api/v1/admin-app/version.
+ * Поля повторяют клиентский /api/v1/app/version.
+ */
+data class AdminAppVersion(
+    val app: String,
+    val version: String,
+    val versionCode: Int,
+    val apk: String,
+    val sha256: String,
+    val size: Long,
+) {
+    companion object {
+        fun fromJson(o: JSONObject) = AdminAppVersion(
+            app = o.optString("app"),
+            version = o.optString("version"),
+            versionCode = o.optInt("version_code"),
+            apk = o.optString("apk").ifBlank { "/api/v1/admin-app/release.apk" },
+            sha256 = o.optString("sha256"),
+            size = o.optLong("size"),
+        )
+    }
+}
+
+/**
+ * Доступ к веб-панели узла: GET /admin/api/web-access.
+ * login — имя для входа в панель; password сервер не показывает (хранит только
+ * хеш), вместо него приходит has_password; key — management.key (сервер 0.5.8
+ * отдаёт его и под старым именем api_key).
+ */
+data class WebAccess(
+    val adminUrl: String,
+    val portalUrl: String,
+    val login: String,
+    val password: String,
+    val key: String,
+    val hasPassword: Boolean = false,
+) {
+    companion object {
+        fun fromJson(o: JSONObject) = WebAccess(
+            adminUrl = o.optString("admin_url"),
+            portalUrl = o.optString("portal_url"),
+            login = o.optString("login"),
+            password = o.optString("password"),
+            key = o.optString("key").ifBlank { o.optString("api_key") },
+            hasPassword = o.optBoolean("has_password", false),
+        )
+    }
+}

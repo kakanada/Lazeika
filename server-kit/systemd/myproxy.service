@@ -1,0 +1,30 @@
+# Юнит systemd для узла «Лазейки».
+# Это шаблон: install.sh подставляет @@...@@ и кладёт результат в
+# /etc/systemd/system/myproxy.service. Правки после установки делайте в
+# /etc/systemd/system/myproxy.service, а не здесь.
+[Unit]
+Description=Лазейка: узел myproxy
+Documentation=file://@@PREFIX@@/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@@USER@@
+Group=@@GROUP@@
+WorkingDirectory=@@DATA_DIR@@
+# Важно: NoNewPrivileges=true ломает обновление из админки (systemd-run),
+# поэтому здесь его нет. Остальные ограничения не мешают работе узла.
+ExecStart=@@PREFIX@@/myproxy-server -data @@DATA_DIR@@/data -listen :@@PORT@@ -manage 127.0.0.1:@@MANAGE_PORT@@ -web @@PREFIX@@/web -peer-port @@PORT@@ -domain @@DOMAIN@@ -ip @@IP@@
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65535
+# Узел пишет только в свой каталог данных и в журнал systemd.
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=@@DATA_DIR@@
+NoNewPrivileges=false
+
+[Install]
+WantedBy=multi-user.target

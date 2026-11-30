@@ -1,0 +1,28 @@
+# Пример готового юнита myproxy.service (как его создаёт install.sh
+# при PREFIX=/opt/lazeyka, DATA_DIR=/var/lib/lazeyka, PORT=18443,
+# DOMAIN=node.example.org, PUBLIC_IP=203.0.113.10).
+# Ставить в /etc/systemd/system/myproxy.service, затем:
+#   sudo systemctl daemon-reload && sudo systemctl enable --now myproxy
+[Unit]
+Description=Лазейка: узел myproxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lazeyka
+Group=lazeyka
+WorkingDirectory=/var/lib/lazeyka
+ExecStart=/opt/lazeyka/myproxy-server -data /var/lib/lazeyka/data -listen :18443 -manage 127.0.0.1:19090 -web /opt/lazeyka/web -peer-port 18443 -domain node.example.org -ip 203.0.113.10
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65535
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/lazeyka
+# NoNewPrivileges=true ломает обновление из админки — не включайте.
+NoNewPrivileges=false
+
+[Install]
+WantedBy=multi-user.target

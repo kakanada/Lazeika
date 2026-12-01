@@ -1856,6 +1856,16 @@ bool StopRequested(HANDLE service_stop) {
 // в это же время читает pipe. TCP-сокет разводит направления: служба пишет в
 // сокет, клиент читает из сокета, команды идут по pipe независимо.
 
+// Запись в канал пакетов не должна вешать поток службы: если клиент перестал
+// читать (окно TCP заполнено) или соединение повисло, send() на блокирующем
+// сокете может не вернуться вообще, а поток TUN в это время держит write_cs и
+// не забирает пакеты из Wintun. Поэтому перед каждой порцией ждём готовности
+// сокета к записи через select с дедлайном.
+constexpr uint32_t kSocketSendTimeoutMs = 5000;
+// Отдельный, более короткий бюджет на один пакет из TUN: при обрыве канала
+// лучше потерять пакет и закончить сессию, чем держать поток.
+constexpr uint32_t kPacketSendBudgetMs = 2000;
+
 bool EnsureWinsock() {
     static std::once_flag once;
     static bool ok = false;
@@ -1883,18 +1893,33 @@ std::wstring SocketErrText(int code) {
     return WFormat(L"код WSA %d", code);
 }
 
-bool WriteAllSocket(SOCKET s, const void* data, size_t len) {
+// Запись порции в сокет с дедлайном. Блокирующий send() сам по себе может
+// зависнуть надолго (переполнено окно TCP, клиент не читает), поэтому сначала
+// дожидаемся готовности к записи через select: так поток службы просыпается не
+// реже раза в 250 мс и может проверить событие остановки.
+bool WriteAllSocket(SOCKET s, const void* data, size_t len,
+                    uint32_t timeoutMs, HANDLE stop_event) {
     const char* p = static_cast<const char*>(data);
     size_t left = len;
+    const ULONGLONG deadline = GetTickCount64() + (ULONGLONG)timeoutMs;
     while (left > 0) {
+        if (stop_event && StopRequested(stop_event)) return false;
+        fd_set wr;
+        FD_ZERO(&wr);
+        FD_SET(s, &wr);
+        ULONGLONG now = GetTickCount64();
+        if (now >= deadline) return false;
+        ULONGLONG waitMs = std::min<ULONGLONG>(deadline - now, 250);
+        timeval tv{};
+        tv.tv_sec = (long)(waitMs / 1000);
+        tv.tv_usec = (long)((waitMs % 1000) * 1000);
+        int r = select(0, nullptr, &wr, nullptr, &tv);
+        if (r == SOCKET_ERROR) return false;
+        if (r == 0) continue;
         int chunk = (int)std::min<size_t>(left, 1u << 20);
         int n = send(s, p, chunk, 0);
         if (n == SOCKET_ERROR) {
-            if (WSAGetLastError() == WSAEWOULDBLOCK) {
-                // Сокет блокирующий, но на всякий случай не крутим вхолостую.
-                Sleep(1);
-                continue;
-            }
+            if (WSAGetLastError() == WSAEWOULDBLOCK) continue;
             return false;
         }
         if (n == 0) return false;
@@ -1989,7 +2014,9 @@ bool ReadFrameBlockingSocket(SOCKET s, uint8_t* type,
 }
 
 bool SendFrameSocket(SOCKET s, CRITICAL_SECTION* cs, uint8_t type,
-                     const void* payload, size_t len) {
+                     const void* payload, size_t len,
+                     uint32_t timeoutMs = kSocketSendTimeoutMs,
+                     HANDLE stop_event = nullptr) {
     if (s == INVALID_SOCKET) return false;
     if (len > kMaxFramePayload) return false;
     std::vector<uint8_t> frame(kFrameHeaderSize + len);
@@ -2001,7 +2028,7 @@ bool SendFrameSocket(SOCKET s, CRITICAL_SECTION* cs, uint8_t type,
     if (len && payload) std::memcpy(frame.data() + kFrameHeaderSize, payload, len);
     bool ok;
     if (cs) EnterCriticalSection(cs);
-    ok = WriteAllSocket(s, frame.data(), frame.size());
+    ok = WriteAllSocket(s, frame.data(), frame.size(), timeoutMs, stop_event);
     if (cs) LeaveCriticalSection(cs);
     return ok;
 }
@@ -2258,11 +2285,15 @@ bool ConfigureTunAddress(const AdapterInfo& tun, std::wstring* err) {
 
 // MTU. Выставлять его в момент назначения адреса бессмысленно: адаптер ещё
 // Down, а netsh по имени свежесозданный адаптер не находит. Поэтому ставим
-// после WaitAdapterUp: netsh строго по ifIndex (как требует задача) плюс
-// SetIpInterfaceEntry, и проверяем фактический NlMtu IPv4 — именно он
-// определяет MTU IPv4-трафика. NDIS Mtu у Wintun остаётся 65535; это значение
-// MIB_IF_ROW2, а не боевой MTU, поэтому ориентируемся на NlMtu.
-bool ConfigureTunMtu(const AdapterInfo& tun, std::wstring* err) {
+// после WaitAdapterUp: netsh строго по ifIndex плюс SetIpInterfaceEntry, и
+// проверяем фактический NlMtu IPv4 — именно он определяет MTU IPv4-трафика.
+// NDIS Mtu у Wintun остаётся 65535; это значение MIB_IF_ROW2, а не боевой MTU,
+// поэтому ориентируемся на NlMtu.
+//
+// store=active, а не persistent: адаптер живёт до конца сеанса, а постоянная
+// запись осталась бы в реестре после удаления устройства.
+bool ConfigureTunMtu(const AdapterInfo& tun, std::wstring* err,
+                     int maxAttempts = 6) {
     const std::wstring arg = NetshInterfaceArg(tun);
     const std::wstring mtu = std::to_wstring(kTunMtu);
     ULONG nlMtu4 = 0, ndisMtu = 0;
@@ -2273,34 +2304,7 @@ bool ConfigureTunMtu(const AdapterInfo& tun, std::wstring* err) {
             nlMtu4 = rt.mtu4;
         }
     };
-    read_state();
-    for (int attempt = 0; attempt < 6; attempt++) {
-        if (nlMtu4 == kTunMtu) {
-            LogInfo(L"adapter: MTU IPv4=%lu (NDIS %lu, ifIndex=%lu)",
-                    (unsigned long)nlMtu4, (unsigned long)ndisMtu,
-                    (unsigned long)tun.index);
-            return true;
-        }
-        // 1. netsh по ifIndex — основной путь. Сначала позиционная форма,
-        //    затем явная interface= (на разных сборках netsh ведут себя
-        //    по-разному; имя интерфейса не используем).
-        CmdResult r;
-        bool nh1 = RunNetsh(L"interface ipv4 set subinterface " + arg +
-                                L" mtu=" + mtu + L" store=persistent",
-                            &r) && r.exit_code == 0;
-        LogInfo(L"adapter: netsh MTU IPv4 (попытка %d): %ls", attempt + 1,
-                nh1 ? L"ок" : CmdOutShort(r).c_str());
-        if (!nh1) {
-            CmdResult r2;
-            bool nh2 = RunNetsh(L"interface ipv4 set subinterface interface=" +
-                                    arg + L" mtu=" + mtu + L" store=persistent",
-                                &r2) && r2.exit_code == 0;
-            LogInfo(L"adapter: netsh MTU IPv4 (interface=, попытка %d): %ls",
-                    attempt + 1,
-                    nh2 ? L"ок" : CmdOutShort(r2).c_str());
-        }
-        // 2. IP Helper — дублируем, чтобы значение осталось и после
-        //    перезапуска интерфейса в рамках сеанса.
+    auto set_via_api = [&]() {
         for (ADDRESS_FAMILY fam : {(ADDRESS_FAMILY)AF_INET,
                                    (ADDRESS_FAMILY)AF_INET6}) {
             MIB_IPINTERFACE_ROW ir{};
@@ -2318,6 +2322,36 @@ bool ConfigureTunMtu(const AdapterInfo& tun, std::wstring* err) {
                         WinErrText(sr).c_str());
             }
         }
+    };
+    read_state();
+    for (int attempt = 0; attempt < maxAttempts; attempt++) {
+        if (nlMtu4 == kTunMtu) {
+            LogInfo(L"adapter: MTU IPv4=%lu (NDIS %lu, ifIndex=%lu)",
+                    (unsigned long)nlMtu4, (unsigned long)ndisMtu,
+                    (unsigned long)tun.index);
+            return true;
+        }
+        // 1. netsh по ifIndex — основной путь. Сначала позиционная форма,
+        //    затем явная interface= (на разных сборках netsh ведут себя
+        //    по-разному; имя интерфейса не используем).
+        CmdResult r;
+        bool nh1 = RunNetsh(L"interface ipv4 set subinterface " + arg +
+                                L" mtu=" + mtu + L" store=active",
+                            &r) && r.exit_code == 0;
+        LogInfo(L"adapter: netsh MTU IPv4 (попытка %d): %ls", attempt + 1,
+                nh1 ? L"ок" : CmdOutShort(r).c_str());
+        if (!nh1) {
+            CmdResult r2;
+            bool nh2 = RunNetsh(L"interface ipv4 set subinterface interface=" +
+                                    arg + L" mtu=" + mtu + L" store=active",
+                                &r2) && r2.exit_code == 0;
+            LogInfo(L"adapter: netsh MTU IPv4 (interface=, попытка %d): %ls",
+                    attempt + 1,
+                    nh2 ? L"ок" : CmdOutShort(r2).c_str());
+        }
+        // 2. IP Helper — дублируем, чтобы значение осталось и после
+        //    перезапуска интерфейса в рамках сеанса.
+        set_via_api();
         // 3. Что видит сама Windows — для журнала.
         CmdResult show;
         if (RunNetsh(L"interface ipv4 show subinterface " + arg, &show)) {
@@ -2335,6 +2369,15 @@ bool ConfigureTunMtu(const AdapterInfo& tun, std::wstring* err) {
                 (unsigned long)nlMtu4, (unsigned long)ndisMtu, kTunMtu,
                 attempt + 1);
         Sleep(300);
+    }
+    // Последняя попытка: адаптер уже точно Up, поэтому ещё раз бьём API.
+    set_via_api();
+    read_state();
+    if (nlMtu4 == kTunMtu) {
+        LogInfo(L"adapter: MTU IPv4=%lu (NDIS %lu, ifIndex=%lu)",
+                (unsigned long)nlMtu4, (unsigned long)ndisMtu,
+                (unsigned long)tun.index);
+        return true;
     }
     if (err) {
         *err = WFormat(L"MTU IPv4 на TUN остался %lu (NDIS %lu) вместо %u",
@@ -2370,16 +2413,22 @@ void LogTunNeighborTable(NET_IFINDEX index) {
 }
 
 // Проверка через netsh (тот же инструмент, что и добавление): в выводе
-// `show neighbors` должны быть и адрес шлюза, и его MAC.
-bool NetshShowsNeighbor(const std::wstring& ifArg) {
+// `show neighbors` должны быть и адрес шлюза, и его MAC. Оставлено только для
+// журнала: вывод netsh зависит от локали и версии Windows, поэтому как
+// критерий успеха не годится (раньше это давало ложные отказы старта).
+void LogNetshNeighborState(const std::wstring& ifArg) {
     CmdResult r;
     if (!RunNetsh(L"interface ipv4 show neighbors " + ifArg, &r) ||
         r.exit_code != 0) {
-        return false;
+        LogInfo(L"adapter: netsh show neighbors: %ls",
+                CmdOutShort(r, 200).c_str());
+        return;
     }
     std::wstring out = OemToWide(r.out);
-    return out.find(kTunGateway) != std::wstring::npos &&
-           out.find(kTunGatewayMac) != std::wstring::npos;
+    const bool found = out.find(kTunGateway) != std::wstring::npos &&
+                       out.find(kTunGatewayMac) != std::wstring::npos;
+    LogInfo(L"adapter: netsh show neighbors: сосед %ls",
+            found ? L"виден" : L"не виден");
 }
 
 // Статическая ARP-запись для шлюза. Wintun — Ethernet-подобный адаптер, но
@@ -2387,9 +2436,11 @@ bool NetshShowsNeighbor(const std::wstring& ifArg) {
 // Windows, пытаясь ARP-ить шлюз/адреса, не получает ответа и не отдаёт
 // IPv4-пакеты драйверу. Статический сосед убирает ARP из уравнения.
 
-// Статическая ARP-запись шлюза через Windows API: netsh иногда создаёт
-// запись с пустым MAC (Windows её не использует), поэтому основной путь —
-// CreateIpNetEntry2 с явным PhysicalAddress и проверкой по GetIpNetTable2.
+// Статическая ARP-запись шлюза через Windows API. Успех — это успешный
+// CreateIpNetEntry2: чтение таблицы ниже только для журнала. GetIpNetTable2
+// сразу после создания записи на свежеподнятом адаптере нередко её не видит
+// (кэш/асинхронное применение в IP Helper), и раньше из-за этого старт
+// откатывался целиком, хотя сосед уже был прописан.
 bool SetTunGatewayNeighborApi(NET_IFINDEX index, std::wstring* err) {
     unsigned int mac[6] = {0, 0, 0, 0, 0, 0};
     if (swscanf_s(kTunGatewayMac, L"%x-%x-%x-%x-%x-%x", &mac[0], &mac[1],
@@ -2421,23 +2472,34 @@ bool SetTunGatewayNeighborApi(NET_IFINDEX index, std::wstring* err) {
         return false;
     }
 
+    // Диагностика: что видит таблица соседей сразу после создания записи.
+    // Расхождение не считается ошибкой — запись уже создана.
     PMIB_IPNET_TABLE2 table = nullptr;
     if (GetIpNetTable2(AF_INET, &table) == NO_ERROR && table) {
-        for (ULONG i = 0; i < table->NumEntries; i++) {
+        bool seen = false;
+        for (ULONG i = 0; i < table->NumEntries && !seen; i++) {
             const MIB_IPNET_ROW2& r = table->Table[i];
             if (r.InterfaceIndex != index) continue;
             if (r.Address.si_family != AF_INET) continue;
-            if (r.Address.Ipv4.sin_addr.s_addr != row.Address.Ipv4.sin_addr.s_addr) continue;
-            if (r.PhysicalAddressLength != 6) continue;
-            FreeMibTable(table);
-            return true;
+            if (r.Address.Ipv4.sin_addr.s_addr !=
+                row.Address.Ipv4.sin_addr.s_addr)
+                continue;
+            seen = true;
         }
         FreeMibTable(table);
+        if (!seen) {
+            LogWarn(L"adapter: сосед %ls создан, но GetIpNetTable2 его пока не "
+                    L"видит (для работы не критично)",
+                    kTunGateway);
+        }
     }
-    if (err) *err = WFormat(L"сосед %ls создан, но не виден в таблице", kTunGateway);
-    return false;
+    return true;
 }
 
+// Статическая ARP-запись шлюза. Успех — сам факт создания записи (API или
+// netsh). Проверки «видно ли запись» ниже — только журнал: они ложно
+// отрицательные на свежесозданном адаптере, а раньше именно из-за них старт
+// откатывался целиком.
 bool AddStaticNeighbors(const AdapterInfo& tun, std::wstring* err) {
     if (tun.index == 0) {
         if (err) *err = L"у TUN-адаптера нет ifIndex — нельзя прописать соседа";
@@ -2448,6 +2510,7 @@ bool AddStaticNeighbors(const AdapterInfo& tun, std::wstring* err) {
     if (SetTunGatewayNeighborApi(tun.index, &apiErr)) {
         LogInfo(L"adapter: статический сосед %ls -> %ls через API (ifIndex=%lu)",
                 kTunGateway, kTunGatewayMac, (unsigned long)tun.index);
+        LogTunNeighborTable(tun.index);
         return true;
     }
     LogWarn(L"adapter: API-сосед не удался (%ls), пробую netsh", apiErr.c_str());
@@ -2479,23 +2542,11 @@ bool AddStaticNeighbors(const AdapterInfo& tun, std::wstring* err) {
         }
         return false;
     }
-    // Проверяем двумя способами: netsh (первично) и GetIpNetTable2
-    // (диагностика — если расходится, в журнале будет видно, что видит IP Helper).
-    for (int i = 0; i < 3; i++) {
-        if (NetshShowsNeighbor(arg)) {
-            LogInfo(L"adapter: статический сосед %ls -> %ls (ifIndex=%lu)",
-                    kTunGateway, kTunGatewayMac, (unsigned long)tun.index);
-            LogTunNeighborTable(tun.index);
-            return true;
-        }
-        Sleep(250);
-    }
-    LogWarn(L"adapter: netsh сосед добавил, но show neighbors его не видит");
+    // Запись создана — этого достаточно. Дальше только диагностика.
+    LogInfo(L"adapter: статический сосед %ls -> %ls через netsh (ifIndex=%lu)",
+            kTunGateway, kTunGatewayMac, (unsigned long)tun.index);
+    LogNetshNeighborState(arg);
     LogTunNeighborTable(tun.index);
-    // Не считаем это смертельным: наш способ проверки может врать (API/вывод
-    // netsh), а пакеты через статического соседа пойдут и без формального
-    // подтверждения. Реальность покажет счётчики трафика в тесте.
-    if (err) err->clear();
     return true;
 }
 
@@ -2511,6 +2562,30 @@ void DeleteTunNeighbor(NET_IFINDEX index) {
 bool CreateTunAdapter(WintunApi* api, std::wstring* usedAlias,
                       WINTUN_ADAPTER_HANDLE* outAdapter, NET_LUID* outLuid,
                       std::wstring* err) {
+    // Сначала пробуем переиспользовать уже существующее устройство с нашим
+    // GUID. WintunOpenAdapter ничего не создаёт и не гоняется с драйвером:
+    // раньше осиротевший адаптер всегда удалялся, и между DIF_REMOVE и
+    // повторным созданием устройство «моргало» — сессия иногда садилась на
+    // ещё не удалённый адаптер (симптом — «пакетов из TUN 0»).
+    AdapterInfo existing;
+    if (FindAdapterByGuid(kTunAdapterGuid, &existing) &&
+        IsOurTunAliasName(existing.alias)) {
+        WINTUN_ADAPTER_HANDLE reused = api->OpenAdapter(existing.alias.c_str());
+        if (reused) {
+            NET_LUID luid{};
+            api->GetAdapterLuid(reused, &luid);
+            *outAdapter = reused;
+            *outLuid = luid;
+            *usedAlias = existing.alias;
+            LogInfo(L"adapter: переиспользую существующий \"%ls\" (LUID=%I64u)",
+                    existing.alias.c_str(), (unsigned long long)luid.Value);
+            return true;
+        }
+        LogWarn(L"adapter: открыть существующий \"%ls\" не удалось (%ls) — "
+                L"удаляю устройство и создаю заново",
+                existing.alias.c_str(), WinErrText(GetLastError()).c_str());
+        RemoveWintunDevice(kTunAdapterGuid);
+    }
     for (int n = kTunAliasFirst; n <= kTunAliasLast; n++) {
         std::wstring alias = std::wstring(kTunAliasPrefix) + std::to_wstring(n);
         if (AdapterAliasExists(alias)) continue;
@@ -2527,15 +2602,25 @@ bool CreateTunAdapter(WintunApi* api, std::wstring* usedAlias,
                 // Ждём фактического исчезновения устройства: если сразу
                 // создать адаптер заново, драйвер может отдать ещё не
                 // удалённое устройство, и сессия окажется на «мёртвом»
-                // адаптере (в журнале — «пакетов из TUN 0»).
-                for (int i = 0; i < 40; i++) {
+                // адаптере (в журнале — «пакетов из TUN 0»). DIF_REMOVE на
+                // занятом устройстве идёт не мгновенно, поэтому ждём до 8 с.
+                for (int i = 0; i < 80; i++) {
                     AdapterInfo gone;
                     if (!FindAdapterByGuid(kTunAdapterGuid, &gone)) break;
                     Sleep(100);
                 }
-                ad = api->CreateAdapter(alias.c_str(), kTunnelType, &kTunAdapterGuid);
+                // Повторяем создание несколько раз: драйвер освобождает
+                // устройство не сразу после удаления из диспетчера.
+                for (int attempt = 0; attempt < 5 && !ad; attempt++) {
+                    ad = api->CreateAdapter(alias.c_str(), kTunnelType,
+                                            &kTunAdapterGuid);
+                    if (!ad) {
+                        e = GetLastError();
+                        if (e != ERROR_ALREADY_EXISTS) break;
+                        Sleep(200);
+                    }
+                }
                 if (!ad) {
-                    e = GetLastError();
                     LogWarn(L"adapter: повторная попытка не удалась: %ls",
                             WinErrText(e).c_str());
                     continue;
@@ -3042,23 +3127,32 @@ bool StartTunSession(WintunApi* api, const std::vector<uint32_t>& serverIpsBe,
     //     это и был диагноз «маршруты есть, пакетов из TUN нет».
     {
         std::wstring mtuErr;
-        if (!ConfigureTunMtu(tunInfo, &mtuErr)) {
+        bool mtuOk = ConfigureTunMtu(tunInfo, &mtuErr);
+        if (!mtuOk) {
+            // Адаптер уже Up, но драйвер мог применить MTU с задержкой —
+            // повторяем ещё раз после паузы, прежде чем считать неудачу
+            // окончательной (второй заход короткий, чтобы не затягивать старт).
+            LogWarn(L"adapter: MTU не встал с первого раза (%ls), повторяю",
+                    mtuErr.c_str());
+            Sleep(500);
+            mtuOk = ConfigureTunMtu(tunInfo, &mtuErr, 2);
+        }
+        if (!mtuOk) {
             // MTU 65535 не смертелен для транспорта, но именно так выглядел
             // сломанный режим: фиксируем в журнале и продолжаем.
-            LogErr(L"adapter: %ls", mtuErr.c_str());
+            LogErr(L"adapter: MTU TUN не выставлен — %ls", mtuErr.c_str());
         }
     }
     {
         std::wstring nbErr;
-        // Сосед — критичная часть: без него ARP не отвечает и режим мёртв.
+        // Сосед — важная часть: без него Windows ARP-ит TUN и не получает
+        // ответа. Но ложное «не вижу записи» раньше роняло весь старт,
+        // поэтому неудачу прописывания считаем предупреждением, а не
+        // причиной откатывать уже поднятую сеть.
         if (!AddStaticNeighbors(tunInfo, &nbErr)) {
-            if (err) *err = nbErr;
-            api->EndSession(ses->tun_session);
-            ses->tun_session = nullptr;
-            api->CloseAdapter(adapter);
-            ses->tun_adapter = nullptr;
-            RollbackNetwork(ses->backup, nullptr);
-            return false;
+            LogWarn(L"adapter: статический сосед не прописан — %ls "
+                    L"(IPv4 через TUN может не пойти)",
+                    nbErr.c_str());
         }
     }
     LogAdapterState(L"adapter: TUN перед маршрутами", luid);
@@ -3253,46 +3347,33 @@ DWORD WINAPI SessionTunThread(LPVOID param) {
                         (unsigned long long)n, (unsigned long)size);
             }
             if (size > 0 && size <= kMaxFramePayload) {
-                bool sent = false;
                 const ULONGLONG sendStart = GetTickCount64();
-                for (int k = 0; k < 200 && !StopRequested(ses->session_stop);
-                     k++) {
-                    const ULONGLONG t0 = GetTickCount64();
-                    if (SendFrameSocket(ses->sock, &ses->write_cs, kFramePacket,
-                                        pkt, size)) {
-                        sent = true;
-                        if (n <= 5) {
-                            LogInfo(L"tun: пакет #%llu отправлен клиенту за "
-                                    L"%llu мс",
-                                    (unsigned long long)n,
-                                    (unsigned long long)(GetTickCount64() - t0));
-                        }
-                        break;
+                // Одна отправка с дедлайном вместо цикла повторов: прежний
+                // цикл (200 x 10 мс) при обрыве канала держал поток до двух
+                // секунд, и всё это время write_cs не отпускался, а пакеты из
+                // Wintun не забирались.
+                const bool sent = SendFrameSocket(
+                    ses->sock, &ses->write_cs, kFramePacket, pkt, size,
+                    kPacketSendBudgetMs, ses->session_stop);
+                if (sent) {
+                    if (n <= 5) {
+                        LogInfo(L"tun: пакет #%llu отправлен клиенту за %llu мс",
+                                (unsigned long long)n,
+                                (unsigned long long)(GetTickCount64() -
+                                                     sendStart));
                     }
-                    if (n <= 5 && k < 5) {
-                        LogWarn(L"tun: запись пакета #%llu в канал не удалась "
-                                L"(попытка %d, %llu мс): %ls",
-                                (unsigned long long)n, k + 1,
-                                (unsigned long long)(GetTickCount64() - t0),
+                    ses->tx_frames.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    if (!StopRequested(ses->session_stop)) {
+                        LogWarn(L"tun: SendFrameSocket клиенту не удался (пакет "
+                                L"#%llu, ошибка: %ls)",
+                                (unsigned long long)n,
                                 SocketErrText(WSAGetLastError()).c_str());
+                        ses->errors.fetch_add(1, std::memory_order_relaxed);
                     }
-                    Sleep(10);
-                }
-                if (sent && n <= 5) {
-                    LogInfo(L"tun: пакет #%llu всего за %llu мс",
-                            (unsigned long long)n,
-                            (unsigned long long)(GetTickCount64() - sendStart));
-                }
-                if (!sent) {
-                    LogWarn(L"tun: SendFrameSocket клиенту не удался (пакет "
-                            L"#%llu, ошибка: %ls)",
-                            (unsigned long long)n,
-                            SocketErrText(WSAGetLastError()).c_str());
-                    ses->errors.fetch_add(1, std::memory_order_relaxed);
                     ses->api->ReleaseReceivePacket(ses->tun_session, pkt);
                     break;
                 }
-                ses->tx_frames.fetch_add(1, std::memory_order_relaxed);
             } else {
                 ses->errors.fetch_add(1, std::memory_order_relaxed);
             }

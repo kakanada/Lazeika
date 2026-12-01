@@ -22,8 +22,9 @@
 //   * системный прокси на время TUN снимается (двойной туннель не нужен), а
 //     при выключении возвращается, если обычный режим остаётся включённым;
 //   * выход из режима всегда идёт через Client::stop — служба сама вернёт
-//     маршруты/DNS; если остановка не подтвердилась, зовём аварийный --restore
-//     через UAC (страховка от «сети без маршрутов»);
+//     маршруты/DNS; если остановка не подтвердилась, сначала даём службе
+//     закончить её собственный откат и только потом зовём аварийный --restore
+//     через UAC (страховка от «сети без маршрутов»; откат всегда один);
 //   * TUN не включается сам при старте приложения и не переключает обычный
 //     режим: только по кнопке и только поверх уже готовой цепочки.
 // ---------------------------------------------------------------------------
@@ -35,15 +36,18 @@ extern std::atomic<uint64_t> trafficDown;
 // Настройки DNS-резолва через цепочку. Сервер выбран один и тот же для UDP и
 // TCP (1.1.1.1:53): меньше вариантов — проще журнал, и оба пути проверяемы.
 // Суммарный бюджет одного resolveDns — жёсткий: UDP-попытка + TCP-повтор не
-// должны держать поток стека (и TUN-поток) дольше 2 с. Если цепочка встала,
-// приложение быстрее получит SERVFAIL, а сторож выключит режим.
+// должны держать поток стека (и TUN-поток) дольше 4 с. Бюджет намеренно
+// поднят с 2 с: при 1200 мс UDP + 700 мс TCP живой маршрут с всплеском
+// трафика не укладывался, самодиагностика падала и гасила рабочий туннель.
+// 4 с — ещё меньше порога «обработка дольше 5 с» в TunCbScope, поэтому
+// медленный DNS не выглядит зависанием.
 const char kDnsTarget[] = "1.1.1.1:53";
-constexpr int kDnsUdpTimeoutMs = 1200;
-constexpr int kDnsTcpTimeoutMs = 700;
-constexpr int kDnsTotalBudgetMs = 2000;
+constexpr int kDnsUdpTimeoutMs = 2500;
+constexpr int kDnsTcpTimeoutMs = 1200;
+constexpr int kDnsTotalBudgetMs = 4000;
 // После серии неудачных резолвов не тратим полный бюджет на каждый запрос:
 // иначе очередь DNS-пакетов из TUN держит поток минутами.
-constexpr int kDnsQuickBudgetMs = 400;
+constexpr int kDnsQuickBudgetMs = 600;
 constexpr int kDnsQuickAfterFails = 3;
 constexpr int kUdpIdleSecs = 45;       // как у сервера: поток без датаграмм
 constexpr size_t kUdpMaxPayload = 1400;  // предел сервера для одной датаграммы
@@ -520,12 +524,76 @@ HANDLE h = g_tunThreadHandle.load();
 if (h) CancelSynchronousIo(h);
 }
 
-// Аварийное восстановление сети (UAC). Вызывается только когда штатный STOP
-// не подтвердился; из TUN-потока и из UI-сторожа.
-void tunEmergencyRestore() {
+// ---- аварийное восстановление сети (UAC) ----------------------------------
+// Сеть возвращают двое: служба после STOP/обрыва pipe (RollbackNetwork в
+// TeardownTunSession) и клиент — аварийным `--restore` через UAC, который
+// сначала останавливает службу и откатывает сеть по тому же снимку. Если оба
+// работают одновременно, они трогают одни и те же маршруты, DNS и адаптер:
+// второй откат может снять уже возвращённое и лишний раз поднять UAC. Поэтому
+// владелец отката один: он сначала ждёт, пока служба сама закончит откат
+// (снимет dirty-флаг), и только если сеть так и осталась изменённой, поднимает
+// UAC. Второй вызов откат не запускает.
+std::atomic<bool> g_tunRestoreBusy{false};
+// Сколько ждать штатный откат службы. Teardown сессии службы укладывается в
+// ~10 с, но dirty-флаг снимается сразу после отката.
+constexpr int kTunRollbackWaitMs = 5000;
+// То же из UI-сторожа: он и так выждал 10 с после просьбы о выключении, так что
+// обычно откат уже закончился, а поток окна не должен замирать надолго.
+constexpr int kTunRollbackWaitUiMs = 2000;
+// true только в TUN-потоке: он владеет откатом и ждёт службу дольше.
+thread_local bool g_inTunThread = false;
+
+// Сеть в обычном состоянии: служба не держит туннель и грязного флага нет.
+bool tunNetworkClean() {
 lazeyka_tun::Status st;
-if (!lazeyka_tun::QueryStatus(&st)) return;
-if (!st.dirty && !st.tunnel_active) return;
+return lazeyka_tun::QueryStatus(&st) && !st.dirty && !st.tunnel_active;
+}
+
+// Ждём, пока служба сама вернёт сеть: снимется dirty-флаг и погаснет
+// tunnel_active. true — сеть в обычном состоянии, откатывать нечего.
+// QueryStatus читает SCM и файлы состояния напрямую: кеш tunServiceStatus
+// здесь не годится, решение об UAC нельзя принимать по устаревшему статусу.
+bool tunWaitServiceRollback(int timeoutMs) {
+const auto deadline = tunNow() + std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 1);
+for (;;) {
+    lazeyka_tun::Status st;
+    const bool valid = lazeyka_tun::QueryStatus(&st);
+    if (valid && !st.dirty && !st.tunnel_active) return true;
+    // Служба не запущена и не останавливается: своего отката от неё уже не
+    // будет, ждать нечего — откатывать придётся самим (UAC).
+    if (valid && !st.running && !st.stop_pending) return false;
+    if (tunNow() >= deadline) return false;
+    // В TUN-потоке heartbeat не должен замирать: иначе UI-сторож решит, что
+    // режим завис, и попробует запустить свой откат.
+    if (g_inTunThread) tunBeat();
+    Sleep(200);
+}
+}
+
+void tunEmergencyRestore() {
+// Один владелец: второй вызов (из UI-сторожа или из другой ветки TUN-потока)
+// не запускает свой откат параллельно — работу сделает первый.
+bool expected = false;
+if (!g_tunRestoreBusy.compare_exchange_strong(expected, true)) {
+    logm("Туннель: восстановление сети уже идёт — второй откат не запускаю.");
+    return;
+}
+struct BusyGuard {
+    ~BusyGuard() { g_tunRestoreBusy.store(false); }
+} busyGuard;
+// Сеть уже в обычном состоянии — откатывать нечего.
+if (tunNetworkClean()) {
+    logm("Туннель: настройки сети уже в обычном состоянии — аварийный откат не нужен.");
+    return;
+}
+// Служба после STOP откатывает сеть сама и снимает dirty-флаг. Даём ей время
+// закончить и только потом поднимаем UAC: иначе второй откат снимет маршруты,
+// которые служба только что вернула.
+const int waitMs = g_inTunThread ? kTunRollbackWaitMs : kTunRollbackWaitUiMs;
+if (tunWaitServiceRollback(waitMs)) {
+    logm("Туннель: служба сама вернула настройки сети — аварийный откат не нужен.");
+    return;
+}
 logm("Туннель: настройки сети могли остаться изменёнными — возвращаю их автоматически.");
 std::wstring err;
 int rc = runHelperElevated({"--restore"}, &err);
@@ -606,8 +674,8 @@ return false;
 // Почему отдельное: DNS-запрос — это kControl + kData в общем H2-соединении
 // цепочки, и они встают в очередь сокета за пользовательским трафиком. При
 // старте клиента (и при включении TUN) прокси одновременно заливает всплеск
-// данных; первый DNS-запрос после старта ждал 0,5–1,2 с и упирался в бюджет
-// 1200 мс (UDP) + 700 мс (TCP) — приложение получало SERVFAIL, TUN-
+// данных; первый DNS-запрос после старта ждал 0,5–1,2 с и упирался в прежний
+// бюджет 1200 мс (UDP) + 700 мс (TCP) — приложение получало SERVFAIL, TUN-
 // самодиагностика падала. Отдельное H2-соединение к тому же первому узлу
 // цепочки везёт только DNS: цепочка на узле уже объявлена, и потоки с её
 // идентификатором принимаются на любом соединении (сервер ищет цепочку по
@@ -1110,6 +1178,17 @@ if (!got && why && why->isEmpty())
 return got;
 }
 
+// Чем закончился последний resolveDns. Нужно самодиагностике, чтобы отличить
+// «маршрут не работает» (цепочка молчала весь бюджет — таймаут) от «маршрут
+// работает, а DNS не дал годного ответа» (SERVFAIL резолвера, подмена-заглушка,
+// отказ сервера цепочки). Во втором случае гасить рабочий туннель нельзя:
+// сеть через него ходит, страдает только резолв имён.
+enum class TunDnsFail {
+kNone,      // ответа ещё не было
+kSilent,    // ответа нет: таймаут или не открылось соединение через маршрут
+kAnswered,  // цепочка ответила (в том числе SERVFAIL/мусором/отказом)
+};
+
 // Колбэки стека поверх общего соединения v2. Все вызовы — из потока TUN.
 class TunCallbacks : public lazeyka_tun::StackCallbacks {
 public:
@@ -1120,6 +1199,12 @@ TunCallbacks() { traceOn_ = qEnvironmentVariableIsSet("LZ_TUN_TRACE"); }
     for (auto* f : udpLive_) delete f;
     udpLive_.clear();
 }
+
+// Итог последнего resolveDns — для самодиагностики (см. TunDnsFail).
+TunDnsFail dnsFailKind() const { return dnsFail_; }
+// Перед каждой проверкой сбрасываем итог: иначе отказ без вызова resolveDns
+// выглядел бы как «цепочка ответила».
+void resetDnsFail() { dnsFail_ = TunDnsFail::kNone; }
 
 // Трасса стека (LZ_TUN_TRACE=1): строка о TCP-потоке и пакетах в TUN.
 void trace(const char* text) override {
@@ -1366,8 +1451,10 @@ int resolveDns(const uint8_t* query, int len, uint8_t* answer, int cap) override
         }
     }
     TunChainRef ref = ref_;
-    // Нет живого пула — сразу SERVFAIL, без единого ожидания.
+    // Нет живого пула — сразу SERVFAIL, без единого ожидания. Для
+    // самодиагностики это молчание маршрута, а не ответ цепочки.
     if (!ref.ok || !ref.pool || !usable() || ref.session.size() != 32) {
+        dnsFail_ = TunDnsFail::kSilent;
         traceLog(brief + " — нет живого пула, SERVFAIL");
         return 0;
     }
@@ -1390,8 +1477,8 @@ int resolveDns(const uint8_t* query, int len, uint8_t* answer, int cap) override
             .count();
     };
     auto remainMs = [&] { return kDnsTotalBudgetMs - elapsedMs(); };
-    // Предохранитель после серии неудач: не тратим 2 с на каждый запрос,
-    // иначе очередь DNS-пакетов держит TUN-поток десятками секунд.
+    // Предохранитель после серии неудач: не тратим полный бюджет на каждый
+    // запрос, иначе очередь DNS-пакетов держит TUN-поток десятками секунд.
     const bool quick = dnsFails_ >= kDnsQuickAfterFails;
     mpx::Bytes resp;
     bool truncated = false;
@@ -1408,7 +1495,7 @@ int resolveDns(const uint8_t* query, int len, uint8_t* answer, int cap) override
         why = "узел не подтвердил UDP-релей (ack без udp)";
     }
     // Обрезанный/пустой UDP-ответ повторяем TCP-путём: там DNS без лимита
-    // датаграммы. Остаток строгого бюджета (всего ≤2 с) — на TCP.
+    // датаграммы. Остаток общего бюджета (всего ≤4 с) — на TCP.
     if ((!got || truncated || resp.size() < 12) && remainMs() > 50) {
         int tcpMs = std::min(quick ? kDnsQuickBudgetMs : kDnsTcpTimeoutMs, remainMs());
         mpx::Bytes tcp;
@@ -1423,6 +1510,13 @@ int resolveDns(const uint8_t* query, int len, uint8_t* answer, int cap) override
     }
     if (!got || resp.size() < 12) {
         ++dnsFails_;
+        // Ответа нет совсем, но причина разная: сервер цепочки мог ответить
+        // отказом (kError) — тогда маршрут жив, а DNS не работает; либо
+        // цепочка молчала весь бюджет — тогда не работает сам маршрут.
+        dnsFail_ = why.contains("сервер отклонил") ||
+                           why.contains("непонятный ответ")
+                       ? TunDnsFail::kAnswered
+                       : TunDnsFail::kSilent;
         traceLog(brief + QString(" — нет ответа за %1 мс (%2), SERVFAIL")
                              .arg(elapsedMs())
                              .arg(why.isEmpty() ? QString("ответа нет") : why));
@@ -1436,6 +1530,10 @@ int resolveDns(const uint8_t* query, int len, uint8_t* answer, int cap) override
         return 0;
     }
     dnsFails_ = 0;
+    // Ответ пришёл: маршрут рабочий. Даже SERVFAIL (rcode=2) — это ответ
+    // резолвера выше по цепочке, а не сломанный туннель; самодиагностика
+    // такой случай отказом не считает (см. TunDnsFail).
+    dnsFail_ = TunDnsFail::kAnswered;
     int n = (int)std::min<size_t>(resp.size(), (size_t)cap);
     std::memcpy(answer, resp.data(), (size_t)n);
     traceLog(brief + QString(" — %1 за %2 мс")
@@ -1617,6 +1715,8 @@ TunChainRef ref_;
 std::vector<TunTcpFlow*> tcpLive_;
 std::vector<TunUdpFlow*> udpLive_;
 int dnsFails_ = 0;  // подряд неудачных resolveDns — для «быстрого» бюджета
+// Чем закончился последний resolveDns (см. TunDnsFail).
+TunDnsFail dnsFail_ = TunDnsFail::kNone;
 bool traceOn_ = false;
 std::chrono::steady_clock::time_point lastFailLog_{};
 std::chrono::steady_clock::time_point lastDnsLog_{};
@@ -1685,6 +1785,12 @@ constexpr int kTunNoPoolGraceSecs = 10;
 // нельзя: гасим режим, возвращаем сеть и делаем одну повторную попытку.
 constexpr int kTunFirstPacketGraceSecs = 10;
 
+// Сколько раз повторяем самодиагностику и сколько ждём между попытками. Один
+// провал на живом маршруте — обычное дело (всплеск трафика, первый TLS-
+// хендшейк), поэтому отказом считаем только два провала подряд.
+constexpr int kSelfTestRounds = 2;
+constexpr int kSelfTestPauseMs = 1500;
+
 // Итог одной попытки включения туннеля.
 enum class TunAttemptOutcome {
 kStopped,      // режим выключен штатно (кнопкой/сторожем); состояние уже в UI
@@ -1704,12 +1810,14 @@ void run() override {
     struct HandleGuard {
         HANDLE h = nullptr;
         ~HandleGuard() {
+            g_inTunThread = false;
             if (h) CloseHandle(h);
             g_tunThreadHandle.store(nullptr);
         }
     } guard;
     guard.h = OpenThread(THREAD_TERMINATE, FALSE, GetCurrentThreadId());
     g_tunThreadHandle.store(guard.h);
+    g_inTunThread = true;
     g_tunForcedError.store(false);
     tunBeat();
     QString why;
@@ -1735,7 +1843,16 @@ void run() override {
             logm("Туннель: пробую включить ещё раз.");
             tunStateStarting();
             tunBeat();
-            Sleep(300);
+            // Пауза перед пересозданием сессии. 300 мс не хватало: служба
+            // после STOP ещё снимает адаптер (Wintun-устройство удаляется не
+            // мгновенно), и новая попытка попадала в гонку — старт получал
+            // «адаптер ещё существует»/«маршрут уже есть». 2,5 с даёт службе
+            // закончить откат; поток при этом не спит глухо — сторож видит
+            // heartbeat.
+            for (int i = 0; i < 25 && !stopFlag_.load(); ++i) {
+                tunBeat();
+                Sleep(100);
+            }
         }
         const TunAttemptOutcome outcome = runAttempt(ips, &failText);
         tunBeat();
@@ -1779,7 +1896,16 @@ TunAttemptOutcome runAttempt(const std::vector<std::wstring>& ips,
         if (failText) *failText = text;
         return TunAttemptOutcome::kFailedRetry;
     };
-    const auto stopService = [](lazeyka_tun::Client* cli) {
+    // Один владелец отката на попытку: если сеть уже пытались вернуть, второй
+    // раз (в том числе второй UAC) не запускаем — хватит одного. Раньше откат
+    // мог пойти дважды: из stopService и из блока остановки ниже.
+    bool restoreTried = false;
+    const auto ensureRestore = [&restoreTried] {
+        if (restoreTried) return;
+        restoreTried = true;
+        tunEmergencyRestore();
+    };
+    const auto stopService = [&ensureRestore](lazeyka_tun::Client* cli) {
         if (!cli || !cli->is_connected()) {
             if (cli) cli->close();
             return false;
@@ -1787,7 +1913,7 @@ TunAttemptOutcome runAttempt(const std::vector<std::wstring>& ips,
         std::wstring serr;
         const bool stopOk = cli->stop(&serr, 15000);
         cli->close();
-        if (!stopOk) tunEmergencyRestore();
+        if (!stopOk) ensureRestore();
         return stopOk;
     };
 
@@ -1847,8 +1973,7 @@ TunAttemptOutcome runAttempt(const std::vector<std::wstring>& ips,
     }
     // DNS — отдельным соединением к тому же узлу, чтобы первый же запрос
     // не стоял в очереди за всплеском пользовательского трафика общего
-    // пула (иначе UDP-бюджет 1200 мс не выдерживается и самодиагностика
-    // падает). Если поднять не вышло — resolveDns останется на общем пуле.
+    // пула (иначе UDP-бюджет не выдерживается и самодиагностика падает).
     ref.dnsPool = tunDnsPoolFor(ref);
     if (!ref.dnsPool)
         logm("Туннель: отдельное соединение для DNS не поднялось — DNS пойдёт по общему соединению.");
@@ -1869,9 +1994,12 @@ TunAttemptOutcome runAttempt(const std::vector<std::wstring>& ips,
     tunBeat();
 
     // Встроенная самодиагностика: синтетический UDP DNS через цепочку,
-    // TCP SYN/ACK с вызовом openTcp и локальный ICMP echo. Если она не
-    // прошла — режим сразу выключается службой, ждать от пользователя
-    // «Восстановить» нечего.
+    // TCP SYN/ACK с вызовом openTcp и локальный ICMP echo. Проверку
+    // повторяем: сразу после включения общее соединение и отдельное
+    // DNS-соединение ещё «разогреваются», и единичный отказ — часто случайный
+    // всплеск, а не мёртвый маршрут. Отказом считаем только два провала
+    // подряд; бюджет проверки (DNS до 4 с) уже не загоняет живой туннель в
+    // таймаут.
     logm("Туннель: проверяю, что через маршрут проходят DNS-запросы, обычные соединения и пинг.");
     lazeyka_tun::Stack::SelfTestReport test;
     if (qEnvironmentVariableIsSet("LZ_TUN_KEEP")) {
@@ -1880,20 +2008,50 @@ TunAttemptOutcome runAttempt(const std::vector<std::wstring>& ips,
         test.ok = true;
         test.detail = "самодиагностика отключена (LZ_TUN_KEEP)";
     } else {
-        test = stack.selfTest();
+        for (int round = 1; round <= kSelfTestRounds; ++round) {
+            cb.resetDnsFail();
+            test = stack.selfTest();
+            logm(QString("Туннель: проверка %1 из %2: DNS %3 (%4 мс), "
+                         "соединение %5 (%6 мс), пинг %7 (%8 мс); %9.")
+                     .arg(round)
+                     .arg(kSelfTestRounds)
+                     .arg(test.dns ? "ок" : "ОШИБКА")
+                     .arg(test.dns_ms)
+                     .arg(test.tcp ? "ок" : "ОШИБКА")
+                     .arg(test.tcp_ms)
+                     .arg(test.icmp ? "ок" : "ОШИБКА")
+                     .arg(test.icmp_ms)
+                     .arg(QString::fromStdString(test.detail)));
+            // Вызовы колбэков самодиагностики не должны попадать в heartbeat
+            // реального трафика.
+            tunResetCallbackCounters();
+            if (test.ok || round == kSelfTestRounds) break;
+            logm("Туннель: проверка не прошла — повторяю через паузу, "
+                 "туннель пока не выключаю.");
+            for (int i = 0; i < kSelfTestPauseMs / 100 && !stopFlag_.load(); ++i) {
+                tunBeat();
+                Sleep(100);
+            }
+            if (stopFlag_.load()) break;
+        }
     }
-    logm(QString("Туннель: проверка: DNS %1 (%2 мс), соединение %3 (%4 мс), "
-                 "пинг %5 (%6 мс); %7.")
-             .arg(test.dns ? "ок" : "ОШИБКА")
-             .arg(test.dns_ms)
-             .arg(test.tcp ? "ок" : "ОШИБКА")
-             .arg(test.tcp_ms)
-             .arg(test.icmp ? "ок" : "ОШИБКА")
-             .arg(test.icmp_ms)
-             .arg(QString::fromStdString(test.detail)));
-    // Вызовы колбэков самодиагностики не должны попадать в heartbeat
-    // реального трафика.
-    tunResetCallbackCounters();
+    // Остановку могли нажать во время проверки: её результат не судим, идём
+    // штатным путём выключения (рабочий цикл сразу завершится по stopFlag_).
+    if (stopFlag_.load()) test.ok = true;
+    // Отдельный случай: маршрут жив (TCP и ICMP прошли), а DNS-проверка не
+    // прошла, причём цепочка не молчала, а ответила (SERVFAIL резолвера,
+    // отказ сервера или ответ, не дошедший до output()). Это сбой DNS выше по
+    // цепочке, а не сломанный туннель: гасить рабочий режим из-за него нельзя.
+    // Таймаут DNS (kSilent) по-прежнему считается отказом — тогда маршрут,
+    // скорее всего, не пропускает DNS-трафик.
+    if (!test.ok && test.tcp && test.icmp && !test.dns &&
+        cb.dnsFailKind() == TunDnsFail::kAnswered) {
+        logm("Туннель: DNS-проверка не прошла (" +
+             QString::fromStdString(test.detail) +
+             "), но цепочка ответила, а соединения и пинг проходят — это сбой "
+             "DNS, а не туннеля; режим оставляю включённым.");
+        test.ok = true;
+    }
     if (!test.ok) {
         cb.setRef(TunChainRef{});
         tunDnsPoolReset();
@@ -2135,7 +2293,8 @@ TunAttemptOutcome runAttempt(const std::vector<std::wstring>& ips,
     g_tun.pktIn.store(packetsIn, std::memory_order_relaxed);
     g_tun.pktOut.store(packetsOut, std::memory_order_relaxed);
     if (!stopOk) {
-        tunEmergencyRestore();
+        // Откат уже мог начать stopService выше — второй раз не зовём.
+        ensureRestore();
         if (stopFlag_.load()) {
             if (g_tunForcedError.load()) {
                 tunStateError(kTunWatchdogError);

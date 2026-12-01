@@ -1099,23 +1099,72 @@ public:
 
     // ---- туннель: карточка на главной ----------------------------------
     // Сторож TUN-потока (вызывается из timerEvent ~4 раза в секунду).
-    // Если режим включён, а heartbeat не растёт >10 с — поток встал в
-    // синхронном колбэке или на блокирующем pipe-I/O. Сначала пытаемся
-    // выключить штатно (STOP по pipe, без UAC) и отменяем блокирующий
-    // ReadFile/WriteFile. Если за 10 с поток не завершился — только тогда
-    // аварийный --restore с UAC. Раньше такой путь ждал минуту.
+    // Поток отмечает heartbeat на каждой итерации своего цикла, поэтому
+    // замерший heartbeat — это затык в синхронном колбэке или на блокирующем
+    // вводе-выводе, а не простой без трафика: пока поток жив, heartbeat растёт
+    // и тогда, когда пользователь ничего не грузит.
+    static constexpr uint64_t kTunStallMs = 10000;
+    // Включение и выключение законно молчат дольше: поток ждёт службу (старт —
+    // до 45 с на попытку, остановка — до 15 с), поэтому порог для них больше.
+    static constexpr uint64_t kTunStartStallMs = 120000;
+    static constexpr uint64_t kTunStopStallMs = 30000;
+    // Счётчики пакетов обновляются раз в 5 с. Если менялись не дольше этого
+    // окна, реальный трафик идёт и гасить режим нельзя.
+    static constexpr uint64_t kTunTrafficFreshMs = 15000;
+    // Сколько ждём подтверждения STOP, прежде чем считать, что штатное
+    // выключение не удалось (служба останавливается до 15 с).
+    static constexpr std::chrono::seconds kTunStopWait{20};
+    // Сторож вызывается раз в 400 мс. Больший разрыв значит, что окно не
+    // просыпалось (сон ПК или долгий модальный вызов): судить о потоке по
+    // возрасту heartbeat в этот момент нельзя.
+    static constexpr uint64_t kTunTickGapMs = 3000;
+
+    // Сброс наблюдения: режим выключен, новый сеанс или окно просыпалось
+    // после паузы — прежние замеры больше не годятся.
+    void resetTunWatch() {
+        tunWatchActive_ = false;
+        tunEmergencyStarted_ = false;
+        tunEmergencySlowLogged_ = false;
+        tunWatchCbLogged_ = false;
+        tunWatchTickMs_ = 0;
+        tunWatchBeatMs_ = 0;
+        tunWatchBeatSeenMs_ = 0;
+        tunWatchPkts_ = 0;
+        tunWatchPktMs_ = 0;
+    }
+
+    // Сторож TUN-потока. Настоящее зависание — нет ни heartbeat, ни новых
+    // пакетов. Тогда сначала пытаемся выключить режим штатно (STOP по каналу,
+    // без UAC) и отменяем блокирующее чтение/запись. Аварийный --restore с UAC
+    // — только если поток на это не отреагировал.
     void checkTunWatchdog() {
         TunRunView run = tunRunView();
         const bool active = run.on || run.starting || run.stopping;
         if (!active) {
-            tunWatchActive_ = false;
-            tunEmergencyStarted_ = false;
-            tunWatchCbLogged_ = false;
+            resetTunWatch();
             return;
         }
-        const TunDiagView diag = tunDiagView();
-        if (diag.beatMs == 0) return;
         const uint64_t now = GetTickCount64();
+        const TunDiagView diag = tunDiagView();
+        // Окно могло не просыпаться: ПК уходил в сон или UI был занят долгим
+        // вызовом. Тогда возраст heartbeat ничего не говорит о потоке —
+        // пересчитываем базу наблюдения, иначе исправный туннель гасится сразу
+        // после возвращения окна. Начатый отсчёт остановки тоже начинаем
+        // заново: старые замеры к текущему моменту не относятся.
+        const uint64_t prevTick = tunWatchTickMs_;
+        tunWatchTickMs_ = now;
+        if (prevTick != 0 && now - prevTick > kTunTickGapMs) {
+            tunWatchBeatMs_ = diag.beatMs;
+            tunWatchBeatSeenMs_ = now;
+            tunWatchPkts_ = run.pktIn + run.pktOut;
+            tunWatchPktMs_ = now;
+            if (tunWatchActive_) tunWatchSince_ = std::chrono::steady_clock::now();
+            logm(QString("Туннель: окно не просыпалось %1 с — проверяю поток заново.")
+                     .arg((now - prevTick) / 1000));
+            return;
+        }
+        // Поток ещё не отметился после запуска: судить не о чем.
+        if (diag.beatMs == 0) return;
         // Колбэк дольше 5 с: пишем аварийный лог один раз, с именем колбэка.
         const int cb = diag.cbId;
         if (!tunWatchCbLogged_ && cb >= 0) {
@@ -1127,36 +1176,81 @@ public:
                          .arg((now - cbStart) / 1000.0, 0, 'f', 1));
             }
         }
-        const uint64_t age = now - diag.beatMs;
+        // Свежий трафик: счётчики пакетов из состояния потока выросли недавно.
+        const uint64_t pktSum = run.pktIn + run.pktOut;
+        if (pktSum != tunWatchPkts_) {
+            tunWatchPkts_ = pktSum;
+            tunWatchPktMs_ = now;
+        }
+        const bool trafficFresh =
+            tunWatchPktMs_ != 0 && now - tunWatchPktMs_ < kTunTrafficFreshMs;
+        // Heartbeat растёт, пока поток крутит цикл, — это главный признак
+        // жизни. Его возраст считаем от последнего изменения.
+        if (diag.beatMs != tunWatchBeatMs_) {
+            tunWatchBeatMs_ = diag.beatMs;
+            tunWatchBeatSeenMs_ = now;
+        }
+        if (tunWatchBeatSeenMs_ == 0) tunWatchBeatSeenMs_ = now;
+        // Пока режим включается или выключается, поток занят вызовами службы —
+        // heartbeat законно молчит, порог для этих состояний свой.
+        const uint64_t stallLimit = run.starting ? kTunStartStallMs
+                                   : run.stopping ? kTunStopStallMs
+                                                  : kTunStallMs;
+        const uint64_t beatAgeMs = now - tunWatchBeatSeenMs_;
         if (!tunWatchActive_) {
-            if (age < 60000) return;  // временно для отладки
+            // Простой без трафика — не зависание: heartbeat растёт, а пакетов
+            // в покое и не должно быть. Ждём застоя дольше порога и отсутствия
+            // свежего трафика.
+            if (beatAgeMs < stallLimit || trafficFresh) return;
+            // Потока уже нет: он завершился сам, состояние режима обновится в
+            // onFinished. Это не зависание — UAC поднимать не за что.
+            if (!diag.threadRunning) {
+                resetTunWatch();
+                return;
+            }
             tunWatchActive_ = true;
             tunWatchSince_ = std::chrono::steady_clock::now();
-            logm(QString("Туннель: нет движения данных %1 с — выключаю туннель и "
-                         "возвращаю обычные настройки сети.")
-                     .arg(age / 1000));
+            logm(QString("Туннель: поток не подаёт признаков жизни %1 с "
+                         "(heartbeat не растёт, новых пакетов нет: принято %2, "
+                         "отправлено %3) — выключаю туннель и возвращаю "
+                         "обычные настройки сети.")
+                     .arg(beatAgeMs / 1000)
+                     .arg(run.pktIn)
+                     .arg(run.pktOut));
             tunCancelThreadIo();
             tunStopAsync();
             return;
         }
         // STOP уже запрошен. Ждём подтверждения (поток завершился и состояние
-        // режима сброшено) не дольше 10 с.
-        bool threadDone = !diag.threadRunning;
-        if (threadDone && !tunRunView().on && !tunRunView().stopping) {
+        // режима сброшено).
+        if (!diag.threadRunning && !tunRunView().on && !tunRunView().stopping) {
             logm("Туннель: штатное выключение подтвердилось, аварийное восстановление не нужно.");
-            tunWatchActive_ = false;
+            resetTunWatch();
             return;
         }
-        if (!tunEmergencyStarted_ &&
-            std::chrono::steady_clock::now() - tunWatchSince_ >= std::chrono::seconds(10)) {
-            tunEmergencyStarted_ = true;
-            tunSetForcedError(true);
-            logm("Туннель: за 10 секунд выключить штатно не удалось — аварийно возвращаю настройки сети.");
-            tunEmergencyRestore();
-            // Сеть вернули принудительно: обновляем карточку и список серверов,
-            // чтобы интерфейс не остался с устаревшими статусами/пингами.
-            uiAfterTunOff();
+        if (tunEmergencyStarted_) return;
+        const auto waited = std::chrono::steady_clock::now() - tunWatchSince_;
+        if (waited < std::chrono::seconds(10)) return;
+        // Аварийный --restore с UAC — только для настоящего зависания: поток
+        // не подаёт признаков жизни и на STOP не отреагировал. Живой, но
+        // медленный поток не трогаем: он ещё закроется штатно, а сеть вернёт
+        // служба своим сторожем. Так UAC не поднимается зря.
+        const bool alive = beatAgeMs < kTunStallMs || trafficFresh;
+        if (alive) {
+            if (!tunEmergencySlowLogged_ && waited >= kTunStopWait) {
+                tunEmergencySlowLogged_ = true;
+                logm("Туннель: остановка идёт долго, но поток ещё работает — "
+                     "жду штатного выключения.");
+            }
+            return;
         }
+        tunEmergencyStarted_ = true;
+        tunSetForcedError(true);
+        logm("Туннель: поток завис и не реагирует на остановку — возвращаю настройки сети аварийно.");
+        tunEmergencyRestore();
+        // Сеть вернули принудительно: обновляем карточку и список серверов,
+        // чтобы интерфейс не остался с устаревшими статусами/пингами.
+        uiAfterTunOff();
     }
 
     void refreshTunUi(bool force) {
@@ -3320,11 +3414,19 @@ public:
     QCheckBox* tunToggle = nullptr;
     QPushButton* tunInstallBtn = nullptr;
     QPushButton* tunRestoreBtn = nullptr;
-    // Сторож TUN-потока (см. checkTunWatchdog).
+    // Сторож TUN-потока (см. checkTunWatchdog). Возраст heartbeat считается от
+    // последнего его изменения; счётчики пакетов — второй, независимый признак
+    // жизни: реальный трафик подтверждает, что туннель работает.
     bool tunWatchActive_ = false;
     bool tunWatchCbLogged_ = false;
     bool tunEmergencyStarted_ = false;
+    bool tunEmergencySlowLogged_ = false;
     std::chrono::steady_clock::time_point tunWatchSince_{};
+    uint64_t tunWatchTickMs_ = 0;      // GetTickCount64 прошлого вызова сторожа
+    uint64_t tunWatchBeatMs_ = 0;      // прошлое значение heartbeat
+    uint64_t tunWatchBeatSeenMs_ = 0;  // когда heartbeat менялся в последний раз
+    uint64_t tunWatchPkts_ = 0;        // прошлая сумма pktIn + pktOut
+    uint64_t tunWatchPktMs_ = 0;       // когда счётчики пакетов менялись
     QSystemTrayIcon* tray = nullptr;
     QAction* actPower = nullptr;
     QVBoxLayout* chainLay = nullptr;

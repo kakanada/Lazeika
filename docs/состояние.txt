@@ -18,14 +18,16 @@
   Сервер           0.5.11        cpp/src/update.cpp, kServerVersion
                                   (на узлах 1 и 2 пока 0.5.10)
   server-kit       0.5.11        server-kit/VERSION
-  ПК-клиент        01.42         cpp/src/app_build.txt (счётчик сборки,
-                                  каждый билд +1: 142 -> 01.42)
+  ПК-клиент        01.43         cpp/src/app_build.txt (счётчик сборки,
+                                  каждый билд +1: 143 -> 01.43; сам файл в
+                                  git не хранится — он в .gitignore)
   Android-клиент   0.6 / код 5   android/app/build.gradle.kts
   Android-админка  0.7 / код 7   android-admin/app/build.gradle.kts
 
 Версия сервера видна в админке на вкладке «Узел» и в /api/v1/version;
-версия клиента — в окне и в локальной странице приложения; версии Android —
-на экранах «Обновление» и в справке (BuildConfig.VERSION_NAME/VERSION_CODE).
+версия ПК-клиента — в окне приложения (строка «Версия …», из
+build-win/app_version.h); версии Android — на экранах «Обновление» и в
+справке (BuildConfig.VERSION_NAME/VERSION_CODE).
 
 Что заморожено
 --------------
@@ -455,6 +457,8 @@ docs/НАСТРОЙКА.md и docs/DECISIONS.md описывают ранний 
   Номер 01.42 — это счётчик сборок, а не номер выпуска: какие правки легли в
   01.07…01.41, по коду не восстановить. Протокол MPX1 и формат
   config.json/settings.json не менялись.
+  После правок TUN 01.12.2026 клиент пересобран, счётчик стал 143
+  (build-win/app_version.h — APP_VERSION "01.43", штамп 01.12.2026 13:02).
 - Маскировка и транспорт (cpp/src/client_chains.cpp, h2client.cpp):
   единый браузерный TLS-профиль на все соединения — TLS 1.3 и 1.2, шифры в
   браузерном порядке, SNI всегда домен (даже если TCP идёт на IP из строки

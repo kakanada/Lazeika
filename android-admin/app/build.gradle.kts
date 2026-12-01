@@ -10,12 +10,25 @@ android {
         applicationId = "ru.lazeyka.admin"
         minSdk = 29
         targetSdk = 33
-        versionCode = 2
-        versionName = "0.2"
+        versionCode = 7
+        versionName = "0.7"
+    }
+    // Отдельной release-подписи у проекта нет. Выпускаем release-вариант
+    // (debuggable=false) тем же отладочным ключом, которым уже установлено
+    // приложение: так обновление ставится поверх без удаления и без потери
+    // данных, а Android и Play Protect не считают сборку отладочной.
+    signingConfigs {
+        create("releaseDebugKey") {
+            storeFile = File(System.getProperty("user.home"), ".android/debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
     }
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("releaseDebugKey")
         }
     }
     buildFeatures { buildConfig = true; viewBinding = true }

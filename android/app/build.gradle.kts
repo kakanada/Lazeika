@@ -1,4 +1,4 @@
-﻿plugins {
+plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
@@ -10,8 +10,8 @@ android {
         applicationId = "ru.lazeyka.app"
         minSdk = 29
         targetSdk = 33
-        versionCode = 4
-        versionName = "0.5"
+        versionCode = 5
+        versionName = "0.6"
     }
     buildTypes {
         release {

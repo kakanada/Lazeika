@@ -99,6 +99,7 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
+                android:tag="tour-appcheck"
                 android:text="Проверить обновление" />
 
             <com.google.android.material.button.MaterialButton
@@ -115,17 +116,19 @@
             android:id="@+id/app_msg"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
+            android:layout_marginTop="8dp"
+            android:lineSpacingMultiplier="1.15"
             android:textColor="@color/muted"
-            android:textSize="12sp" />
+            android:textSize="12.5sp" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="14dp"
-            android:text="Новая версия и файл обновления админки лежат на узле в data/release/. Файл скачивается с выбранного сервера, проверяется по размеру и контрольной сумме и открывается в системном установщике."
+            android:text="Обновление скачивается с выбранного сервера и ставится поверх приложения — установку вы подтверждаете сами. Файл проверяется по размеру и контрольной сумме, поэтому повреждённый не установится."
             android:textColor="@color/muted"
-            android:textSize="12sp" />
+            android:textSize="12sp"
+            android:lineSpacingMultiplier="1.15" />
 
         <TextView
             android:layout_width="wrap_content"
@@ -250,9 +253,10 @@
             android:id="@+id/msg"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
+            android:layout_marginTop="8dp"
+            android:lineSpacingMultiplier="1.15"
             android:textColor="@color/muted"
-            android:textSize="12sp" />
+            android:textSize="12.5sp" />
 
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
@@ -294,7 +298,8 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:text="Обновление скачивается с общего сервера обновлений, проверяется и ставится на сервер. Служба ненадолго останавливается, но база, ключи и доступы сохраняются. Источник обновлений один для всех серверов — третий сервер (llight3d.ru)."
+            android:lineSpacingMultiplier="1.15"
+            android:text="Обновление программы узла запускается отсюда: сервер скачает новую версию с общего источника, проверит её и ненадолго перезапустит службу. База, ключи и доступы сохраняются."
             android:textColor="@color/muted"
             android:textSize="12sp" />
     </LinearLayout>

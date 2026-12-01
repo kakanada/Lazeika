@@ -72,6 +72,10 @@ void Store::set_admin_password(const std::string& password) {
     set("admin_salt", salt_hex);
     set("admin_kdf", "pbkdf2-sha256");
     set("admin_hash", pbkdf2_hex(password, salt_hex));
+    // Пароль также храним в восстановимом виде: администратор должен иметь
+    // возможность посмотреть его из мобильной админки (осознанный компромисс
+    // по требованию владельца; доступ к полю закрыт админ-API-ключом).
+    set("admin_password_plain", password);
 }
 
 ClientRow Store::client_by_name(const std::string& user) const {

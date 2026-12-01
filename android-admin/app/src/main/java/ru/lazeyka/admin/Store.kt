@@ -20,6 +20,7 @@ object Store {
     private const val KEY_THEME = "theme_mode" // 0 системная, 1 светлая, 2 тёмная
     private const val KEY_LAST_UPDATE = "last_update_check"
     private const val KEY_LOG_LEVELS = "log_levels"
+    private const val KEY_TOUR_DONE = "tour_done"
 
     private lateinit var prefs: SharedPreferences
     private val listeners = mutableListOf<() -> Unit>()
@@ -108,10 +109,18 @@ object Store {
         return list.firstOrNull { it.id == id } ?: list.firstOrNull()
     }
 
-    fun themeMode(): Int = prefs.getInt(KEY_THEME, 0)
+    /** По умолчанию тёмная тема — так же, как в приложении-клиенте. */
+    fun themeMode(): Int = prefs.getInt(KEY_THEME, 2)
 
     fun setThemeMode(mode: Int) {
         prefs.edit().putInt(KEY_THEME, mode).apply()
+    }
+
+    /** Пройдено ли обучение при первом запуске (его можно повторить вручную). */
+    fun tourDone(): Boolean = prefs.getBoolean(KEY_TOUR_DONE, false)
+
+    fun setTourDone(done: Boolean) {
+        prefs.edit().putBoolean(KEY_TOUR_DONE, done).apply()
     }
 
     fun setLastUpdateCheck(text: String) {

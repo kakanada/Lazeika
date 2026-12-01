@@ -27,6 +27,12 @@ class WebAccessFragment : BaseFragment(R.layout.fragment_webaccess) {
 
     override fun onReady(view: View) {
         b = FragmentWebaccessBinding.bind(view)
+        // По просьбе пользователя на экране только нужное: адрес панели,
+        // логин и пароль. QR, смену пароля и показ API-ключа убираем.
+        listOf(
+            R.id.password_status, R.id.password_set, R.id.qr_address,
+            R.id.qr_login, R.id.api_key, R.id.api_show, R.id.api_copy,
+        ).forEach { id -> view.findViewById<View>(id)?.visibility = View.GONE }
         b.switchServer.setOnClickListener { pickServer { refresh() } }
         b.webCheck.setOnClickListener { refresh() }
         b.webShow.setOnClickListener { toggleSecret() }

@@ -22,7 +22,9 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -136,6 +138,249 @@ uint16_t readBe16(const uint8_t* p)
     return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
 }
 
+void writeBe16(uint8_t* p, uint16_t v)
+{
+    p[0] = static_cast<uint8_t>(v >> 8);
+    p[1] = static_cast<uint8_t>(v & 0xFF);
+}
+
+// --------------------------------------------------------------------------
+// DNS: разбор запроса/ответа и сборка короткого ответа
+//
+// Стек перехватывает DNS на уровне ответа (подробности — в tun_stack.hpp):
+//   * AAAA (IPv6) — сразу NOERROR/0 записей, без похода в цепочку: иначе
+//     Windows получает IPv6-адрес, пытается открыть IPv6-соединение, а этот
+//     стек IPv6 не обслуживает — приложение висит до таймаута;
+//   * A — как раньше, через цепочку; ответ проверяется по ID/QR/вопросу, а
+//     «заглушки блокировки» (8.47.69.0/24, 8.6.112.0/24) превращаются в
+//     быстрый SERVFAIL, чтобы приложение не ждало TLS на чужом адресе.
+// --------------------------------------------------------------------------
+constexpr size_t kDnsHeaderLen = 12;
+constexpr uint16_t kDnsTypeA = 1;
+constexpr uint16_t kDnsTypeAaaa = 28;
+constexpr uint16_t kDnsTypeOpt = 41;
+constexpr uint16_t kDnsClassIn = 1;
+constexpr uint16_t kDnsRcodeNoError = 0;
+constexpr uint16_t kDnsRcodeServFail = 2;
+constexpr uint16_t kDnsFlagQr = 0x8000;
+constexpr uint16_t kDnsFlagRa = 0x0080;
+constexpr uint16_t kDnsMaskOpcode = 0x7800;  // opcode (4 бита)
+constexpr uint16_t kDnsMaskRd = 0x0100;
+constexpr uint16_t kDnsMaskRcode = 0x000F;
+
+struct DnsHead {
+    uint16_t id = 0;
+    uint16_t flags = 0;
+    uint16_t qd = 0;
+    uint16_t an = 0;
+    uint16_t ns = 0;
+    uint16_t ar = 0;
+};
+
+bool dnsReadHead(const uint8_t* m, size_t n, DnsHead* h)
+{
+    if (m == nullptr || n < kDnsHeaderLen) return false;
+    h->id = readBe16(m);
+    h->flags = readBe16(m + 2);
+    h->qd = readBe16(m + 4);
+    h->an = readBe16(m + 6);
+    h->ns = readBe16(m + 8);
+    h->ar = readBe16(m + 10);
+    return true;
+}
+
+// Пропустить DNS-имя. used_ptr=true — имя содержит указатель сжатия: такое
+// имя нельзя копировать в другой пакет (указатель останется в старом).
+bool dnsSkipName(const uint8_t* m, size_t n, size_t off, size_t* next,
+                 bool* used_ptr = nullptr)
+{
+    if (used_ptr) *used_ptr = false;
+    size_t pos = off;
+    for (int guard = 0; guard < 128; ++guard) {
+        if (pos >= n) return false;
+        const uint8_t b = m[pos];
+        if (b == 0) {
+            *next = pos + 1;
+            return true;
+        }
+        if ((b & 0xC0) == 0xC0) {
+            if (pos + 1 >= n) return false;
+            if (used_ptr) *used_ptr = true;
+            *next = pos + 2;  // указатель сжатия — конец имени
+            return true;
+        }
+        if ((b & 0xC0) != 0) return false;  // зарезервированные биты
+        if (pos + 1 + static_cast<size_t>(b) > n) return false;
+        pos += 1 + static_cast<size_t>(b);
+    }
+    return false;
+}
+
+// Пропустить RR (ответ/полномочия/дополнительные).
+bool dnsSkipRecord(const uint8_t* m, size_t n, size_t* off,
+                   uint16_t* type = nullptr, uint16_t* rclass = nullptr,
+                   uint16_t* rdlen = nullptr, size_t* rdata = nullptr)
+{
+    size_t after_name = 0;
+    if (!dnsSkipName(m, n, *off, &after_name)) return false;
+    if (after_name + 10 > n) return false;
+    const uint16_t t = readBe16(m + after_name);
+    const uint16_t c = readBe16(m + after_name + 2);
+    const uint16_t rl = readBe16(m + after_name + 8);
+    if (after_name + 10 + static_cast<size_t>(rl) > n) return false;
+    if (type) *type = t;
+    if (rclass) *rclass = c;
+    if (rdlen) *rdlen = rl;
+    if (rdata) *rdata = after_name + 10;
+    *off = after_name + 10 + static_cast<size_t>(rl);
+    return true;
+}
+
+// Первый вопрос сообщения (QDCOUNT >= 1); qend — смещение сразу за вопросом.
+bool dnsReadQuestion(const uint8_t* m, size_t n, const DnsHead& h,
+                     uint16_t* qtype, uint16_t* qclass, size_t* qend,
+                     bool* name_ptr = nullptr)
+{
+    if (m == nullptr || h.qd < 1) return false;
+    size_t off = kDnsHeaderLen;
+    if (!dnsSkipName(m, n, off, &off, name_ptr)) return false;
+    if (off + 4 > n) return false;
+    if (qtype) *qtype = readBe16(m + off);
+    if (qclass) *qclass = readBe16(m + off + 2);
+    if (qend) *qend = off + 4;
+    return true;
+}
+
+// Был ли в запросе EDNS OPT. Нужен, чтобы ответ на EDNS-запрос выглядел
+// ответом EDNS-сервера и Windows не переспрашивала.
+bool dnsQueryHasOpt(const uint8_t* m, size_t n, const DnsHead& h)
+{
+    if (h.qd != 1) return false;
+    size_t off = 0;
+    if (!dnsReadQuestion(m, n, h, nullptr, nullptr, &off)) return false;
+    for (unsigned i = 0; i < static_cast<unsigned>(h.an) + h.ns; ++i) {
+        if (!dnsSkipRecord(m, n, &off)) return false;
+    }
+    for (unsigned i = 0; i < h.ar; ++i) {
+        uint16_t type = 0;
+        if (!dnsSkipRecord(m, n, &off, &type)) return false;
+        if (type == kDnsTypeOpt) return true;
+    }
+    return false;
+}
+
+// Собрать короткий ответ: ID, opcode и RD — из запроса, QR=1, RA=1, ответ
+// без записей; вопрос копируется, OPT (если был) — минимальный.
+// 0 — запрос не годится для копирования (битый, сжатое имя, не один вопрос).
+size_t dnsBuildReply(const uint8_t* q, size_t qlen, uint16_t rcode,
+                     uint8_t* out, size_t cap)
+{
+    DnsHead h;
+    uint16_t qtype = 0;
+    uint16_t qclass = 0;
+    size_t qend = 0;
+    bool name_ptr = false;
+    if (!dnsReadHead(q, qlen, &h) || h.qd != 1) return 0;
+    if (!dnsReadQuestion(q, qlen, h, &qtype, &qclass, &qend, &name_ptr) ||
+        name_ptr) {
+        return 0;
+    }
+    const bool opt = dnsQueryHasOpt(q, qlen, h);
+    const size_t need = qend + (opt ? 11 : 0);
+    if (out == nullptr || need > cap || q == out) return 0;
+    std::memcpy(out, q, qend);  // ID и вопрос — как в запросе
+    // Флаги: QR=1, opcode и RD — из запроса, RA=1, RCODE — заданный.
+    const uint16_t flags = static_cast<uint16_t>(
+        kDnsFlagQr | (readBe16(q + 2) & (kDnsMaskOpcode | kDnsMaskRd)) |
+        kDnsFlagRa | (rcode & kDnsMaskRcode));
+    writeBe16(out + 2, flags);
+    writeBe16(out + 4, 1);  // QDCOUNT
+    writeBe16(out + 6, 0);  // ANCOUNT
+    writeBe16(out + 8, 0);  // NSCOUNT
+    writeBe16(out + 10, opt ? 1 : 0);
+    if (opt) {
+        // OPT: корневое имя, type=41, class=4096 (наш UDP-размер), TTL 0.
+        uint8_t* p = out + qend;
+        p[0] = 0;
+        writeBe16(p + 1, kDnsTypeOpt);
+        writeBe16(p + 3, 4096);
+        writeBe16(p + 5, 0);
+        writeBe16(p + 7, 0);
+        writeBe16(p + 9, 0);
+    }
+    return need;
+}
+
+// Ответы, которые провайдер/DPI подставляет вместо настоящих («заглушка
+// блокировки»). Сравнение по /24: в наблюдениях адрес менялся в последнем
+// байте.
+bool dnsIpLooksBlocked(const uint8_t ip[4])
+{
+    static const uint8_t kBlocked[][3] = {
+        {8, 47, 69},   // 8.47.69.0/24
+        {8, 6, 112},   // 8.6.112.0/24
+    };
+    for (const auto& b : kBlocked) {
+        if (ip[0] == b[0] && ip[1] == b[1] && ip[2] == b[2]) return true;
+    }
+    return false;
+}
+
+enum class DnsAnswerState {
+    kBad,      // не ответ на этот запрос (ID/QR/вопрос) — отдавать нельзя
+    kOk,       // ответ годный
+    kPoisoned, // ответ годный по форме, но содержит заглушку блокировки
+};
+
+DnsAnswerState dnsValidateAnswer(const uint8_t* q, size_t qlen,
+                                 const uint8_t* a, size_t alen)
+{
+    DnsHead qh;
+    DnsHead ah;
+    if (!dnsReadHead(q, qlen, &qh) || !dnsReadHead(a, alen, &ah)) {
+        return DnsAnswerState::kBad;
+    }
+    if (qh.id != ah.id) return DnsAnswerState::kBad;
+    if ((ah.flags & kDnsFlagQr) == 0) return DnsAnswerState::kBad;  // не ответ
+    if ((ah.flags & kDnsMaskOpcode) != (qh.flags & kDnsMaskOpcode)) {
+        return DnsAnswerState::kBad;
+    }
+    if (ah.qd != 1) return DnsAnswerState::kBad;
+    uint16_t qtype = 0;
+    uint16_t qclass = 0;
+    uint16_t atype = 0;
+    uint16_t aclass = 0;
+    if (!dnsReadQuestion(q, qlen, qh, &qtype, &qclass, nullptr) ||
+        !dnsReadQuestion(a, alen, ah, &atype, &aclass, nullptr)) {
+        return DnsAnswerState::kBad;
+    }
+    if (qtype != atype || qclass != aclass) return DnsAnswerState::kBad;
+    // Дальше смотрим A-записи только у успешного ответа на A-запрос:
+    // NXDOMAIN и ответы других типов отдаём как есть.
+    if ((ah.flags & kDnsMaskRcode) != kDnsRcodeNoError) {
+        return DnsAnswerState::kOk;
+    }
+    if (qtype != kDnsTypeA) return DnsAnswerState::kOk;
+
+    size_t off = kDnsHeaderLen;
+    if (!dnsSkipName(a, alen, off, &off)) return DnsAnswerState::kOk;
+    off += 4;  // QTYPE + QCLASS
+    for (uint16_t i = 0; i < ah.an; ++i) {
+        uint16_t type = 0;
+        uint16_t rclass = 0;
+        uint16_t rdlen = 0;
+        size_t rdata = 0;
+        if (!dnsSkipRecord(a, alen, &off, &type, &rclass, &rdlen, &rdata)) {
+            break;  // хвост не разобрали — форма уже проверена, отдаём
+        }
+        if (type == kDnsTypeA && rclass == kDnsClassIn && rdlen == 4 &&
+            dnsIpLooksBlocked(a + rdata)) {
+            return DnsAnswerState::kPoisoned;
+        }
+    }
+    return DnsAnswerState::kOk;
+}
+
 std::string ip4ToString(const ip4_addr_t& addr)
 {
     char buf[16];
@@ -221,6 +466,17 @@ struct Stack::Impl {
         uint32_t last_ms = 0;
         bool app_fin = false;          // приложение прислало FIN
         bool chain_eof = false;        // цепочка закрылась (tcpRead < 0)
+        // Счётчики для трассы LZ_TUN_TRACE=1 (в обычной работе только растут).
+        uint64_t app_bytes = 0;        // приложение → цепочка
+        uint64_t chain_bytes = 0;      // цепочка → приложение
+        uint32_t app_segs = 0;         // сегментов данных от приложения
+        uint32_t chain_reads = 0;      // вызовов tcpRead, вернувших данные
+        uint32_t sndbuf_zero = 0;      // раз, когда у lwIP не было места в sndbuf
+        uint32_t write_chunks = 0;     // удачных tcp_write кусков
+        uint32_t err_mem = 0;          // ERR_MEM от tcp_write
+        uint32_t chain_writes = 0;     // передач данных в цепочку
+        uint32_t chain_bp = 0;         // отказов tcpWrite (backpressure)
+        uint64_t created_ms = 0;
     };
 
     struct UdpConn {
@@ -258,6 +514,18 @@ struct Stack::Impl {
 
     std::vector<uint8_t> scratch;     // датаграммы UDP, 64 КиБ
     std::vector<uint8_t> dns_answer;  // ответ DNS, 64 КиБ
+
+    // ---- трасса LZ_TUN_TRACE=1 -------------------------------------------
+    bool trace_on = false;
+    uint32_t trace_tcp_in = 0;   // сколько TCP-пакетов уже попало в трассу
+    uint32_t trace_tcp_out = 0;
+    uint32_t trace_udp_in = 0;
+    uint32_t trace_dropped = 0;
+    uint32_t trace_state_ms = 0;  // время последней сводки состояний TCP
+    void tracef(const char* fmt, ...);
+    // Строка о TCP-пакете (dir="in"/"out"): адреса/порты, флаги, seq/ack,
+    // окно, длина полезной нагрузки. Не-TCP пакеты не печатает.
+    void tracePacket(const char* dir, const uint8_t* packet, int len);
 
     // ---- запуск/остановка ------------------------------------------------
     bool start(StackCallbacks* callbacks, int mtu_value,
@@ -329,6 +597,16 @@ struct Stack::Impl {
     void handleDnsUdp(const ip4_addr_t& dst_addr, uint16_t dst_port,
                       const ip4_addr_t& src_addr, uint16_t src_port,
                       const uint8_t* query, size_t len);
+    // Локальный перехват DNS: AAAA → пустой NOERROR без цепочки. true —
+    // ответ собран в dns_answer (длина в *out_len); false — запрос надо
+    // резолвить через resolveDns().
+    bool dnsMakeLocalReply(const uint8_t* query, size_t len, size_t* out_len);
+    // Проверка ответа цепочки (ID/QR/вопрос/подмена A). false — ответ
+    // отдавать нельзя; счётчики dns_bad_answer/dns_poisoned ведутся здесь.
+    bool dnsCheckChainReply(const uint8_t* query, size_t len, int answer_len);
+    // Быстрый SERVFAIL в dns_answer. 0 — запрос настолько битый, что даже
+    // заголовок скопировать нельзя (молчим, как и раньше).
+    size_t dnsMakeFailureReply(const uint8_t* query, size_t len);
     void handleTtlExceeded(const uint8_t* packet, size_t len, uint8_t proto);
 
     // ---- netif -----------------------------------------------------------
@@ -376,6 +654,68 @@ bool ensureLwip()
 }  // namespace
 
 // --------------------------------------------------------------------------
+// Трасса LZ_TUN_TRACE=1
+// --------------------------------------------------------------------------
+void Stack::Impl::tracef(const char* fmt, ...)
+{
+    if (!trace_on || cb == nullptr) {
+        return;
+    }
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    cb->trace(buf);
+}
+
+void Stack::Impl::tracePacket(const char* dir, const uint8_t* packet, int len)
+{
+    if (!trace_on || cb == nullptr || packet == nullptr || len < 20) return;
+    if ((packet[0] >> 4) != 4 || packet[9] != kProtoTcp) return;
+    const size_t ihl = static_cast<size_t>(packet[0] & 0x0F) * 4;
+    if (ihl < 20 || len < static_cast<int>(ihl + 20)) return;
+    const uint16_t total_len = readBe16(packet + 2);
+    const uint16_t sport = readBe16(packet + ihl);
+    const uint16_t dport = readBe16(packet + ihl + 2);
+    const uint32_t seq = (static_cast<uint32_t>(packet[ihl + 4]) << 24) |
+                         (static_cast<uint32_t>(packet[ihl + 5]) << 16) |
+                         (static_cast<uint32_t>(packet[ihl + 6]) << 8) |
+                         static_cast<uint32_t>(packet[ihl + 7]);
+    const uint32_t ack = (static_cast<uint32_t>(packet[ihl + 8]) << 24) |
+                         (static_cast<uint32_t>(packet[ihl + 9]) << 16) |
+                         (static_cast<uint32_t>(packet[ihl + 10]) << 8) |
+                         static_cast<uint32_t>(packet[ihl + 11]);
+    const uint8_t flags = packet[ihl + 13];
+    const uint16_t wnd = readBe16(packet + ihl + 14);
+    const size_t doff = static_cast<size_t>(packet[ihl + 12] >> 4) * 4;
+    const size_t dlen =
+        (total_len >= ihl + doff && total_len <= static_cast<uint16_t>(len))
+            ? static_cast<size_t>(total_len) - ihl - doff
+            : 0;
+    char fl[9];
+    std::snprintf(fl, sizeof(fl), "%s%s%s%s",
+                  (flags & 0x02) ? "S" : "", (flags & 0x10) ? "A" : "",
+                  (flags & 0x01) ? "F" : "", (flags & 0x04) ? "R" : "");
+    // Не спамим: первые 240 пакетов каждого направления — целиком, дальше
+    // только управляющие (SYN/FIN/RST), по ним видно ретрансмиты/закрытие.
+    uint32_t& counter = (dir[0] == 'i') ? trace_tcp_in : trace_tcp_out;
+    const bool control = (flags & 0x07) != 0;
+    if (++counter > 240 && !control) return;
+    char src[16];
+    char dst[16];
+    std::snprintf(src, sizeof(src), "%u.%u.%u.%u", packet[12], packet[13],
+                  packet[14], packet[15]);
+    std::snprintf(dst, sizeof(dst), "%u.%u.%u.%u", packet[16], packet[17],
+                  packet[18], packet[19]);
+    tracef("tcp %s %s:%u>%s:%u flags=%s seq=%u ack=%u wnd=%u len=%u",
+           dir, src, static_cast<unsigned>(sport), dst,
+           static_cast<unsigned>(dport), fl, static_cast<unsigned>(seq),
+           static_cast<unsigned>(ack), static_cast<unsigned>(wnd),
+           static_cast<unsigned>(dlen));
+}
+
+// --------------------------------------------------------------------------
 // Жизненный цикл
 // --------------------------------------------------------------------------
 bool Stack::Impl::start(StackCallbacks* callbacks, int mtu_value,
@@ -394,6 +734,7 @@ bool Stack::Impl::start(StackCallbacks* callbacks, int mtu_value,
     cb = callbacks;
     cfg = config;
     mtu = mtu_value;
+    trace_on = std::getenv("LZ_TUN_TRACE") != nullptr;
 
     ensureLwip();
 
@@ -442,6 +783,9 @@ bool Stack::Impl::start(StackCallbacks* callbacks, int mtu_value,
     udp_any_dest_recv_arg = this;
 
     up = true;
+    tracef("stack init mtu=%d (TCP_MSS=%d TCP_WND=%d TCP_SND_BUF=%d "
+           "IP_FRAG=%d)",
+           mtu, TCP_MSS, TCP_WND, TCP_SND_BUF, IP_FRAG);
     return true;
 }
 
@@ -525,6 +869,11 @@ void Stack::Impl::enqueuePbuf(struct pbuf* p)
     }
     if (outq.size() >= kMaxOutQueuePackets ||
         outq_bytes + p->tot_len > kMaxOutQueueBytes) {
+        if (trace_on && ++trace_dropped <= 60) {
+            tracef("drop out: очередь TUN переполнена (пакетов %u, %u байт)",
+                   static_cast<unsigned>(outq.size()),
+                   static_cast<unsigned>(outq_bytes));
+        }
         ++stats.dropped_out;
         return;
     }
@@ -536,6 +885,9 @@ void Stack::Impl::enqueuePbuf(struct pbuf* p)
         return;
     }
     outq_bytes += packet.size();
+    if (trace_on) {
+        tracePacket("out", packet.data(), static_cast<int>(packet.size()));
+    }
     cv.notify_one();
 }
 
@@ -587,11 +939,19 @@ void Stack::Impl::inputLocked(const uint8_t* packet, int len, bool selftest)
     }
     const uint16_t total_len = readBe16(packet + 2);
     if (total_len < ihl || total_len > len) {
+        if (trace_on && ++trace_dropped <= 60) {
+            tracef("drop in: битый total_len %u (len %d)", total_len, len);
+        }
         ++stats.dropped_in;
         if (!selftest) ++stats.dropped_bad;
         return;
     }
+    if (trace_on) tracePacket("in", packet, total_len);
     if (!ipChecksumOk(packet, ihl)) {
+        if (trace_on && ++trace_dropped <= 60) {
+            tracef("drop in: неверная IP-контрольная сумма (протокол %u, %d б)",
+                   packet[9], total_len);
+        }
         ++stats.dropped_in;
         if (!selftest) ++stats.dropped_bad;
         return;
@@ -694,10 +1054,20 @@ err_t Stack::Impl::handleAccept(struct tcp_pcb* pcb, err_t err)
     }
     c->id = next_id++;
     c->owner = this;
-    c->last_ms = sys_now();
+    c->created_ms = sys_now();
+    c->last_ms = c->created_ms;
     c->pcb = pcb;
 
     const uint16_t target_port = pcb->local_port;
+    if (trace_on) {
+        tracef("accept id=%u target=%s:%u state=%d mss=%u rcv_wnd=%u "
+               "snd_wnd=%u",
+               c->id, ip4ToString(pcb->local_ip).c_str(),
+               static_cast<unsigned>(target_port), static_cast<int>(pcb->state),
+               static_cast<unsigned>(pcb->mss),
+               static_cast<unsigned>(pcb->rcv_wnd),
+               static_cast<unsigned>(pcb->snd_wnd));
+    }
     if (target_port == 53) {
         c->kind = Kind::kDns;
     } else {
@@ -706,12 +1076,19 @@ err_t Stack::Impl::handleAccept(struct tcp_pcb* pcb, err_t err)
         const std::string host = ip4ToString(pcb->local_ip);
         ++stats.cb_open_tcp;
         if (!cb->openTcp(host, target_port, chain) || chain == nullptr) {
+            if (trace_on) {
+                tracef("accept id=%u: openTcp не открыл поток — RST", c->id);
+            }
             delete c;
             tcp_abort(pcb);
             return ERR_ABRT;
         }
         ++stats.cb_open_tcp_ok;
         c->chain = chain;
+        if (trace_on) {
+            tracef("accept id=%u: цепочка открыта за %u мс", c->id,
+                   static_cast<unsigned>(sys_now() - c->created_ms));
+        }
     }
 
     tcp_arg(pcb, c);
@@ -745,6 +1122,11 @@ err_t Stack::Impl::handleRecv(TcpConn* c, struct tcp_pcb* pcb,
         // Приложение закрыло свою сторону (FIN). Half-close не поддерживаем:
         // дочитываем буфер цепочки, затем закрываем обе стороны.
         c->app_fin = true;
+        if (trace_on) {
+            tracef("recv id=%u FIN от приложения (to_chain=%u, chain_eof=%d)",
+                   c->id, static_cast<unsigned>(c->to_chain.size()),
+                   c->chain_eof ? 1 : 0);
+        }
         if (c->kind == Kind::kChain && c->chain != nullptr) {
             flushToChain(c);
             if (c->to_chain.empty()) {
@@ -782,9 +1164,22 @@ err_t Stack::Impl::handleRecv(TcpConn* c, struct tcp_pcb* pcb,
     // Данные приложения → цепочка. tcp_recved не спешим вызывать: окно
     // откроется только после того, как цепочка примет байты (backpressure).
     if (c->to_chain.size() + len > kMaxBufferedFromApp) {
+        if (trace_on) {
+            tracef("recv id=%u: буфер приложение→цепочка переполнен (%u+%u) — "
+                   "RST", c->id, static_cast<unsigned>(c->to_chain.size()),
+                   static_cast<unsigned>(len));
+        }
         pbuf_free(p);
         closeTcpFlow(c, true);
         return ERR_ABRT;
+    }
+    ++c->app_segs;
+    c->app_bytes += len;
+    if (trace_on && (c->app_segs <= 24 || c->app_segs % 16 == 0)) {
+        tracef("recv id=%u app→chain %u байт (сегм #%u, rcv_wnd=%u)",
+               c->id, static_cast<unsigned>(len),
+               static_cast<unsigned>(c->app_segs),
+               static_cast<unsigned>(pcb->rcv_wnd));
     }
     const size_t old = c->to_chain.data.size();
     c->to_chain.data.resize(old + len);
@@ -796,18 +1191,28 @@ err_t Stack::Impl::handleRecv(TcpConn* c, struct tcp_pcb* pcb,
         closeTcpFlow(c, true);
         return ERR_ABRT;
     }
+    if (trace_on && !c->to_chain.empty() && c->app_segs % 16 == 1) {
+        tracef("recv id=%u: цепочка не приняла всё, в буфере %u байт "
+               "(backpressure)", c->id,
+               static_cast<unsigned>(c->to_chain.size()));
+    }
     return ERR_OK;
 }
 
 err_t Stack::Impl::handleSent(TcpConn* c, struct tcp_pcb* pcb, u16_t len)
 {
     (void)pcb;
-    (void)len;
     if (c == nullptr || !up || c->pcb == nullptr) {
         return ERR_OK;
     }
     c->last_ms = sys_now();
     const uint32_t id = c->id;
+    if (trace_on) {
+        tracef("sent id=%u: приложение подтвердило %u байт (to_app=%u, "
+               "snd_wnd=%u)", c->id, static_cast<unsigned>(len),
+               static_cast<unsigned>(c->to_app.size()),
+               static_cast<unsigned>(c->pcb->snd_wnd));
+    }
 
     if (!flushToApp(c)) {
         return ERR_ABRT;
@@ -832,12 +1237,15 @@ err_t Stack::Impl::handleSent(TcpConn* c, struct tcp_pcb* pcb, u16_t len)
 
 void Stack::Impl::handleTcpErr(TcpConn* c, err_t err)
 {
-    (void)err;
+    // PCB уже освобождён lwIP: трогать его нельзя.
     if (c == nullptr) {
         return;
     }
-    // PCB уже освобождён lwIP: трогать его нельзя.
     c->pcb = nullptr;
+    if (trace_on) {
+        tracef("tcp_err id=%u: ошибка lwIP %d — закрываю поток", c->id,
+               static_cast<int>(err));
+    }
     closeTcpFlow(c, true);
 }
 
@@ -845,6 +1253,20 @@ void Stack::Impl::closeTcpFlow(TcpConn* c, bool abort)
 {
     if (c == nullptr) {
         return;
+    }
+    if (trace_on) {
+        tracef("close id=%u (%s): app→chain %llu б, chain→app %llu б, "
+               "сегм %u, sndbuf0 %u, err_mem %u, backpressure %u, "
+               "app_fin=%d chain_eof=%d, жил %u мс",
+               c->id, abort ? "RST" : "FIN",
+               static_cast<unsigned long long>(c->app_bytes),
+               static_cast<unsigned long long>(c->chain_bytes),
+               static_cast<unsigned>(c->app_segs),
+               static_cast<unsigned>(c->sndbuf_zero),
+               static_cast<unsigned>(c->err_mem),
+               static_cast<unsigned>(c->chain_bp), c->app_fin ? 1 : 0,
+               c->chain_eof ? 1 : 0,
+               static_cast<unsigned>(sys_now() - c->created_ms));
     }
     const auto it = tcp.find(c->id);
     if (it != tcp.end()) {
@@ -878,6 +1300,14 @@ bool Stack::Impl::flushToApp(TcpConn* c)
     while (!c->to_app.empty()) {
         const u16_t space = tcp_sndbuf(c->pcb);
         if (space == 0) {
+            ++c->sndbuf_zero;
+            if (trace_on && c->sndbuf_zero <= 8) {
+                tracef("flush id=%u: sndbuf=0 (to_app=%u, snd_wnd=%u, mss=%u) — "
+                       "ждём ACK", c->id,
+                       static_cast<unsigned>(c->to_app.size()),
+                       static_cast<unsigned>(c->pcb->snd_wnd),
+                       static_cast<unsigned>(c->pcb->mss));
+            }
             break;
         }
         size_t chunk = std::min<size_t>(c->to_app.size(), space);
@@ -886,12 +1316,33 @@ bool Stack::Impl::flushToApp(TcpConn* c)
             tcp_write(c->pcb, c->to_app.ptr(), static_cast<u16_t>(chunk),
                       TCP_WRITE_FLAG_COPY);
         if (err == ERR_OK) {
+            ++c->write_chunks;
             c->to_app.consume(chunk);
+            c->chain_bytes += chunk;
             c->last_ms = sys_now();
             wrote = true;
+            if (trace_on && (c->write_chunks <= 12 ||
+                             c->write_chunks % 32 == 0 || chunk > 1024)) {
+                tracef("flush id=%u: tcp_write %u байт (кусок #%u, "
+                       "to_app=%u, snd_wnd=%u)",
+                       c->id, static_cast<unsigned>(chunk),
+                       static_cast<unsigned>(c->write_chunks),
+                       static_cast<unsigned>(c->to_app.size()),
+                       static_cast<unsigned>(c->pcb->snd_wnd));
+            }
         } else if (err == ERR_MEM) {
+            ++c->err_mem;
+            if (trace_on && c->err_mem <= 8) {
+                tracef("flush id=%u: tcp_write ERR_MEM (chunk=%u, to_app=%u)",
+                       c->id, static_cast<unsigned>(chunk),
+                       static_cast<unsigned>(c->to_app.size()));
+            }
             break;
         } else {
+            if (trace_on) {
+                tracef("flush id=%u: tcp_write ошибка %d — RST", c->id,
+                       static_cast<int>(err));
+            }
             closeTcpFlow(c, true);
             return false;
         }
@@ -912,19 +1363,32 @@ void Stack::Impl::flushToChain(TcpConn* c)
         const size_t chunk = std::min<size_t>(c->to_chain.size(), 16384);
         if (!cb->tcpWrite(c->chain, c->to_chain.ptr(),
                           static_cast<int>(chunk))) {
+            ++c->chain_bp;
+            if (trace_on && c->chain_bp <= 8) {
+                tracef("chain id=%u: tcpWrite не принял %u байт (в буфере %u) "
+                       "— ждём", c->id, static_cast<unsigned>(chunk),
+                       static_cast<unsigned>(c->to_chain.size()));
+            }
             break;  // backpressure: окно приложению не откроем
         }
+        ++c->chain_writes;
         c->to_chain.consume(chunk);
         acked += static_cast<uint32_t>(chunk);
         c->last_ms = sys_now();
     }
-    if (acked > 0 && c->pcb != nullptr) {
-        uint32_t left = acked;
-        while (left > 0) {
-            const u16_t part = static_cast<u16_t>(
-                std::min<uint32_t>(left, 65535u));
-            tcp_recved(c->pcb, part);
-            left -= part;
+    if (acked > 0) {
+        if (trace_on && c->chain_writes <= 12) {
+            tracef("chain id=%u: в цепочку %u байт (передача #%u)",
+                   c->id, acked, static_cast<unsigned>(c->chain_writes));
+        }
+        if (c->pcb != nullptr) {
+            uint32_t left = acked;
+            while (left > 0) {
+                const u16_t part = static_cast<u16_t>(
+                    std::min<uint32_t>(left, 65535u));
+                tcp_recved(c->pcb, part);
+                left -= part;
+            }
         }
     }
 }
@@ -942,6 +1406,10 @@ bool Stack::Impl::pumpTcpRead(TcpConn* c)
         }
         if (n < 0) {
             // Цепочка закрылась: остаток данных дописываем и отправляем FIN.
+            if (trace_on) {
+                tracef("chain id=%u: EOF цепочки (to_app=%u)", c->id,
+                       static_cast<unsigned>(c->to_app.size()));
+            }
             TcpFlow* chain = c->chain;
             c->chain = nullptr;
             c->chain_eof = true;
@@ -949,6 +1417,14 @@ bool Stack::Impl::pumpTcpRead(TcpConn* c)
             return flushToApp(c);
         }
         const int got = std::min(n, cap);
+        ++c->chain_reads;
+        c->chain_bytes += static_cast<uint64_t>(got);
+        if (trace_on && (c->chain_reads <= 12 || c->chain_reads % 64 == 0 ||
+                         got > 1024)) {
+            tracef("chain id=%u: tcpRead %d байт (чтение #%u, to_app=%u)",
+                   c->id, got, static_cast<unsigned>(c->chain_reads),
+                   static_cast<unsigned>(c->to_app.size()));
+        }
         c->to_app.append(buf, static_cast<size_t>(got));
         c->last_ms = sys_now();
         if (!flushToApp(c)) {
@@ -957,6 +1433,11 @@ bool Stack::Impl::pumpTcpRead(TcpConn* c)
         if (tcp.count(id) == 0) {
             return false;
         }
+    }
+    if (trace_on && c->to_app.size() >= kMaxBufferedToApp) {
+        tracef("chain id=%u: буфер цепочка→приложение полон (%u) — "
+               "не читаем цепочку", c->id,
+               static_cast<unsigned>(c->to_app.size()));
     }
     return flushToApp(c);
 }
@@ -976,41 +1457,44 @@ bool Stack::Impl::processDnsTcp(TcpConn* c)
         }
         ++stats.dns_requests;
         const uint8_t* query = c->dns_rx.data() + 2;
-        ++stats.cb_dns;
-        int rc = cb->resolveDns(query, static_cast<int>(qlen),
-                                dns_answer.data(),
-                                static_cast<int>(dns_answer.size()));
-        if (rc < 0 || rc > static_cast<int>(dns_answer.size())) {
-            rc = 0;
-        }
-        if (rc > 0) ++stats.cb_dns_ok;
-
-        std::vector<uint8_t> response;
         size_t resp_len = 0;
-        if (rc > 0) {
-            resp_len = static_cast<size_t>(rc);
-            response.resize(resp_len);
-            std::memcpy(response.data(), dns_answer.data(), resp_len);
-        } else if (qlen >= 12) {
-            // SERVFAIL, чтобы приложение не ждало таймаут впустую.
-            resp_len = qlen;
-            response.assign(query, query + qlen);
-            response[2] = static_cast<uint8_t>(0x80 | (query[2] & 0x01));
-            response[3] = static_cast<uint8_t>((query[3] & 0xF0) | 0x02);
-            for (int i = 6; i < 12; ++i) {
-                response[static_cast<size_t>(i)] = 0;
-            }
+        size_t local_len = 0;
+        if (trace_on) {
+            tracef("dns tcp id=%u: запрос %u байт", c->id,
+                   static_cast<unsigned>(qlen));
+        }
+        if (dnsMakeLocalReply(query, qlen, &local_len)) {
+            // AAAA: пустой NOERROR, в цепочку не ходим (см. блок «DNS»).
+            ++stats.dns_aaaa_empty;
+            resp_len = local_len;
         } else {
+            ++stats.cb_dns;
+            int rc = cb->resolveDns(query, static_cast<int>(qlen),
+                                    dns_answer.data(),
+                                    static_cast<int>(dns_answer.size()));
+            if (rc < 0 || rc > static_cast<int>(dns_answer.size())) {
+                rc = 0;
+            }
+            if (rc > 0 && dnsCheckChainReply(query, qlen, rc)) {
+                ++stats.cb_dns_ok;
+                resp_len = static_cast<size_t>(rc);
+            } else {
+                if (rc > 0) ++stats.dns_bad_answer;
+                resp_len = dnsMakeFailureReply(query, qlen);
+                if (resp_len > 0) ++stats.dns_servfail;
+            }
+        }
+        if (resp_len == 0) {
             c->dns_rx.erase(c->dns_rx.begin(),
                             c->dns_rx.begin() + static_cast<ptrdiff_t>(2 + qlen));
             continue;
         }
 
-        const size_t frame_len = 2 + resp_len;
-        std::vector<uint8_t> frame(frame_len);
+        // Ответ в TCP-DNS идёт с двухбайтовым префиксом длины (RFC 1035 4.2.2).
+        std::vector<uint8_t> frame(2 + resp_len);
         frame[0] = static_cast<uint8_t>((resp_len >> 8) & 0xFF);
         frame[1] = static_cast<uint8_t>(resp_len & 0xFF);
-        std::memcpy(frame.data() + 2, response.data(), resp_len);
+        std::memcpy(frame.data() + 2, dns_answer.data(), resp_len);
         c->to_app.append(frame.data(), frame.size());
         c->dns_rx.erase(c->dns_rx.begin(),
                         c->dns_rx.begin() + static_cast<ptrdiff_t>(2 + qlen));
@@ -1093,11 +1577,21 @@ void Stack::Impl::sendUdpFrom(const ip4_addr_t& src_addr, uint16_t src_port,
                               const uint8_t* data, size_t len)
 {
     if (udp_tx == nullptr || !up || len == 0 || len > 65507 || src_port == 0) {
+        if (trace_on && ++trace_dropped <= 60) {
+            tracef("drop udp: нельзя отправить %u байт от %s:%u",
+                   static_cast<unsigned>(len),
+                   ip4ToString(src_addr).c_str(),
+                   static_cast<unsigned>(src_port));
+        }
         return;
     }
     struct pbuf* p = pbuf_alloc(PBUF_TRANSPORT, static_cast<u16_t>(len),
                                 PBUF_RAM);
     if (p == nullptr) {
+        if (trace_on && ++trace_dropped <= 60) {
+            tracef("drop udp: pbuf_alloc(%u) не удался",
+                   static_cast<unsigned>(len));
+        }
         return;
     }
     if (pbuf_take(p, data, static_cast<u16_t>(len)) != ERR_OK) {
@@ -1107,8 +1601,56 @@ void Stack::Impl::sendUdpFrom(const ip4_addr_t& src_addr, uint16_t src_port,
     // Спуф источника: датаграмма приложению должна выглядеть пришедшей с
     // target-адреса/порта.
     udp_tx->local_port = src_port;
-    udp_sendto_if_src(udp_tx, p, &dst_addr, dst_port, &netif_storage, &src_addr);
+    const err_t err =
+        udp_sendto_if_src(udp_tx, p, &dst_addr, dst_port, &netif_storage,
+                          &src_addr);
+    if (trace_on && err != ERR_OK && ++trace_dropped <= 60) {
+        tracef("drop udp: udp_sendto_if_src(%s:%u>%s:%u) ошибка %d",
+               ip4ToString(src_addr).c_str(), static_cast<unsigned>(src_port),
+               ip4ToString(dst_addr).c_str(), static_cast<unsigned>(dst_port),
+               static_cast<int>(err));
+    }
     pbuf_free(p);
+}
+
+// AAAA → пустой NOERROR без цепочки. Всё остальное (A, прочие типы, ответы,
+// нестандартные opcode) уходит в resolveDns, как раньше.
+bool Stack::Impl::dnsMakeLocalReply(const uint8_t* query, size_t len,
+                                    size_t* out_len)
+{
+    if (out_len) *out_len = 0;
+    DnsHead h;
+    if (!dnsReadHead(query, len, &h)) return false;
+    if ((h.flags & kDnsFlagQr) != 0) return false;         // это ответ, не запрос
+    if ((h.flags & kDnsMaskOpcode) != 0) return false;     // только обычный query
+    if (h.qd != 1) return false;
+    uint16_t qtype = 0;
+    uint16_t qclass = 0;
+    if (!dnsReadQuestion(query, len, h, &qtype, &qclass, nullptr)) return false;
+    if (qtype != kDnsTypeAaaa) return false;
+    const size_t n = dnsBuildReply(query, len, kDnsRcodeNoError,
+                                   dns_answer.data(), dns_answer.size());
+    if (n == 0) return false;
+    if (out_len) *out_len = n;
+    return true;
+}
+
+bool Stack::Impl::dnsCheckChainReply(const uint8_t* query, size_t len,
+                                     int answer_len)
+{
+    if (answer_len <= 0) return false;
+    const DnsAnswerState st =
+        dnsValidateAnswer(query, len, dns_answer.data(),
+                          static_cast<size_t>(answer_len));
+    if (st == DnsAnswerState::kOk) return true;
+    if (st == DnsAnswerState::kPoisoned) ++stats.dns_poisoned;
+    return false;
+}
+
+size_t Stack::Impl::dnsMakeFailureReply(const uint8_t* query, size_t len)
+{
+    return dnsBuildReply(query, len, kDnsRcodeServFail, dns_answer.data(),
+                         dns_answer.size());
 }
 
 void Stack::Impl::handleDnsUdp(const ip4_addr_t& dst_addr, uint16_t dst_port,
@@ -1116,28 +1658,62 @@ void Stack::Impl::handleDnsUdp(const ip4_addr_t& dst_addr, uint16_t dst_port,
                                const uint8_t* query, size_t len)
 {
     ++stats.dns_requests;
+    if (trace_on) {
+        tracef("dns query от %s:%u, %u байт, id=0x%04x",
+               ip4ToString(src_addr).c_str(), static_cast<unsigned>(src_port),
+               static_cast<unsigned>(len),
+               len >= 2 ? static_cast<unsigned>(readBe16(query)) : 0u);
+    }
+    size_t local_len = 0;
+    if (dnsMakeLocalReply(query, len, &local_len)) {
+        // AAAA: IPv6 стек не обслуживает — сразу пустой NOERROR, без цепочки
+        // (иначе Windows берёт IPv6-адрес и виснет на соединении).
+        ++stats.dns_aaaa_empty;
+        if (trace_on) {
+            tracef("dns AAAA локальный ответ %u байт → %s:%u",
+                   static_cast<unsigned>(local_len),
+                   ip4ToString(src_addr).c_str(),
+                   static_cast<unsigned>(src_port));
+        }
+        sendUdpFrom(dst_addr, dst_port, src_addr, src_port, dns_answer.data(),
+                    local_len);
+        return;
+    }
     ++stats.cb_dns;
     int rc = cb->resolveDns(query, static_cast<int>(len), dns_answer.data(),
                             static_cast<int>(dns_answer.size()));
     if (rc < 0 || rc > static_cast<int>(dns_answer.size())) {
         rc = 0;
     }
-    if (rc > 0) ++stats.cb_dns_ok;
-    if (rc > 0) {
+    if (rc > 0 && dnsCheckChainReply(query, len, rc)) {
+        ++stats.cb_dns_ok;
+        if (trace_on) {
+            tracef("dns ответ цепочки %d байт → %s:%u",
+                   rc, ip4ToString(src_addr).c_str(),
+                   static_cast<unsigned>(src_port));
+        }
         sendUdpFrom(dst_addr, dst_port, src_addr, src_port, dns_answer.data(),
                     static_cast<size_t>(rc));
         return;
     }
-    if (len < 12) {
-        return;  // не DNS — молчим
+    if (rc > 0) ++stats.dns_bad_answer;
+    // SERVFAIL: и когда цепочка не ответила, и когда её ответ не прошёл
+    // проверку (чужой ID/вопрос или подмена-заглушка). Приложение получает
+    // ошибку сразу и не ждёт таймаут/чужой адрес.
+    const size_t resp_len = dnsMakeFailureReply(query, len);
+    if (resp_len == 0) {
+        if (trace_on) {
+            tracef("dns: битый запрос (%u байт) — молчу",
+                   static_cast<unsigned>(len));
+        }
+        return;  // совсем битый запрос — молчим, как и раньше
     }
-    // SERVFAIL: копируем заголовок и вопрос, обнуляем счётчики ответов.
-    const size_t resp_len = std::min<size_t>(len, dns_answer.size());
-    std::memcpy(dns_answer.data(), query, resp_len);
-    dns_answer[2] = static_cast<uint8_t>(0x80 | (query[2] & 0x01));
-    dns_answer[3] = static_cast<uint8_t>((query[3] & 0xF0) | 0x02);
-    for (int i = 6; i < 12; ++i) {
-        dns_answer[static_cast<size_t>(i)] = 0;
+    ++stats.dns_servfail;
+    if (trace_on) {
+        tracef("dns SERVFAIL %u байт → %s:%u (цепочка: rc=%d)", 
+               static_cast<unsigned>(resp_len),
+               ip4ToString(src_addr).c_str(),
+               static_cast<unsigned>(src_port), rc);
     }
     sendUdpFrom(dst_addr, dst_port, src_addr, src_port, dns_answer.data(),
                 resp_len);
@@ -1164,6 +1740,13 @@ void Stack::Impl::handleUdpDatagram(const ip_addr_t& dst_ip, uint16_t dst_port,
         return;
     }
     pbuf_copy_partial(p, scratch.data(), static_cast<u16_t>(len), 0);
+
+    if (trace_on && ++trace_udp_in <= 240) {
+        tracef("udp in %s:%u>%s:%u len=%u",
+               ip4ToString(src_ip).c_str(), static_cast<unsigned>(src_port),
+               ip4ToString(dst_ip).c_str(), static_cast<unsigned>(dst_port),
+               static_cast<unsigned>(len));
+    }
 
     if (dst_port == 53) {
         handleDnsUdp(dst_ip, dst_port, src_ip, src_port, scratch.data(), len);
@@ -1272,6 +1855,38 @@ void Stack::Impl::pumpLocked()
         return;
     }
     sys_check_timeouts();
+
+    if (trace_on && sys_now() - trace_state_ms >= 1000) {
+        trace_state_ms = sys_now();
+        tracef("state: tcp=%u udp=%u pkt_in=%llu pkt_out=%llu drop_in=%llu "
+               "drop_out=%llu",
+               static_cast<unsigned>(tcp.size()),
+               static_cast<unsigned>(udp.size()),
+               static_cast<unsigned long long>(stats.packets_in),
+               static_cast<unsigned long long>(stats.packets_out),
+               static_cast<unsigned long long>(stats.dropped_in),
+               static_cast<unsigned long long>(stats.dropped_out));
+        int shown = 0;
+        for (auto& kv : tcp) {
+            TcpConn* c = kv.second;
+            if (c->pcb == nullptr) continue;
+            tracef("state id=%u target=%s:%u lwip_state=%d to_app=%u "
+                   "to_chain=%u sndbuf=%u snd_wnd=%u rcv_wnd=%u "
+                   "app→chain=%llu chain→app=%llu",
+                   c->id, ip4ToString(c->pcb->local_ip).c_str(),
+                   static_cast<unsigned>(c->pcb->local_port),
+                   static_cast<int>(c->pcb->state),
+                   static_cast<unsigned>(c->to_app.size()),
+                   static_cast<unsigned>(c->to_chain.size()),
+                   static_cast<unsigned>(tcp_sndbuf(c->pcb)),
+                   static_cast<unsigned>(c->pcb->snd_wnd),
+                   static_cast<unsigned>(c->pcb->rcv_wnd),
+                   static_cast<unsigned long long>(c->app_bytes),
+                   static_cast<unsigned long long>(c->chain_bytes));
+            if (++shown >= 8) break;
+        }
+        if (shown == 0) tracef("state: активных TCP-потоков нет");
+    }
 
     if (!tcp.empty()) {
         std::vector<uint32_t> ids;

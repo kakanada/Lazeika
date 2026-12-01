@@ -1,0 +1,350 @@
+package ru.lazeyka.admin
+
+import android.graphics.Typeface
+import android.view.View
+import android.widget.LinearLayout
+import android.widget.TextView
+
+/**
+ * Справка: полноценный рассказ о приложении по разделам — тем же языком и в
+ * той же вёрстке, что основной клиент «Лазейки»: карточки, заголовки,
+ * спокойные пояснения без технического жаргона.
+ */
+class HelpFragment : BaseFragment(R.layout.fragment_help) {
+
+    override fun onReady(view: View) {
+        val content = view.findViewById<LinearLayout>(R.id.content) ?: return
+        val ctx = requireContext()
+
+        val title = Ui.text(ctx, "Лазейка · админ", 22f, R.color.brand).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            // Цель обучения: заголовок справки.
+            tag = "tour-help"
+        }
+        content.addView(title)
+        content.addView(
+            Ui.muted(
+                ctx,
+                "Версия ${BuildConfig.VERSION_NAME} (код ${BuildConfig.VERSION_CODE}) · Автор Mechanic",
+                12.5f,
+            ).apply { setPadding(0, Ui.dp(ctx, 2), 0, Ui.dp(ctx, 6)) },
+        )
+
+        content.addView(
+            card(
+                ctx,
+                "Как этим пользоваться",
+                "Приложение управляет вашими серверами: показывает, что с ними происходит, выдаёт ключи " +
+                    "клиентам, собирает цепочки и обновляет программу узлов. Всё хранится на телефоне, " +
+                    "ключи — в зашифрованном виде.",
+                "Начните с раздела «Серверы»: без добавленного сервера остальные разделы будут пустыми.",
+            ),
+        )
+
+        content.addView(startCard(ctx))
+        content.addView(sectionsCard(ctx))
+        content.addView(themeCard(ctx))
+        content.addView(securityCard(ctx))
+        content.addView(updateCard(ctx))
+        content.addView(problemsCard(ctx))
+        content.addView(tourCard(ctx))
+
+        content.addView(
+            Ui.muted(
+                ctx,
+                "Лазейка · админ · версия ${BuildConfig.VERSION_NAME} (код ${BuildConfig.VERSION_CODE}). " +
+                    "Оформление повторяет приложение-клиент: тёмная или светлая тема, карточки, " +
+                    "один и тот же оранжевый акцент.",
+                12f,
+            ).apply { setPadding(0, Ui.dp(ctx, 16), 0, 0) },
+        )
+    }
+
+    override fun refresh() {}
+
+    // ── карточки ──────────────────────────────────────────────────────────
+
+    /** Карточка с заголовком и абзацами. */
+    private fun card(ctx: android.content.Context, title: String, vararg paragraphs: String): View {
+        val card = Ui.card(ctx)
+        val box = Ui.cardBox(ctx)
+        box.addView(Ui.text(ctx, title, 16f, R.color.text).apply { typeface = Typeface.DEFAULT_BOLD })
+        for (p in paragraphs) {
+            box.addView(
+                Ui.text(ctx, p, 13.5f, R.color.text).apply {
+                    setLineSpacing(0f, 1.2f)
+                    setPadding(0, Ui.dp(ctx, 8), 0, 0)
+                },
+            )
+        }
+        card.addView(box)
+        return card
+    }
+
+    private fun cardWith(ctx: android.content.Context, title: String, body: (LinearLayout) -> Unit): View {
+        val card = Ui.card(ctx)
+        val box = Ui.cardBox(ctx)
+        box.addView(Ui.text(ctx, title, 16f, R.color.text).apply { typeface = Typeface.DEFAULT_BOLD })
+        body(box)
+        card.addView(box)
+        return card
+    }
+
+    private fun paragraph(ctx: android.content.Context, text: String, top: Int = 8): TextView =
+        Ui.text(ctx, text, 13.5f, R.color.text).apply {
+            setLineSpacing(0f, 1.2f)
+            setPadding(0, Ui.dp(ctx, top), 0, 0)
+        }
+
+    /** Пункт списка: жирное начало и продолжение обычным текстом. */
+    private fun bullet(ctx: android.content.Context, head: String, text: String, top: Int = 8): TextView {
+        val tv = Ui.text(ctx, "", 13.5f, R.color.text)
+        tv.text = android.text.SpannableStringBuilder().apply {
+            append("• ")
+            val start = length
+            append(head)
+            setSpan(
+                android.text.style.StyleSpan(Typeface.BOLD),
+                start,
+                length,
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+            append(" — ")
+            append(text)
+        }
+        tv.setLineSpacing(0f, 1.2f)
+        tv.setPadding(0, Ui.dp(ctx, top), 0, 0)
+        return tv
+    }
+
+    private fun startCard(ctx: android.content.Context): View = cardWith(ctx, "С чего начать") { box ->
+        box.addView(paragraph(ctx, "Шаг 1. Откройте «Серверы» и нажмите «Добавить сервер».", 10))
+        box.addView(
+            paragraph(
+                ctx,
+                "Шаг 2. Заполните четыре поля: имя (как вам удобно, например «Узел 3»), адрес (домен " +
+                    "или IP), порт — обычно 18443 — и ключ администратора. Ключ — это строка из " +
+                    "файла management.key на сервере; он же открывает веб-панель.",
+            ),
+        )
+        box.addView(
+            paragraph(
+                ctx,
+                "Шаг 3. При первом подключении приложение покажет отпечаток сертификата и спросит " +
+                    "доверие. Если сервер ставили вы — подтвердите. Если не уверены — сравните " +
+                    "отпечаток на сервере и не подтверждайте чужой сертификат.",
+            ),
+        )
+        box.addView(
+            paragraph(
+                ctx,
+                "Шаг 4. Готово. «Обзор» покажет сервер, а его имя появится в подзаголовке вверху. " +
+                    "Если серверов несколько, активный меняется кнопкой со стрелками справа вверху.",
+            ),
+        )
+    }
+
+    private fun sectionsCard(ctx: android.content.Context): View = cardWith(ctx, "Разделы приложения") { box ->
+        box.addView(
+            bullet(
+                ctx, "Обзор",
+                "сводка по всем серверам сразу: на связи ли, версия программы, аптайм, нагрузка, " +
+                    "память, диск, swap и трафик. Обновляется сам.",
+            ),
+        )
+        box.addView(
+            bullet(
+                ctx, "Серверы",
+                "добавить, изменить или удалить сервер, выбрать активный; подробности узла — " +
+                    "адреса, домены, система, память.",
+            ),
+        )
+        box.addView(
+            bullet(
+                ctx, "Клиенты и ключи",
+                "создать подключение, выдать и скопировать ключ, посмотреть слоты, задать имя " +
+                    "подключения и заметку администратора.",
+            ),
+        )
+        box.addView(
+            bullet(
+                ctx, "Ключи для цепочки",
+                "отметить по одному ключу с разных серверов по порядку и скопировать цепочку — " +
+                    "этот текст вставляется в приложение на телефоне.",
+            ),
+        )
+        box.addView(
+            bullet(
+                ctx, "Подключения",
+                "кто сейчас подключён: клиент, IP, место, скорости и трафик. Сверху карта — " +
+                    "нажмите на строку, чтобы приблизить точку подключения.",
+            ),
+        )
+        box.addView(
+            bullet(
+                ctx, "Журнал",
+                "события выбранного узла; уровни важности включаются и выключаются, есть поиск " +
+                    "и копирование журнала.",
+            ),
+        )
+        box.addView(
+            bullet(
+                ctx, "Фильтр адресов",
+                "какие адреса и домены проходят через цепочку, а какие узел не пропускает. " +
+                    "Сохраняется на сервере.",
+            ),
+        )
+        box.addView(
+            bullet(
+                ctx, "Обновление",
+                "новая версия админки и программы узла. Скачивание идёт с выбранного сервера " +
+                    "с проверкой контрольной суммы.",
+            ),
+        )
+        box.addView(
+            bullet(
+                ctx, "Доступ к веб-панели",
+                "адреса панели и кабинета, логин, ключ API и смена пароля панели.",
+            ),
+        )
+        box.addView(
+            bullet(
+                ctx, "Справка",
+                "этот экран и повторный запуск обучения.",
+            ),
+        )
+    }
+
+    private fun themeCard(ctx: android.content.Context): View = cardWith(ctx, "Тема и активный сервер") { box ->
+        box.addView(
+            paragraph(
+                ctx,
+                "Справа вверху — кнопка со стрелками для смены сервера и меню «⋮». В меню есть " +
+                    "«Тема»: как в системе, светлая или тёмная. Выбор запоминается и применяется сразу " +
+                    "на всех экранах.",
+                10,
+            ),
+        )
+        box.addView(
+            paragraph(
+                ctx,
+                "Оформление совпадает с приложением-клиентом «Лазейка»: тот же фон, те же карточки " +
+                    "и тот же акцент, чтобы обоими приложениями было удобно пользоваться попеременно.",
+            ),
+        )
+    }
+
+    private fun securityCard(ctx: android.content.Context): View = cardWith(ctx, "Ключи и безопасность") { box ->
+        box.addView(
+            bullet(
+                ctx, "Зашифровано на телефоне",
+                "адреса и ключи серверов лежат в защищённых настройках; открытым текстом на диск " +
+                    "ничего не пишется.",
+                10,
+            ),
+        )
+        box.addView(
+            bullet(
+                ctx, "Сертификат запоминается",
+                "при первом подключении приложение закрепляет сертификат сервера. Если он " +
+                    "сменится, появится предупреждение, а не тихое подключение.",
+            ),
+        )
+        box.addView(
+            bullet(
+                ctx, "Заметки — только для вас",
+                "имя, которое задаёт администратор, и заметка в клиентский API не передаются.",
+            ),
+        )
+        box.addView(
+            bullet(
+                ctx, "Пароль панели отдельно",
+                "приложению нужен только ключ администратора; пароль веб-панели хранится на " +
+                    "сервере и в приложении не сохраняется.",
+            ),
+        )
+    }
+
+    private fun updateCard(ctx: android.content.Context): View = cardWith(ctx, "Обновления") { box ->
+        box.addView(
+            paragraph(
+                ctx,
+                "Админка обновляется как обычное приложение: раздел «Обновление» сравнивает версию " +
+                    "с той, что раздаёт сервер, скачивает APK, сверяет размер и контрольную сумму " +
+                    "и открывает системный установщик. Подтверждение установки — за вами.",
+                10,
+            ),
+        )
+        box.addView(
+            paragraph(
+                ctx,
+                "Программа узла обновляется там же. Сервер сам скачивает обновление с общего " +
+                    "источника, проверяет его и ненадолго перезапускает службу — база, ключи и " +
+                    "доступы сохраняются.",
+            ),
+        )
+    }
+
+    private fun problemsCard(ctx: android.content.Context): View = cardWith(ctx, "Если что-то не работает") { box ->
+        box.addView(
+            bullet(
+                ctx, "Сервер не отвечает",
+                "проверьте, что узел запущен и доступен из интернета, а телефон в сети.",
+                10,
+            ),
+        )
+        box.addView(
+            bullet(
+                ctx, "Ключ не принят",
+                "скопируйте ключ из файла management.key на сервере заново: лишние пробелы и " +
+                    "переводы строк недопустимы.",
+            ),
+        )
+        box.addView(
+            bullet(
+                ctx, "Сертификат изменился",
+                "так бывает после переустановки сервера. Если это были вы — обновите доверие " +
+                    "в разделе «Серверы».",
+            ),
+        )
+        box.addView(
+            bullet(
+                ctx, "Ошибки",
+                "текст ошибки или журнал можно скопировать долгим нажатием и показать администратору " +
+                    "узла. История журнала на сервере живёт до перезапуска службы.",
+            ),
+        )
+    }
+
+    private fun tourCard(ctx: android.content.Context): View {
+        val card = Ui.card(ctx)
+        val box = Ui.cardBox(ctx)
+        box.addView(Ui.text(ctx, "Обучение", 16f, R.color.text).apply { typeface = Typeface.DEFAULT_BOLD })
+        box.addView(
+            paragraph(
+                ctx,
+                "Короткий тур с подсветкой: что где находится и что делает каждая кнопка. Его можно " +
+                    "проходить сколько угодно раз — например, чтобы вспомнить раздел.",
+                10,
+            ),
+        )
+        val button = com.google.android.material.button.MaterialButton(ctx).apply {
+            text = "Пройти обучение"
+            isAllCaps = false
+            textSize = 15f
+            minHeight = Ui.dp(ctx, 46)
+            minWidth = 0
+            minimumWidth = 0
+            setOnClickListener { (activity as? MainActivity)?.startTour() }
+        }
+        box.addView(
+            button,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = Ui.dp(ctx, 12) },
+        )
+        card.addView(box)
+        return card
+    }
+}

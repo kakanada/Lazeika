@@ -589,20 +589,59 @@ public:
 };
 
 static bool g_tunSkipConfirm = false;  // авто-включение TUN (--tun-on) без диалога
-// Пинг узла в списке серверов БЕЗ «голого» TCP-подключения. Раньше здесь был
-// QTcpSocket::connectToHost на :18443 без TLS: узел отвечал 7-байтным
-// TLS-alert, и на проводе это выглядело как чужой сканер. Теперь — обычное
-// TLS-рукопожатие с тем же SNI/ALPN, что у основного канала, и короткий
-// HTTP/2-запрос GET /health. Отдельное соединение живёт миллисекунды.
+// Проверка связи с узлом. Основной путь — поток уже открытого общего
+// соединения (v2) к этому же узлу: ни нового TCP, ни нового TLS-рукопожатия,
+// плюс работает возобновление сессии. Отдельное короткое TLS-соединение
+// остаётся только запасным путём, когда общего соединения к узлу ещё нет.
+// Пинг потоком — кадр MPX1 с несуществующим идентификатором цепочки: узел
+// отвечает в тот же поток kError, то есть это честный round-trip по живому
+// TLS/h2 без выхода в интернет и без создания цепочек на узле.
 class ServerTlsPing : public QThread {
 public:
-    QString key, host, tlsName;
+    QString key, label, host, tlsName;
     int port = 0;
     WireProfile wire;
     QString error;
     int result = -2;  // мс или -2 (не отвечает)
+    // Живое общее соединение к этому узлу (если узел — первый шаг маршрута).
+    std::shared_ptr<mpx::H2Mux> mux;
+    bool viaPool = false;
+
+    int poolPing() {
+        int32_t sid = mux->openStream("/api/v1/sync", "application/json");
+        if (sid < 0) return -2;
+        // Идентификатор цепочки заведомо неизвестен узлу: он ответит kError.
+        mpx::Frame f;
+        f.type = mpx::kControl;
+        const mpx::Bytes rnd = mpx::random_bytes(16);
+        std::memcpy(f.chain.data(), rnd.data(), 16);
+        f.payload.assign(16, 0);
+        mpx::Bytes enc;
+        mpx::append_frame(enc, f);
+        // Время считаем от отправки кадра: ожидание, пока насос заберёт
+        // команду открытия потока, к сетевой задержке не относится.
+        const auto t0 = std::chrono::steady_clock::now();
+        auto spent = [&] {
+            return (int)std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+        };
+        if (!mux->writeStream(sid, enc.data(), enc.size())) {
+            mux->closeStream(sid);
+            return -2;
+        }
+        uint8_t buf[512];
+        const int n = mux->readStream(sid, buf, sizeof(buf), 1500);
+        mux->closeStream(sid);
+        return n > 0 ? std::max(1, spent()) : -2;
+    }
 
     void run() override {
+        if (mux && mux->alive()) {
+            viaPool = true;
+            result = poolPing();
+            if (result <= 0) error = "нет ответа через общее соединение";
+            return;
+        }
         const auto t0 = std::chrono::steady_clock::now();
         ClientPipe pipe;
         if (!pipe.connect_host(host, (quint16)port, true, tlsName, wire)) {
@@ -769,7 +808,7 @@ public:
         servers->setToolTip("Правый щелчок: добавить сервер из буфера обмена, файла или текста либо удалить выбранный.");
         if (auto* flagHead = servers->horizontalHeaderItem(0)) flagHead->setToolTip("Страна, где находится сервер");
         if (auto* stateHead = servers->horizontalHeaderItem(2)) stateHead->setToolTip("Зелёный — сервер отвечает, красный — нет ответа");
-        if (auto* pingHead = servers->horizontalHeaderItem(3)) pingHead->setToolTip("Проверка связи раз в 10 секунд");
+        if (auto* pingHead = servers->horizontalHeaderItem(3)) pingHead->setToolTip("Проверка связи через открытое соединение узла; новое подключение — только если его ещё нет");
         serverLay->addWidget(serverTitle);
         serverLay->addWidget(servers, 1);
         timeZoneBox = new QComboBox;
@@ -1586,8 +1625,9 @@ public:
         QString cc, country;
         bool geoBusy = false;
         std::chrono::steady_clock::time_point geoNext{};
-        // Проверка связи только по TLS и не чаще раза в 30–60 с (рандом):
-        // раньше был «голый» TCP-connect каждые ~10 с.
+        // Проверка связи раз в 30–60 с (рандом) и только через уже открытое
+        // общее соединение к узлу; отдельное короткое TLS-соединение — лишь
+        // когда пула к этому узлу нет. Раньше был «голый» TCP-connect каждые ~10 с.
         std::chrono::steady_clock::time_point nextPing{};
     };
 
@@ -1661,7 +1701,7 @@ public:
         mark(st);
         auto* ping = new QTableWidgetItem(live.ping >= 0 ? QString::number(live.ping) + " мс" : live.ping == -2 ? QString("нет") : QString("—"));
         ping->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        ping->setToolTip("Проверка связи раз в 10 секунд");
+        ping->setToolTip("Проверка связи через открытое соединение узла; новое подключение — только если его ещё нет");
         mark(ping);
         servers->setItem(row, 0, flag);
         servers->setItem(row, 1, name);
@@ -1810,23 +1850,77 @@ public:
         uiGen++;
     }
 
-    void finishPing(const QString& key, int ms) {
+    void finishPing(const QString& key, int ms, bool viaPool = false, const QString& label = QString()) {
         auto& live = serverLive[key];
         live.pinging = false;
         live.ping = ms;
         patchServerRow(key);
+        // Диагностика (LZ_PING_TRACE=1): откуда взялся пинг. В обычной работе
+        // молчим, чтобы не засорять журнал строкой на каждую проверку.
+        if (qEnvironmentVariableIsSet("LZ_PING_TRACE"))
+            logm(QString("Проверка связи %1: %2%3.")
+                     .arg(label.isEmpty() ? key.section('\n', 0, 0) : label,
+                          ms > 0 ? QString::number(ms) + " мс" : QString("нет"),
+                          viaPool ? QString(", потоком общего соединения")
+                                  : QString(", отдельным TLS-соединением")));
     }
 
-    void startPing(const QString& key, const QString& host, const QString& tlsName, int port) {
+    // Живое общее соединение (v2) к узлу, если узел — первый шаг готового
+    // маршрута. Только оно позволяет проверить связь, не открывая новое TCP.
+    std::shared_ptr<mpx::H2Mux> poolForServer(const ServerInfo& target) {
+        bool on = false;
+        std::vector<ChainCfg> chains;
+        std::vector<ServerInfo> servers;
+        {
+            std::lock_guard<std::mutex> g(S->mu);
+            on = S->enabled;
+            chains = S->chains;
+            servers = S->servers;
+        }
+        if (!on) return {};
+        for (const auto& c : chains) {
+            if (!c.ready || c.proto != 2 || c.hops.empty()) continue;
+            const auto& hop = c.hops[0];
+            if (hop.server_id != target.id) continue;
+            if (!hop.slot.isEmpty() && hop.slot != target.slot) continue;
+            const ServerInfo* srv = nullptr;
+            for (const auto& s : servers) {
+                if (s.id != hop.server_id) continue;
+                if (!hop.slot.isEmpty() && s.slot != hop.slot) continue;
+                srv = &s;
+                break;
+            }
+            if (!srv) continue;
+            QString domain = hop.domain;
+            if (domain.isEmpty() && !srv->domains.isEmpty()) domain = srv->domains.first();
+            if (domain.isEmpty()) continue;
+            auto group = muxGet(c.uid, muxKeyFor(c.live, *srv, domain));
+            if (!group) continue;
+            auto mux = group->pick();
+            if (mux && mux->alive()) return mux;
+        }
+        return {};
+    }
+
+    void startPing(const ServerInfo& s, const QString& key) {
+        const QString domain = s.domains.isEmpty() ? QString() : s.domains.first();
+        const QString host = s.connect_ip.trimmed().isEmpty() ? domain : s.connect_ip.trimmed();
+        int port = portOf(s).toInt();
+        if (port <= 0) port = 18443;
         if (host.isEmpty() || port <= 0) { finishPing(key, -2); return; }
         auto* th = new ServerTlsPing;
         th->key = key;
+        th->label = s.title();
         th->host = host;
-        th->tlsName = tlsName;
+        th->tlsName = domain;  // SNI и проверка сертификата — всегда по домену
         th->port = port;
         th->wire = wireProfileFor("auto");
+        // Сначала пробуем поток уже открытого общего соединения к этому узлу:
+        // нового TCP/TLS не появляется. Отдельное соединение — только если
+        // общего пула к узлу нет (или он не поднялся).
+        th->mux = poolForServer(s);
         connect(th, &QThread::finished, this, [this, th] {
-            finishPing(th->key, th->result);
+            finishPing(th->key, th->result, th->viaPool, th->label);
             th->deleteLater();
         });
         th->start();
@@ -2028,15 +2122,14 @@ public:
             QString key = serverKey(s);
             QString domain = s.domains.isEmpty() ? QString() : s.domains.first();
             QString host = s.connect_ip.trimmed().isEmpty() ? domain : s.connect_ip.trimmed();
-            int port = portOf(s).toInt();
-            if (port <= 0) port = 18443;
             auto& live = serverLive[key];
-            const QString tlsName = s.connect_ip.trimmed().isEmpty() ? QString() : domain;
             if (!live.pinging &&
                 (live.nextPing.time_since_epoch().count() == 0 || now >= live.nextPing)) {
                 live.pinging = true;
                 live.nextPing = now + std::chrono::seconds(30 + (int)(mpx::random_bytes(1)[0] % 31));
-                startPing(key, host, tlsName, port);
+                // Если у узла есть живое общее соединение, пинг идёт его
+                // потоком — без нового TCP/TLS каждые 10–15 с по всем узлам.
+                startPing(s, key);
             }
             if (live.cc.isEmpty() && !live.geoBusy && !host.isEmpty() && now >= live.geoNext) {
                 live.geoBusy = true;

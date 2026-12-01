@@ -29,6 +29,8 @@ namespace mpx {
 // 0.5.10 — возвращены раздача админ-приложения (/api/v1/admin-app/...) и
 //          данные входа в веб-панель (/admin/api/web-access), потерянные
 //          при модуляризации; API прежний.
+// 0.5.11 — единый браузерный TLS-профиль (TLS 1.3/1.2, тикеты, ALPN h2)
+//          и поведение обычного HTTPS-сервера на TCP-пробы без TLS.
 extern const char* kServerVersion;
 
 std::vector<int> version_parts(const std::string& v);

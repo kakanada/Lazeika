@@ -56,7 +56,7 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
             b.appServer.text = ""
             b.appAvailable.text = ""
             b.appUpdate.visibility = View.GONE
-            b.appMsg.text = if (downloading) "Идёт скачивание обновления…" else ""
+            setAppMsg(if (downloading) "Идёт скачивание обновления…" else "")
             return
         }
         b.serverLabel.text = s.name
@@ -121,6 +121,13 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
 
     private fun installedText(): String = "Версия ${BuildConfig.VERSION_NAME} (код ${BuildConfig.VERSION_CODE})"
 
+    /** Строка состояния под кнопками: цвет зависит от того, что произошло. */
+    private fun setAppMsg(text: String, tone: Int = R.color.muted) {
+        if (!isAdded || !::b.isInitialized) return
+        b.appMsg.text = text
+        b.appMsg.setTextColor(Ui.color(requireContext(), tone))
+    }
+
     private fun checkApp() {
         if (!isAdded || !::b.isInitialized || downloading) return
         val s = Store.activeServer()
@@ -130,10 +137,12 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
             b.appAvailable.text = "Сервер не выбран"
             b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.muted))
             b.appUpdate.visibility = View.GONE
-            b.appMsg.text = "Добавьте сервер в разделе «Серверы» — обновление админки берётся с узла."
+            setAppMsg(
+                "Добавьте сервер в разделе «Серверы» — обновление админки берётся с узла.",
+            )
             return
         }
-        b.appMsg.text = "Проверка обновления приложения…"
+        setAppMsg("Проверка обновления приложения…")
         requestWithTrust(
             s,
             { Api.adminAppVersion(it) },
@@ -149,14 +158,15 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
                     b.appServer.text = ""
                     b.appAvailable.text = "Сервер не раздаёт обновление админки"
                     b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.muted))
-                    b.appMsg.text = "Узел пока не умеет отдавать APK админки — нужен эндпоинт " +
-                        "/api/v1/admin-app/version и файлы в data/release/ на узле. " +
-                        "Обновление появится после обновления программы на узле."
+                    setAppMsg(
+                        "Узел пока не раздаёт обновление админки. Обновление появится, когда " +
+                            "его выложат на сервер.",
+                    )
                 } else {
                     b.appServer.text = ""
                     b.appAvailable.text = "Не удалось проверить обновление"
                     b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.bad))
-                    b.appMsg.text = Ui.errorText(e)
+                    setAppMsg(Ui.errorText(e), R.color.bad)
                 }
             },
         )
@@ -180,7 +190,7 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
             b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.ok))
             b.appUpdate.visibility = View.GONE
         }
-        b.appMsg.text = "Проверено " + fileTimeNow()
+        setAppMsg("Проверено " + fileTimeNow(), R.color.ok)
     }
 
     private fun askAppUpdate() {
@@ -232,7 +242,7 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
         b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.muted))
         b.appProgress.visibility = View.VISIBLE
         b.appProgress.progress = 0
-        b.appMsg.text = "0%"
+        setAppMsg("0%")
         Bg.io {
             try {
                 val got = Api.downloadApk(ctx, s, v.apk, v.size) { pct, done ->
@@ -241,17 +251,27 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
                         Bg.ui { if (isAdded) showProgress(pct, done) }
                     }
                 }
-                if (v.sha256.isNotBlank() && !got.sha256.equals(v.sha256.trim(), ignoreCase = true)) {
+                // Целостность решает контрольная сумма. Размер из описания —
+                // запасная проверка: на узлах поле size одно время расходилось
+                // с самим файлом и зря обрывало исправное обновление.
+                if (v.sha256.isNotBlank()) {
+                    if (!got.sha256.equals(v.sha256.trim(), ignoreCase = true)) {
+                        got.file.delete()
+                        throw Api.ApiException(
+                            "Скачанный файл не совпал с описанием обновления (контрольная сумма). " +
+                                "Повторите позже или обновите программу на сервере.",
+                        )
+                    }
+                } else if (v.size > 0 && got.size != v.size) {
                     got.file.delete()
                     throw Api.ApiException(
-                        "Файл обновления повреждён: контрольная сумма не совпала " +
-                            "(получено ${got.sha256.take(16)}…).",
+                        "Скачалось не всё: ${Fmt.bytes(got.size)} из ${Fmt.bytes(v.size)}. Повторите попытку.",
                     )
                 }
                 Bg.ui {
                     if (!isAdded) return@ui
                     finishDownload()
-                    b.appMsg.text = "Файл проверен. Открываю установщик…"
+                    setAppMsg("Файл проверен. Открываю установщик…", R.color.ok)
                     openInstaller(got.file)
                 }
             } catch (e: Throwable) {
@@ -260,7 +280,7 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
                     finishDownload()
                     b.appAvailable.text = "Обновление не удалось"
                     b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.bad))
-                    b.appMsg.text = Ui.errorText(e)
+                    setAppMsg(Ui.errorText(e), R.color.bad)
                 }
             }
         }
@@ -269,9 +289,9 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
     private fun showProgress(pct: Int, done: Long) {
         if (pct >= 0) {
             b.appProgress.progress = pct
-            b.appMsg.text = "Скачивание: $pct% · ${Fmt.bytes(done)}"
+            setAppMsg("Скачивание: $pct% · ${Fmt.bytes(done)}")
         } else {
-            b.appMsg.text = "Скачивание: ${Fmt.bytes(done)}"
+            setAppMsg("Скачивание: ${Fmt.bytes(done)}")
         }
     }
 
@@ -283,20 +303,54 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
         b.appUpdate.isEnabled = true
     }
 
+    /**
+     * Намерение установки APK. Обычный ACTION_VIEW на части телефонов
+     * открывает не установщик, а выбор программы: на ACTION_VIEW отвечают
+     * ещё магазин приложений и файловый менеджер (на realme это было именно
+     * так — вместо установки появлялся «чем открыть»). Поэтому, если
+     * системный установщик виден среди обработчиков, адресуем запрос ему.
+     */
+    private fun installerIntent(uri: Uri): Intent {
+        val base = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, "application/vnd.android.package-archive")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        val candidates = try {
+            requireContext().packageManager.queryIntentActivities(base, 0)
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val installer = candidates.firstOrNull { ri ->
+            val pkg = ri.activityInfo.packageName.lowercase()
+            val cls = ri.activityInfo.name.lowercase()
+            pkg.contains("packageinstaller") || cls.contains("installstart") ||
+                cls.contains("packageinstaller")
+        }
+        if (installer != null) base.setPackage(installer.activityInfo.packageName)
+        return base
+    }
+
     private fun openInstaller(file: File) {
         try {
-            val uri = FileProvider.getUriForFile(requireContext(), requireContext().packageName + ".files", file)
-            startActivity(
-                Intent(Intent.ACTION_VIEW)
-                    .setDataAndType(uri, "application/vnd.android.package-archive")
-                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK),
-            )
-            b.appMsg.text = "Установщик открыт. Подтвердите установку."
+            val ctx = requireContext()
+            val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", file)
+            val intent = installerIntent(uri)
+            // Явно отдаём право чтения тому, кому запускаем установку.
+            intent.`package`?.let { pkg ->
+                try {
+                    ctx.grantUriPermission(pkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                } catch (_: Exception) {
+                }
+            }
+            startActivity(intent)
+            setAppMsg("Установщик открыт. Подтвердите установку.", R.color.ok)
         } catch (e: Throwable) {
             b.appAvailable.text = "Не удалось открыть установщик"
             b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.bad))
-            b.appMsg.text = "Разрешите установку из этого приложения в настройках телефона и повторите. " +
-                (e.message ?: "")
+            setAppMsg(
+                "Разрешите установку из этого приложения в настройках телефона и повторите. " +
+                    (e.message ?: ""),
+                R.color.bad,
+            )
         }
     }
 

@@ -188,8 +188,14 @@ object Api {
      * Скачивает APK обновления админки с того же узла, что отдал версию.
      * Путь обычно относительный (`/api/v1/admin-app/release.apk`); чужой
      * абсолютный адрес не принимаем, иначе обновление пришло бы не с узла.
-     * Заявленный размер проверяется по ходу скачивания, SHA-256 считается,
-     * но сравнивает с серверным значением вызывающий.
+     * SHA-256 считается по скачанному файлу; размер сверяет вызывающий.
+     *
+     * Размер из `admin-app.json` здесь только запасной вариант для прогресса:
+     * доверять ему нельзя. На боевых узлах файл и описание одно время
+     * расходились, и жёсткая проверка размера обрывала совершенно исправное
+     * обновление ещё до сверки контрольной суммы. Целостность решает SHA-256,
+     * а Content-Length сервера точнее, чем поле в JSON.
+     *
      * progress(процент или -1, если размер неизвестен; скачано байт) идёт
      * из фонового потока.
      */
@@ -221,7 +227,9 @@ object Api {
             val code = conn.responseCode
             if (code == 404) throw ApiException("На сервере нет файла обновления админки.", code)
             if (code !in 200..299) throw ApiException(humanError(code, ""), code)
-            val total = conn.contentLengthLong.takeIf { it > 0 } ?: expectedSize
+            val total: Long = conn.contentLengthLong.takeIf { it > 0 }
+                ?: expectedSize.takeIf { it > 0 }
+                ?: 0L
             val dir = File(ctx.cacheDir, "update")
             if (!dir.exists() && !dir.mkdirs()) throw ApiException("Не удалось создать папку для обновления.")
             val tmp = File(dir, "admin-app-update.apk")
@@ -237,23 +245,20 @@ object Api {
                             out.write(buf, 0, n)
                             digest.update(buf, 0, n)
                             done += n
-                            if (total > 0 && done > total + 4096) {
-                                throw ApiException("Файл обновления больше заявленного размера.")
-                            }
-                            progress(if (total > 0) ((done * 100) / total).toInt() else -1, done)
+                            // Процент для шкалы, но не выше 100: поле размера
+                            // в описании может врать, а файл при этом целый.
+                            val pct = if (total > 0) ((done * 100) / total).toInt().coerceIn(0, 100) else -1
+                            progress(pct, done)
                         }
                     }
                 }
-            } catch (e: ApiException) {
-                tmp.delete()
-                throw e
             } catch (_: Exception) {
                 tmp.delete()
                 throw ApiException("Скачивание обновления прервалось. Попробуйте ещё раз.")
             }
-            if (total > 0 && done != total) {
+            if (done <= 0L) {
                 tmp.delete()
-                throw ApiException("Скачалось не всё: $done из $total байт.")
+                throw ApiException("Сервер прислал пустой файл обновления.")
             }
             val sha = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
             return Downloaded(tmp, sha, done)

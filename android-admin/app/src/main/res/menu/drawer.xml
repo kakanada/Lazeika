@@ -1,12 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Порядок повторяет обычный путь администратора: сначала посмотреть,
+         где что находится, потом добавлять серверы и выдавать ключи. -->
     <group android:checkableBehavior="single">
         <item
             android:id="@+id/nav_dashboard"
             android:title="@string/nav_dashboard" />
         <item
+            android:id="@+id/nav_servers"
+            android:title="@string/nav_servers" />
+        <item
             android:id="@+id/nav_clients"
             android:title="@string/nav_clients" />
+        <item
+            android:id="@+id/nav_config"
+            android:title="@string/nav_config" />
         <item
             android:id="@+id/nav_connections"
             android:title="@string/nav_connections" />
@@ -14,19 +22,20 @@
             android:id="@+id/nav_logs"
             android:title="@string/nav_logs" />
         <item
-            android:id="@+id/nav_update"
-            android:title="@string/nav_update" />
-        <item
-            android:id="@+id/nav_config"
-            android:title="@string/nav_config" />
-        <item
             android:id="@+id/nav_filter"
             android:title="@string/nav_filter" />
         <item
-            android:id="@+id/nav_servers"
-            android:title="@string/nav_servers" />
+            android:id="@+id/nav_update"
+            android:title="@string/nav_update" />
         <item
             android:id="@+id/nav_webaccess"
             android:title="@string/nav_webaccess" />
+        <item
+            android:id="@+id/nav_help"
+            android:title="@string/nav_help" />
     </group>
+    <item
+        android:id="@+id/nav_tour"
+        android:checkable="false"
+        android:title="@string/nav_tour" />
 </menu>

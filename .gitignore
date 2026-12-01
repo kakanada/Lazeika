@@ -20,3 +20,8 @@ cpp-src.tar
 /tools/
 /backup/
 state.tmp.json
+/shots/
+/tmp-capture/
+screen.png
+ui.txt
+ui.xml

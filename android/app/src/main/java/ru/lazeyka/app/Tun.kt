@@ -1,4 +1,4 @@
-package ru.lazeyka.app
+﻿package ru.lazeyka.app
 
 import android.net.VpnService
 import java.io.File
@@ -15,6 +15,13 @@ import kotlin.concurrent.thread
  * Everything else is forwarded directly, so the phone keeps its network
  * while the tunnel is up. Closing the tun device returns the phone to
  * the ordinary network; Android does that itself if this process dies.
+ *
+ * TCP-стек упрощён, но отправка в локальное приложение теперь уважает окно
+ * приёма клиента и его подтверждения: раньше приложение швыряло данные в tun,
+ * не глядя на окно, ядро лишнее выбрасывало, и большие загрузки вставали на
+ * размере буфера (около 185 КиБ). Теперь данные лежат в буфере соединения и
+ * уходят ровно в пределах окна; потерю подтверждения закрывает повторная
+ * передача, а закрытие клиентом одной стороны не рвёт поток (half-close).
  */
 class TunNat(private val vpn: VpnService, private val input: java.io.FileInputStream, private val output: java.io.OutputStream) {
     @Volatile var running = true
@@ -25,6 +32,54 @@ class TunNat(private val vpn: VpnService, private val input: java.io.FileInputSt
     private var dnsId = 1
 
     private class DnsWait(val src: ByteArray, val srcPort: Int, val origId: Int, val name: String)
+
+    /** Очередь байт из цепочки в локальное приложение: от sndUna до хвоста. */
+    private class SendQueue {
+        private var buf = ByteArray(16384)
+        private var start = 0
+        private var end = 0
+
+        fun size(): Int = end - start
+
+        private fun ensure(n: Int) {
+            if (end + n <= buf.size) return
+            if (start > 0) {
+                buf.copyInto(buf, 0, start, end)
+                end -= start
+                start = 0
+            }
+            val need = size() + n
+            if (need > buf.size) {
+                var cap = buf.size
+                while (cap < need) cap = cap shl 1
+                buf = buf.copyOf(cap)
+            }
+        }
+
+        fun append(data: ByteArray, len: Int) {
+            if (len <= 0) return
+            ensure(len)
+            data.copyInto(buf, end, 0, len)
+            end += len
+        }
+
+        fun view(off: Int, n: Int): ByteArray = buf.copyOfRange(start + off, start + off + n)
+
+        fun ack(n: Int) {
+            if (n <= 0) return
+            start += n
+            if (start >= end) {
+                start = 0
+                end = 0
+            }
+        }
+
+        fun clear() {
+            start = 0
+            end = 0
+        }
+    }
+
     private class Conn(
         val key: String,
         val clientIp: ByteArray,
@@ -34,9 +89,23 @@ class TunNat(private val vpn: VpnService, private val input: java.io.FileInputSt
         val host: String,
         val proxied: Boolean
     ) {
-        var ourSeq = (System.nanoTime() and 0xffffffffL)
+        val sendLock = Any()
+        // Порядковые номера: ourSeq — следующий байт для отправки (sndNxt),
+        // sndUna — самый старый неподтверждённый.
+        var ourSeq = System.nanoTime() and 0xffffffffL
+        var sndUna = ourSeq
         var clientSeq = 0L
+        /** Окно приёма клиента; масштаб окна не согласован, поэтому ≤ 65535. */
+        var rcvWnd = 65535L
+        var lastProgress = System.currentTimeMillis()
+        var lastActivity = System.currentTimeMillis()
+        var dupAcks = 0
+        var clientFin = false
+        var remoteEnded = false
+        var finSent = false
+        var closeAt = 0L
         var established = false
+        val sendBuf = SendQueue()
         @Volatile var flow: Flow? = null
         @Volatile var direct: Socket? = null
         @Volatile var closed = false
@@ -44,6 +113,15 @@ class TunNat(private val vpn: VpnService, private val input: java.io.FileInputSt
 
     fun start() {
         thread(name = "dns", isDaemon = true) { dnsLoop() }
+        thread(name = "rtt", isDaemon = true) {
+            while (running) {
+                Thread.sleep(100)
+                try {
+                    tickSends()
+                } catch (_: Exception) {
+                }
+            }
+        }
         thread(name = "tun", isDaemon = true) {
             val buf = ByteArray(32767)
             try {
@@ -201,52 +279,86 @@ class TunNat(private val vpn: VpnService, private val input: java.io.FileInputSt
         val ack = u32(buf, ihl + 8)
         val off = ((buf[ihl + 12].toInt() ushr 4) and 0xf) * 4
         val flags = buf[ihl + 13].toInt() and 0xff
+        val win = u16(buf, ihl + 14)
         val dataOff = ihl + off
-        val payload = if (n > dataOff) buf.copyOfRange(dataOff, n) else ByteArray(0)
+        val payload = if (n > dataOff) buf.copyOfRange(dataOff, n) else EMPTY
         val dstIp = ipStr(dst)
         val key = "${ipStr(src)}:$sport-$dstIp:$dport"
         if (flags and 0x02 != 0 && flags and 0x10 == 0) {
-            if (conns.containsKey(key)) return
+            if (conns.containsKey(key)) {
+                // Повторный SYN: подтверждаем заново.
+                val old = conns[key]
+                if (old != null && !old.established) return
+                return
+            }
             val decision = route(dstIp, dport, src, sport, dstIp, 6)
             if (decision.hold) {
-                sendTcp(dst, dport, src, sport, 0, (seq + 1) and 0xffffffffL, 0x04, ByteArray(0))
+                sendTcp(dst, dport, src, sport, 0, (seq + 1) and SEQ_MASK, 0x04, EMPTY)
                 return
             }
             val chain = decision.chain
             val host = decision.host
             val conn = Conn(key, src, sport, dstIp, dport, host, chain != null)
-            conn.clientSeq = (seq + 1) and 0xffffffffL
+            conn.clientSeq = (seq + 1) and SEQ_MASK
             conns[key] = conn
             thread(name = "dial", isDaemon = true) { dial(conn, chain) }
             return
         }
         val conn = conns[key] ?: return
+        conn.lastActivity = System.currentTimeMillis()
         if (flags and 0x04 != 0) {
-            closeConn(conn); return
+            closeConn(conn)
+            return
         }
-        if (!conn.established) {
-            if (flags and 0x10 != 0) conn.established = true
+        if (flags and 0x10 != 0) {
+            var fast = false
+            conn.lastActivity = System.currentTimeMillis()
+            synchronized(conn.sendLock) {
+                if (conn.closed) return
+                val acked = seqDiff(ack, conn.sndUna)
+                // Байт FIN тоже занимает номер, но лежит не в буфере данных.
+                val extra = if (conn.finSent) 1 else 0
+                if (acked > 0 && acked <= conn.sendBuf.size() + extra) {
+                    val consume = minOf(acked, conn.sendBuf.size())
+                    conn.sndUna = ack and SEQ_MASK
+                    if (consume > 0) conn.sendBuf.ack(consume)
+                    conn.lastProgress = System.currentTimeMillis()
+                    conn.lastActivity = conn.lastProgress
+                    conn.dupAcks = 0
+                } else if (acked == 0 && payload.isEmpty() && !(flags and 0x01 != 0)) {
+                    conn.dupAcks++
+                    if (conn.dupAcks >= 3) {
+                        conn.dupAcks = 0
+                        fast = true
+                    }
+                }
+                // Окно клиента: сколько он готов принять без подтверждения.
+                conn.rcvWnd = win.toLong()
+                flushSendLocked(conn)
+            }
+            if (fast) retransmit(conn)
         }
+        if (!conn.established) conn.established = true
         if (payload.isNotEmpty() && seq == conn.clientSeq) {
             val flow = conn.flow
             val direct = conn.direct
             if (flow == null && direct == null) return
-            conn.clientSeq = (conn.clientSeq + payload.size) and 0xffffffffL
+            conn.clientSeq = (conn.clientSeq + payload.size) and SEQ_MASK
             try {
                 if (flow != null) flow.send(payload)
                 else direct?.getOutputStream()?.write(payload)
             } catch (_: Exception) {
-                reset(conn); return
+                reset(conn)
+                return
             }
-            sendTcp(dst, dport, src, sport, conn.ourSeq, conn.clientSeq, 0x10, ByteArray(0))
-        } else if (payload.isEmpty() && flags and 0x10 != 0) {
-            // ack of our data
+            sendTcp(ipBytes(conn.dstIp), conn.dstPort, conn.clientIp, conn.clientPort, conn.ourSeq, conn.clientSeq, 0x10, EMPTY)
         }
         if (flags and 0x01 != 0) {
-            conn.clientSeq = (conn.clientSeq + 1) and 0xffffffffL
-            sendTcp(dst, dport, src, sport, conn.ourSeq, conn.clientSeq, 0x11, ByteArray(0))
-            conn.ourSeq = (conn.ourSeq + 1) and 0xffffffffL
-            closeConn(conn)
+            // Полузакрытие: клиент закончил отправку, но ответ ещё ждём.
+            conn.clientSeq = (conn.clientSeq + 1) and SEQ_MASK
+            conn.clientFin = true
+            sendTcp(ipBytes(conn.dstIp), conn.dstPort, conn.clientIp, conn.clientPort, conn.ourSeq, conn.clientSeq, 0x10, EMPTY)
+            synchronized(conn.sendLock) { maybeFinish(conn) }
         }
     }
 
@@ -255,53 +367,184 @@ class TunNat(private val vpn: VpnService, private val input: java.io.FileInputSt
             if (chain != null) {
                 val flow = Engine.openFlow(chain, conn.host, conn.dstPort)
                 if (flow == null) {
-                    reset(conn); return
+                    reset(conn)
+                    return
                 }
                 conn.flow = flow
-                thread(name = "down", isDaemon = true) {
-                    val tmp = ByteArray(1200)
-                    while (running && !conn.closed && flow.alive) {
-                        val got = flow.read(tmp.size, 200)
-                        if (got.isEmpty()) {
-                            if (!flow.alive) break
-                            continue
-                        }
-                        pushDown(conn, got)
-                    }
-                    if (!conn.closed) reset(conn)
-                }
+                thread(name = "down", isDaemon = true) { pumpFlow(conn, flow) }
             } else {
                 val s = Socket()
                 vpn.protect(s)
                 s.tcpNoDelay = true
                 s.connect(InetSocketAddress(conn.dstIp, conn.dstPort), 8000)
                 conn.direct = s
-                thread(name = "down", isDaemon = true) {
-                    val tmp = ByteArray(1200)
-                    val ins = s.getInputStream()
-                    while (running && !conn.closed) {
-                        val n = try { ins.read(tmp) } catch (_: Exception) { -1 }
-                        if (n <= 0) break
-                        pushDown(conn, tmp.copyOf(n))
-                    }
-                    if (!conn.closed) reset(conn)
-                }
+                thread(name = "down", isDaemon = true) { pumpDirect(conn, s) }
             }
-            sendTcp(ipBytes(conn.dstIp), conn.dstPort, conn.clientIp, conn.clientPort, conn.ourSeq, conn.clientSeq, 0x12, ByteArray(0))
-            conn.ourSeq = (conn.ourSeq + 1) and 0xffffffffL
+            synchronized(conn.sendLock) {
+                if (conn.closed) return
+                sendTcp(ipBytes(conn.dstIp), conn.dstPort, conn.clientIp, conn.clientPort, conn.ourSeq, conn.clientSeq, 0x12, EMPTY)
+                conn.ourSeq = (conn.ourSeq + 1) and SEQ_MASK
+                conn.sndUna = conn.ourSeq
+                conn.established = true
+            }
         } catch (_: Exception) {
             reset(conn)
         }
     }
 
-    private fun pushDown(conn: Conn, data: ByteArray) {
-        var off = 0
-        while (off < data.size && !conn.closed) {
-            val n = minOf(1200, data.size - off)
-            sendTcp(ipBytes(conn.dstIp), conn.dstPort, conn.clientIp, conn.clientPort, conn.ourSeq, conn.clientSeq, 0x18, data.copyOfRange(off, off + n))
-            conn.ourSeq = (conn.ourSeq + n) and 0xffffffffL
-            off += n
+    private fun pumpFlow(conn: Conn, flow: Flow) {
+        val tmp = ByteArray(16384)
+        try {
+            while (running && !conn.closed && flow.alive) {
+                val buffered = synchronized(conn.sendLock) { conn.sendBuf.size() }
+                if (buffered > MAX_BUFFERED) {
+                    Thread.sleep(5)
+                    continue
+                }
+                val got = flow.read(tmp.size, 200)
+                if (got.isEmpty()) {
+                    if (!flow.alive) break
+                    continue
+                }
+                synchronized(conn.sendLock) {
+                    conn.sendBuf.append(got, got.size)
+                    conn.lastActivity = System.currentTimeMillis()
+                    flushSendLocked(conn)
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            synchronized(conn.sendLock) {
+                if (!conn.closed) {
+                    conn.remoteEnded = true
+                    flushSendLocked(conn)
+                }
+            }
         }
+    }
+
+    private fun pumpDirect(conn: Conn, s: Socket) {
+        val tmp = ByteArray(16384)
+        val ins = try {
+            s.getInputStream()
+        } catch (_: Exception) {
+            return
+        }
+        try {
+            while (running && !conn.closed) {
+                val buffered = synchronized(conn.sendLock) { conn.sendBuf.size() }
+                if (buffered > MAX_BUFFERED) {
+                    Thread.sleep(5)
+                    continue
+                }
+                val n = try {
+                    ins.read(tmp)
+                } catch (_: Exception) {
+                    -1
+                }
+                if (n <= 0) break
+                synchronized(conn.sendLock) {
+                    conn.sendBuf.append(tmp, n)
+                    conn.lastActivity = System.currentTimeMillis()
+                    flushSendLocked(conn)
+                }
+            }
+        } finally {
+            synchronized(conn.sendLock) {
+                if (!conn.closed) {
+                    conn.remoteEnded = true
+                    flushSendLocked(conn)
+                }
+            }
+        }
+    }
+
+    /** Отправить столько, сколько разрешает окно клиента. Вызывать под sendLock. */
+    private fun flushSendLocked(conn: Conn) {
+        if (conn.closed) return
+        while (true) {
+            val inFlight = seqDiff(conn.ourSeq, conn.sndUna)
+            val unsent = conn.sendBuf.size() - inFlight
+            val room = minOf(conn.rcvWnd, MAX_INFLIGHT.toLong()) - inFlight
+            if (unsent <= 0 || room <= 0) break
+            val take = minOf(unsent.toLong(), room, 1200L).toInt()
+            if (take <= 0) break
+            val payload = conn.sendBuf.view(inFlight, take)
+            sendTcp(ipBytes(conn.dstIp), conn.dstPort, conn.clientIp, conn.clientPort, conn.ourSeq, conn.clientSeq, 0x18, payload)
+            conn.ourSeq = (conn.ourSeq + take) and SEQ_MASK
+        }
+        maybeFinish(conn)
+    }
+
+    /** Закрыть свою сторону, когда всё отправлено и подтверждено. Вызывать
+     *  под sendLock. */
+    private fun maybeFinish(conn: Conn) {
+        if (conn.finSent || conn.closed || !conn.remoteEnded) return
+        val inFlight = seqDiff(conn.ourSeq, conn.sndUna)
+        if (inFlight > 0 || conn.sendBuf.size() > 0) return
+        sendTcp(ipBytes(conn.dstIp), conn.dstPort, conn.clientIp, conn.clientPort, conn.ourSeq, conn.clientSeq, 0x11, EMPTY)
+        conn.ourSeq = (conn.ourSeq + 1) and SEQ_MASK
+        conn.finSent = true
+        conn.closeAt = System.currentTimeMillis() + 1500
+    }
+
+    /** Повторная передача неподтверждённого из-за потери подтверждений. */
+    private fun retransmit(conn: Conn) {
+        synchronized(conn.sendLock) {
+            if (conn.closed) return
+            val inFlight = seqDiff(conn.ourSeq, conn.sndUna)
+            if (inFlight <= 0) return
+            val limit = minOf(inFlight, minOf(conn.rcvWnd, MAX_INFLIGHT.toLong()).toInt(), conn.sendBuf.size())
+            if (limit <= 0) return
+            var off = 0
+            while (off < limit) {
+                val take = minOf(1200, limit - off)
+                val payload = conn.sendBuf.view(off, take)
+                val seq = (conn.sndUna + off) and SEQ_MASK
+                sendTcp(ipBytes(conn.dstIp), conn.dstPort, conn.clientIp, conn.clientPort, seq, conn.clientSeq, 0x18, payload)
+                off += take
+            }
+            conn.lastProgress = System.currentTimeMillis()
+        }
+    }
+
+    /** Раз в 100 мс: повторная передача при молчании подтверждений и закрытие
+     *  соединений после FIN. */
+    private fun tickSends() {
+        val now = System.currentTimeMillis()
+        for (conn in conns.values) {
+            if (conn.closed) continue
+            // Зависшие соединения (клиент убит, ответ так и не пришёл) не
+            // должны копиться вечно: держим не дольше пяти минут тишины.
+            if (now - conn.lastActivity > 300_000) {
+                closeConn(conn)
+                continue
+            }
+            var needRetx = false
+            synchronized(conn.sendLock) {
+                val inFlight = seqDiff(conn.ourSeq, conn.sndUna)
+                needRetx = inFlight > 0 && now - conn.lastProgress > 250
+            }
+            if (needRetx) retransmit(conn)
+            if (conn.finSent && now >= conn.closeAt) closeConn(conn)
+        }
+    }
+
+    private fun reset(conn: Conn) {
+        if (conn.closed) return
+        synchronized(conn.sendLock) {
+            sendTcp(ipBytes(conn.dstIp), conn.dstPort, conn.clientIp, conn.clientPort, conn.ourSeq, conn.clientSeq, 0x04, EMPTY)
+        }
+        closeConn(conn)
+    }
+
+    private fun closeConn(conn: Conn) {
+        if (conn.closed) return
+        conn.closed = true
+        conns.remove(conn.key)
+        try { conn.flow?.close() } catch (_: Exception) {}
+        try { conn.direct?.close() } catch (_: Exception) {}
+        synchronized(conn.sendLock) { conn.sendBuf.clear() }
     }
 
     private class Decision(val chain: Chain?, val host: String, val hold: Boolean)
@@ -389,20 +632,6 @@ class TunNat(private val vpn: VpnService, private val input: java.io.FileInputSt
         } catch (_: Exception) {
             ""
         }
-    }
-
-    private fun reset(conn: Conn) {
-        if (conn.closed) return
-        sendTcp(ipBytes(conn.dstIp), conn.dstPort, conn.clientIp, conn.clientPort, conn.ourSeq, conn.clientSeq, 0x04, ByteArray(0))
-        closeConn(conn)
-    }
-
-    private fun closeConn(conn: Conn) {
-        if (conn.closed) return
-        conn.closed = true
-        conns.remove(conn.key)
-        try { conn.flow?.close() } catch (_: Exception) {}
-        try { conn.direct?.close() } catch (_: Exception) {}
     }
 
     private fun sendTcp(src: ByteArray, sport: Int, dst: ByteArray, dport: Int, seq: Long, ack: Long, flags: Int, payload: ByteArray) {
@@ -527,4 +756,24 @@ class TunNat(private val vpn: VpnService, private val input: java.io.FileInputSt
         val p = ip.split('.').map { it.toInt() }
         return "%02X%02X%02X%02X".format(p[3], p[2], p[1], p[0])
     }
+
+    companion object {
+        private val EMPTY = ByteArray(0)
+        private const val SEQ_MASK = 0xffffffffL
+        /** Сколько неподтверждённых байт держим «в полёте» максимум. */
+        private const val MAX_INFLIGHT = 65535
+        /** Сколько данных из цепочки можно держать в памяти до отправки. */
+        private const val MAX_BUFFERED = 256 * 1024
+
+        /** Разница порядковых номеров с учётом переполнения 32 бит. */
+        private fun seqDiff(a: Long, b: Long): Int {
+            val d = (a - b) and SEQ_MASK
+            return if (d > 0x7fffffffL) (d - 0x100000000L).toInt() else d.toInt()
+        }
+    }
 }
+
+
+
+
+

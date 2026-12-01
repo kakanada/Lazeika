@@ -128,8 +128,11 @@ unauthorized`:
 `admin-app.json` пишется при выпуске админки: `app` — `lazeyka-admin`,
 `version` — `versionName` APK, `version_code` — `versionCode`, `apk` — путь
 `/api/v1/admin-app/release.apk` (можно полный https-адрес), `sha256` и
-`size` — от самого файла APK. Пути `/api/v1/admin-app/...` входят в
-`served_locally()`, маскировка их не перехватывает.
+`size` — от самого файла APK. `sha256` и `size` должны совпадать с реальным
+`admin-app.apk`: приложение сверяет контрольную сумму (а размер — как
+запасную проверку), и при расхождении обновление не установится. Пути
+`/api/v1/admin-app/...` входят в `served_locally()`, маскировка их не
+перехватывает.
 
 ## Локальный API приложения
 

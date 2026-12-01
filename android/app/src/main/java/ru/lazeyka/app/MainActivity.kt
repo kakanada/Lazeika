@@ -47,6 +47,13 @@ import kotlin.concurrent.thread
 class MainActivity : AppCompatActivity() {
     private enum class Page { CONNECT, SERVERS, CHAINS, SETTINGS, LOGS }
 
+    /** Скрытая диагностика достаётся и повторным intent'ом (adb ... --ez diag). */
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra("diag", false)) Diag.run()
+    }
+
     private val ui = Handler(Looper.getMainLooper())
     private lateinit var rootFrame: FrameLayout
     private lateinit var drawer: DrawerLayout
@@ -79,7 +86,11 @@ class MainActivity : AppCompatActivity() {
         // При смене темы экран пересоздаётся; возвращаем ту же страницу.
         savedInstanceState?.let { page = Page.entries.getOrElse(it.getInt("page", 0)) { Page.CONNECT } }
         TunnelService.guardBackgroundThreads()
-        Probe.start()
+        // Регулярного опроса серверов больше нет: задержка и страна
+        // проверяются только по кнопке «Проверить» (без голых TCP-проб).
+        // Скрытая диагностика скорости/задержек: adb shell am start ...
+        // --ez diag true. В интерфейсе её нет.
+        if (intent?.getBooleanExtra("diag", false) == true) Diag.run()
         if (!Crypto.ready) AppState.error("Проверка шифрования не прошла. Подключение отключено.")
         if (AppState.crashedBefore) AppState.warn("Прошлое подключение оборвалось. Телефон уже в обычной сети.")
         paintSystemBars()

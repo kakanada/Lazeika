@@ -39,7 +39,11 @@ namespace mpx {
 // 0.5.10 — после модуляризации возвращены раздача админ-приложения
 //          (/api/v1/admin-app/...) и данные входа в веб-панель
 //          (/admin/api/web-access), потерянные в 0.5.9; API прежний.
-const char* kServerVersion = "0.5.10";
+// 0.5.11 — TLS-профиль узла как у обычного HTTPS-сервера: TLS 1.3/1.2,
+//          браузерные ECDHE-шифры, сессионные тикеты (resumption), ALPN
+//          только h2; на пробы без TLS сервер больше не отвечает
+//          7-байтным алертом. Протокол MPX1, API и страницы прежние.
+const char* kServerVersion = "0.5.11";
 
 std::vector<int> version_parts(const std::string& v) {
     QVector<int> out;

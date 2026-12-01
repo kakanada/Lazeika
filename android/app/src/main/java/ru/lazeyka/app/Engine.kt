@@ -22,7 +22,10 @@ class Flow internal constructor(
     private val onError: (String) -> Unit = {}
 ) {
     private val incoming = LinkedBlockingQueue<ByteArray>()
-    private val pending = ArrayList<Byte>()
+    private var cur: ByteArray = EMPTY
+    private var curOff = 0
+    private var acc = ByteArray(16384)
+    private var accLen = 0
     @Volatile var alive = true
 
     init {
@@ -32,25 +35,31 @@ class Flow internal constructor(
             } catch (_: Exception) {
             } finally {
                 alive = false
-                incoming.offer(ByteArray(0))
+                incoming.offer(EMPTY)
             }
         }
     }
 
+    /**
+     * Разбор кадров MPX1. Буфер наращивается и разбирается индексами: раньше
+     * `buf += chunk` и `copyOfRange` на каждый кадр на больших скоростях
+     * давали заметную нагрузку.
+     */
     private fun readFrames() {
-        var buf = ByteArray(0)
         var stopped = false
         io.readLoop { chunk ->
             if (stopped) return@readLoop
-            buf += chunk
+            feed(chunk)
+            var consumed = 0
             while (true) {
-                val got = Wire.take(buf, 0, buf.size) ?: break
+                val got = Wire.take(acc, consumed, accLen) ?: break
                 if (got.second < 0) {
-                    buf = ByteArray(0)
+                    consumed = accLen
+                    stopped = true
                     break
                 }
                 val frame = got.first
-                buf = buf.copyOfRange(got.second, buf.size)
+                consumed += got.second
                 if (frame.type == Wire.ERROR) {
                     // Сервер отказал в целом потоке (истёкшая цепочка и т. п.).
                     // Сообщаем движку, чтобы он переобъявил цепочку.
@@ -61,21 +70,39 @@ class Flow internal constructor(
                     }
                     onError(text)
                     stopped = true
-                    alive = false
-                    return@readLoop
+                    consumed = accLen
+                    break
                 }
                 if (frame.type == Wire.DATA || frame.type == Wire.CONTROL) {
                     val plain = Crypto.open(session, chain, frame.payload)
                     if (plain != null && plain.isNotEmpty()) incoming.offer(plain)
                 }
             }
+            if (consumed > 0) {
+                if (consumed >= accLen) {
+                    accLen = 0
+                } else {
+                    acc.copyInto(acc, 0, consumed, accLen)
+                    accLen -= consumed
+                }
+            }
+            if (stopped) return@readLoop
         }
     }
 
+    private fun feed(chunk: ByteArray) {
+        if (chunk.isEmpty()) return
+        if (accLen + chunk.size > acc.size) {
+            var n = acc.size
+            while (n < accLen + chunk.size) n = n shl 1
+            acc = acc.copyOf(n)
+        }
+        chunk.copyInto(acc, accLen)
+        accLen += chunk.size
+    }
+
     fun sendControl(host: String, port: Int) {
-        val json = "{\"proto\":\"tcp\",\"target\":\"$host:$port\"}".toByteArray(Charsets.UTF_8)
-        val ct = Crypto.seal(session, chain, json)
-        io.writeRaw(Wire.frame(Wire.CONTROL, chain, ct))
+        io.writeRaw(controlFrame(host, port))
     }
 
     fun send(data: ByteArray) {
@@ -84,22 +111,45 @@ class Flow internal constructor(
         io.writeRaw(Wire.frame(Wire.DATA, chain, ct))
     }
 
+    /** Кадр kControl для цели host:port — готовим заранее, чтобы открыть
+     *  H2-поток и kControl одной записью. */
+    internal fun controlFrame(host: String, port: Int): ByteArray {
+        val json = "{\"proto\":\"tcp\",\"target\":\"$host:$port\"}".toByteArray(Charsets.UTF_8)
+        val ct = Crypto.seal(session, chain, json)
+        return Wire.frame(Wire.CONTROL, chain, ct)
+    }
+
     fun read(max: Int, waitMs: Long): ByteArray {
-        if (pending.isEmpty()) {
-            val next = incoming.poll(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS) ?: return ByteArray(0)
-            if (next.isEmpty() && !alive) return ByteArray(0)
-            pending.addAll(next.toList())
+        if (curOff >= cur.size) {
+            val next = incoming.poll(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+            if (next == null) return EMPTY
+            if (next.isEmpty()) {
+                if (!alive) {
+                    cur = EMPTY
+                    curOff = 0
+                }
+                return EMPTY
+            }
+            cur = next
+            curOff = 0
         }
-        if (pending.isEmpty()) return ByteArray(0)
-        val n = minOf(max, pending.size)
-        val out = ByteArray(n)
-        for (i in 0 until n) out[i] = pending.removeAt(0)
+        val n = minOf(max, cur.size - curOff)
+        val out = cur.copyOfRange(curOff, curOff + n)
+        curOff += n
+        if (curOff >= cur.size) {
+            cur = EMPTY
+            curOff = 0
+        }
         return out
     }
 
     fun close() {
         alive = false
         io.close()
+    }
+
+    companion object {
+        internal val EMPTY = ByteArray(0)
     }
 }
 
@@ -132,13 +182,19 @@ object Engine {
         var exit: String = "",
         // 0 — способ ещё не выбран, 1 — одиночный POST, 2 — общее соединение.
         var proto: Int = 0,
-        var mux: H2Mux? = null
+        // Пул общих соединений: при всплеске параллельных потоков (Shorts,
+        // много коротких сегментов) открываем ещё одно-два TLS-соединения,
+        // чтобы потоки не ждали друг друга в одном TCP-окне.
+        val muxes: MutableList<H2Mux> = mutableListOf()
     )
 
     fun protect(socket: Socket): Boolean = TunnelService.protect(socket)
 
     fun tick() {
         if (!AppState.enabled) return
+        if (heavyLoad && System.currentTimeMillis() - lastDownAt > 10000) {
+            heavyLoad = false
+        }
         pruneRetired()
         val snapshot = synchronized(AppState) { AppState.chains.toList() }
         for (c in snapshot) {
@@ -165,6 +221,38 @@ object Engine {
     }
 
     @Volatile private var fastRetry = false
+
+    // --- адаптивный профиль маскировки ---
+    // Сервер по профилю цепочки выбирает вид TLS-записей: у «видео» —
+    // крупные 12–16 КиБ (пропускная способность), у «сайта» — 1–4 КиБ
+    // (минимальная задержка коротких ответов). Раньше профиль выбирал узел
+    // случайно, и скорость скачивания «прыгала» в разы. Теперь клиент сам
+    // просит профиль: пока нагрузка мелкая — «сайт», при устойчивом крупном
+    // скачивании — «видео». Переключение идёт ближайшим объявлением.
+    @Volatile private var heavyLoad = false
+    private val loadLock = Any()
+    private var lastDownAt = 0L
+
+    /** Учёт принятых из цепочки байт: если данные идут — профиль не меняем. */
+    fun noteDown(@Suppress("UNUSED_PARAMETER") bytes: Int) {
+        lastDownAt = System.currentTimeMillis()
+    }
+
+    /**
+     * Из цепочки идёт крупный поток (видео): просим профиль «video» —
+     * узел начнёт отдавать записи 12–16 КиБ и скорость вырастет в разы.
+     */
+    fun noteBulk() {
+        lastDownAt = System.currentTimeMillis()
+        if (!heavyLoad) {
+            heavyLoad = true
+            // Переключение профиля — ближайшим объявлением, не ждём минуту.
+            fastRetry = true
+        }
+    }
+
+    /** Профиль, который просим у узла следующим объявлением. */
+    private fun wantedProfile(): String = if (heavyLoad) "video" else "http2_site"
 
     /** Неудачное объявление стоит повторить быстро, а не через минуту. */
     fun consumeFastRetry(): Boolean {
@@ -303,6 +391,12 @@ object Engine {
         }
         val head = c.hops.first()
         val topMode = if (AppState.bypass) head.skipMode else "off"
+        // Просим профиль явно: от него зависит вид TLS-записей узла и
+        // скорость. Путь и Content-Type объявления берём из того же профиля.
+        val wantProfile = wantedProfile()
+        val face = faces.firstOrNull { it.first == wantProfile }
+            ?: faces[faceI++ % faces.size]
+        faceI++
         val an = JSONObject()
             .put("hops", hops)
             .put("hop_index", 0)
@@ -312,8 +406,9 @@ object Engine {
             // отвечает "v":2,"mux":1; старый узел поля игнорирует и отвечает
             // как в версии 1 — тогда работаем по v1.
             .put("v", 2)
+            // Профиль маскировки: узел учтёт, если он разрешён в настройках.
+            .put("profile", wantProfile)
             .put("client_tag", "")
-        val face = faces[faceI++ % faces.size]
         var body = Wire.frame(Wire.ANNOUNCE, chainId, an.toString().toByteArray(Charsets.UTF_8))
         body = Wire.pad(body, chainId, face.first)
         val srv = first ?: return
@@ -327,8 +422,8 @@ object Engine {
         // Штатное переобъявление идёт по уже открытому соединению цепочки, а не
         // поднимает новое: иначе каждое объявление рвало бы живые потоки.
         if (cur.proto == 2 && !rotate) {
-            val m = cur.mux
-            if (m != null && m.alive && cur.host == host && cur.sni == sni && cur.port == srv.portOr()) pool = m
+            val m = synchronized(lock) { cur.muxes.firstOrNull { it.alive } }
+            if (m != null && cur.host == host && cur.sni == sni && cur.port == srv.portOr()) pool = m
         }
 
         fun ensurePool(): Boolean {
@@ -457,10 +552,22 @@ object Engine {
             }
         }
         val installed = if (proto == 2 && viaPool) pool else null
-        val oldMux: H2Mux?
+        val retireNow = ArrayList<H2Mux>()
         synchronized(lock) {
-            oldMux = cur.mux
-            cur.mux = installed
+            if (rotate || !cur.ready || installed == null) {
+                // Смена цепочки или откат на v1: прежние соединения доживают
+                // свои потоки и потом закрываются.
+                for (old in cur.muxes) if (old !== installed) retireNow.add(old)
+                cur.muxes.clear()
+                if (installed != null) cur.muxes.add(installed)
+            } else {
+                // Штатное переобъявление: пул остаётся, рабочее соединение —
+                // первым, дополнительные соединения не теряем.
+                val extras = cur.muxes.filter { it !== installed }
+                cur.muxes.clear()
+                cur.muxes.add(installed)
+                cur.muxes.addAll(extras)
+            }
             cur.proto = proto
             cur.id = chainId
             cur.session = sess
@@ -473,9 +580,9 @@ object Engine {
             cur.exit = lastTitle
             if (cur.lastAdvance == 0L) cur.lastAdvance = now
         }
-        if (oldMux != null && oldMux !== installed) {
+        for (old in retireNow) {
             // Смена цепочки: прежнее соединение доживает свои потоки.
-            if (oldMux.alive) synchronized(lock) { retired.add(Retired(oldMux, now)) } else oldMux.close()
+            if (old.alive) synchronized(lock) { retired.add(Retired(old, now)) } else old.close()
         }
         c.ready = true
         c.phase = "работает"
@@ -491,13 +598,13 @@ object Engine {
         val id: ByteArray,
         val session: ByteArray,
         val proto: Int,
-        val mux: H2Mux?
+        val muxes: List<H2Mux>
     )
 
     private fun view(uid: Int): LiveView? = synchronized(lock) {
         val cur = live[uid] ?: return@synchronized null
         if (!cur.ready || cur.session.size != 32 || cur.host.isBlank()) return@synchronized null
-        LiveView(cur.host, cur.port, cur.sni, cur.id.copyOf(), cur.session.copyOf(), cur.proto, cur.mux)
+        LiveView(cur.host, cur.port, cur.sni, cur.id.copyOf(), cur.session.copyOf(), cur.proto, cur.muxes.toList())
     }
 
     private class PostIo(private val post: H2Post) : FlowIo {
@@ -522,18 +629,79 @@ object Engine {
         override fun close() = mux.closeStream(sid)
     }
 
+    /** Сколько потоков на одном общем соединении считается «много». */
+    private const val MUX_BUSY_STREAMS = 6
+
+    /** Верхняя граница пула общих соединений на цепочку. */
+    private const val MUX_POOL_MAX = 3
+
+    /**
+     * Выбрать общее соединение для нового потока и, если все заняты, поднять
+     * ещё одно. Для коротких параллельных запросов это снижает ожидание в
+     * одном TCP-окне; для одиночной длинной загрузки всё идёт как раньше.
+     */
+    private fun pickMux(uid: Int): H2Mux? {
+        val picked: H2Mux?
+        var needExtra = false
+        var sni = ""
+        var connectHost = ""
+        var port = 0
+        synchronized(lock) {
+            val cur = live[uid] ?: return null
+            if (!cur.ready || cur.proto != 2) return null
+            val alive = cur.muxes.filter { it.alive }
+            if (alive.isEmpty()) {
+                cur.muxes.clear()
+                return null
+            }
+            picked = alive.minByOrNull { it.streamCount() }
+            if (picked != null && picked.streamCount() >= MUX_BUSY_STREAMS && cur.muxes.size < MUX_POOL_MAX) {
+                needExtra = true
+                sni = cur.sni.ifBlank { cur.host }
+                connectHost = cur.host
+                port = cur.port.toIntOrNull() ?: 18443
+            }
+        }
+        val best = picked ?: return null
+        if (needExtra) {
+            // Открываем в фоне, чтобы не задерживать текущий поток: он уже
+            // пошёл по выбранному соединению.
+            thread(name = "mux-extra", isDaemon = true) {
+                val m = H2Mux(sni, port, Engine::protect, connectHost)
+                if (!m.open()) {
+                    m.close()
+                    return@thread
+                }
+                var added = false
+                synchronized(lock) {
+                    val cur = live[uid]
+                    if (cur != null && cur.ready && cur.proto == 2 && cur.muxes.size < MUX_POOL_MAX) {
+                        cur.muxes.add(m)
+                        added = true
+                    }
+                }
+                if (added) {
+                    android.util.Log.i("Lazeyka", "mux: добавлено соединение пула (${m.streamCount()} потоков)")
+                } else {
+                    m.close()
+                }
+            }
+        }
+        return best
+    }
+
     fun openFlow(c: Chain, host: String, port: Int): Flow? {
         // Пока объявляется и проверяется новая цепочка, данные идут по той,
         // что уже работает: её сервер и ключи помнятся в Live.
         val cur = view(c.uid) ?: return null
         if (cur.proto == 2) {
-            val m = cur.mux
+            val m = pickMux(c.uid)
             if (m != null && m.alive) {
-                val sid = m.openStream("/api/v1/sync", "application/json")
+                // kControl уходит вместе с заголовками потока одной записью.
+                val control = controlFrame(cur.id, cur.session, host, port)
+                val sid = m.openStream("/api/v1/sync", "application/json", control)
                 if (sid > 0) {
-                    val flow = Flow(MuxIo(m, sid), cur.id, cur.session) { reannounceSoon() }
-                    flow.sendControl(host, port)
-                    return flow
+                    return Flow(MuxIo(m, sid), cur.id, cur.session) { reannounceSoon() }
                 }
             }
             reannounceSoon()
@@ -547,6 +715,12 @@ object Engine {
         val flow = Flow(PostIo(post), cur.id, cur.session) { reannounceSoon() }
         flow.sendControl(host, port)
         return flow
+    }
+
+    private fun controlFrame(chainId: ByteArray, session: ByteArray, host: String, port: Int): ByteArray {
+        val json = "{\"proto\":\"tcp\",\"target\":\"$host:$port\"}".toByteArray(Charsets.UTF_8)
+        val ct = Crypto.seal(session, chainId, json)
+        return Wire.frame(Wire.CONTROL, chainId, ct)
     }
 
     private fun parseJson(payload: ByteArray): JSONObject? = try {
@@ -669,8 +843,9 @@ object Engine {
             synchronized(lock) { had.sig = "" }
         } else {
             synchronized(lock) {
-                val old = live.remove(c.uid)?.mux
-                if (old != null && old.alive) retired.add(Retired(old, System.currentTimeMillis())) else old?.close()
+                val old = live.remove(c.uid)?.muxes.orEmpty()
+                val now = System.currentTimeMillis()
+                for (m in old) if (m.alive) retired.add(Retired(m, now)) else m.close()
             }
             c.ready = false
             c.phase = "ожидает инициализации"
@@ -891,7 +1066,7 @@ object Engine {
     fun reset() {
         val closeMux = ArrayList<H2Mux>()
         synchronized(lock) {
-            for (l in live.values) l.mux?.let { closeMux.add(it) }
+            for (l in live.values) closeMux.addAll(l.muxes)
             for (r in retired) closeMux.add(r.mux)
             retired.clear()
             live.clear()

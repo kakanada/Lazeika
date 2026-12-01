@@ -44,13 +44,16 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -69,9 +72,136 @@ std::string ssl_error_text() {
 
 // Одно TLS-соединение: рукопожатие, выбор h2/http1.1 по ALPN и передача в
 // соответствующий обработчик. Поток создаётся на каждое соединение.
+//
+// Перед TLS сервер ведёт себя как обычный HTTPS-веб-сервер: сначала смотрит
+// первые байты, и только если это ClientHello — зовёт SSL_accept. Так на
+// TCP-пробы без TLS (сканеры, случайные клиенты) не уходит 7-байтный
+// TLS-алерт, который сразу выдаёт сервер с TLS на нестандартном порту.
+constexpr int kHandshakeTimeoutSec = 10;
+
+std::string http_date_utc() {
+    const std::time_t now = std::time(nullptr);
+    std::tm tm{};
+    gmtime_r(&now, &tm);
+    char buf[64] = {};
+    std::strftime(buf, sizeof(buf), "%a, %d %b %Y %H:%M:%S GMT", &tm);
+    return buf;
+}
+
+// Слить необработанные байты перед close: иначе ядро отвечает RST, а не FIN.
+void drain_input(int fd) {
+    char tmp[4096];
+    for (int i = 0; i < 64; i++) {
+        const ssize_t n = ::recv(fd, tmp, sizeof(tmp), MSG_DONTWAIT);
+        if (n <= 0) break;
+    }
+}
+
+// Ответ на обычный HTTP-запрос, пришедший на TLS-порт: так же, как nginx
+// отвечает на «плоский» HTTP на HTTPS-порту — 400 в открытом виде.
+void send_plain_http_400(int fd) {
+    const std::string body =
+        "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n"
+        "<center><h1>400 Bad Request</h1></center>\r\n"
+        "<center>The plain HTTP request was sent to HTTPS port</center>\r\n"
+        "<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n";
+    const std::string resp = "HTTP/1.1 400 Bad Request\r\nServer: nginx\r\nDate: " + http_date_utc() +
+                             "\r\nContent-Type: text/html\r\nContent-Length: " +
+                             std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+    size_t off = 0;
+    while (off < resp.size()) {
+        const ssize_t n = ::send(fd, resp.data() + off, resp.size() - off, MSG_NOSIGNAL);
+        if (n <= 0) break;
+        off += (size_t)n;
+    }
+    ::shutdown(fd, SHUT_WR);
+}
+
+// Начинается ли открытый запрос с метода HTTP.
+bool starts_with_http_method(const unsigned char* b, int n) {
+    static const char* const kMethods[] = {"GET ",     "POST ",  "HEAD ", "PUT ",    "DELETE ",
+                                           "OPTIONS ", "PATCH ", "TRACE ", "CONNECT "};
+    for (const char* m : kMethods) {
+        const size_t len = std::strlen(m);
+        if ((size_t)n >= len && std::memcmp(b, m, len) == 0) return true;
+    }
+    return false;
+}
+
+// Похоже ли начало на TLS ClientHello: заголовок записи и заголовок
+// сообщения согласованы. Мусор от сканера до SSL_accept не доходит.
+bool looks_like_client_hello(const unsigned char* b, int n) {
+    if (n < 9) return false;
+    if (b[0] != 0x16 || b[1] != 0x03 || b[2] > 0x04) return false;
+    if (b[5] != 0x01) return false;  // handshake type = client_hello
+    const int rec = (b[3] << 8) | b[4];
+    const int hs = (b[6] << 16) | (b[7] << 8) | b[8];
+    return rec >= 41 && rec <= 18432 && hs >= 41 && hs + 4 <= rec;
+}
+
+// Ждём первые байты и решаем, звать ли SSL_accept. Не-TLS данные
+// обрабатываем здесь же. false — соединение уже закрыто.
+bool tls_preface_ok(int fd) {
+    unsigned char buf[9] = {};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kHandshakeTimeoutSec);
+    int n = 0;
+    for (;;) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0) return false;  // тишина — закрываем молча, как веб-сервер
+        pollfd p{fd, POLLIN, 0};
+        const int r = ::poll(&p, 1, (int)left);
+        if (r == 0) return false;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        const int peeked = (int)::recv(fd, buf, sizeof(buf), MSG_PEEK);
+        if (peeked <= 0) return false;  // клиент закрыл соединение
+        if (buf[0] != 0x16) {
+            n = peeked;
+            break;  // это не TLS
+        }
+        if (peeked >= (int)sizeof(buf)) {
+            n = peeked;
+            break;
+        }
+        // Пришла часть заголовка записи. Байты уже в очереди, poll не уснёт,
+        // поэтому ждём остаток малыми шагами, а не крутимся вхолостую.
+        if (peeked == n) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        n = peeked;
+    }
+    if (buf[0] != 0x16) {
+        if (starts_with_http_method(buf, n)) {
+            send_plain_http_400(fd);
+            G->log_debug("TLS: HTTP-запрос в открытом виде с " + req_ip + ", ответ 400");
+        } else {
+            G->log_debug("TLS: проба без TLS с " + req_ip + ", соединение закрыто");
+        }
+        drain_input(fd);
+        return false;
+    }
+    if (!looks_like_client_hello(buf, n)) {
+        G->log_debug("TLS: не ClientHello с " + req_ip + ", соединение закрыто");
+        drain_input(fd);
+        return false;
+    }
+    return true;
+}
+
 void tls_client(SSL_CTX* ctx, int fd) {
     refresh_cookie.clear();
     req_ip = peer_ip(fd);
+    if (!tls_preface_ok(fd)) {
+        ::close(fd);
+        return;
+    }
+    // Рукопожатие тоже с ограничением по времени: медленный или молчащий
+    // клиент не держит поток вечно.
+    struct timeval tv{};
+    tv.tv_sec = kHandshakeTimeoutSec;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     SSL* ssl = SSL_new(ctx);
     SSL_set_fd(ssl, fd);
     if (SSL_accept(ssl) != 1) {
@@ -83,6 +213,10 @@ void tls_client(SSL_CTX* ctx, int fd) {
         return;
     }
     ERR_clear_error();
+    // Снимаем таймауты: дальше соединение живёт, пока клиент шлёт данные.
+    tv = timeval{};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     const unsigned char* alpn = nullptr;
     unsigned int alpnlen = 0;
     SSL_get0_alpn_selected(ssl, &alpn, &alpnlen);
@@ -94,6 +228,60 @@ void tls_client(SSL_CTX* ctx, int fd) {
     SSL_shutdown(ssl);
     SSL_free(ssl);
     ::close(fd);
+}
+
+// Единый TLS-профиль узла. По настройкам это обычный HTTPS-сервер: TLS 1.3
+// и 1.2, только современные ECDHE-шифры в браузерном порядке, сессионные
+// тикеты (resumption) и без renegotiation. Отдельного «туннельного» профиля
+// нет — панель, кабинет, цепочки и обновления идут через один контекст.
+SSL_CTX* make_tls_context(const std::string& data, std::string* error) {
+    SSL_CTX* ctx = SSL_CTX_new(TLS_server_method());
+    if (!ctx) {
+        *error = "SSL_CTX_new: " + ssl_error_text();
+        return nullptr;
+    }
+    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
+    SSL_CTX_set_cipher_list(ctx,
+                            "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+                            "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
+                            "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305");
+    SSL_CTX_set_ciphersuites(ctx,
+                             "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:"
+                             "TLS_CHACHA20_POLY1305_SHA256");
+    SSL_CTX_set_options(ctx, SSL_OP_CIPHER_SERVER_PREFERENCE | SSL_OP_NO_RENEGOTIATION);
+    // Возобновление сессий: TLS 1.3 — тикеты, TLS 1.2 — тикеты и кэш.
+    // Браузер продолжает соединения без полного рукопожатия; сервер без
+    // resumption — заметный признак не-веб-сервера.
+    SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_SERVER);
+    SSL_CTX_set_session_id_context(ctx, (const unsigned char*)"myproxy-node", 12);
+    SSL_CTX_set_timeout(ctx, 3600);
+    SSL_CTX_sess_set_cache_size(ctx, 4096);
+    SSL_CTX_set_num_tickets(ctx, 2);
+    // ALPN: рекламируем только h2 — это протокол цепочек
+    // (docs/протокол-общения.txt). Если клиент h2 не предложил, расширение
+    // не выбираем, и клиент остаётся на HTTP/1.1 — так работают панель и
+    // служебные проверки через curl; в ALPN http/1.1 при этом не значится.
+    SSL_CTX_set_alpn_select_cb(
+        ctx,
+        [](SSL*, const unsigned char** out, unsigned char* outlen, const unsigned char* in,
+           unsigned int inlen, void*) -> int {
+            static const unsigned char kAlpn[] = "\x02h2";
+            if (SSL_select_next_proto((unsigned char**)out, outlen, kAlpn,
+                                      (unsigned int)sizeof(kAlpn) - 1, in, inlen) ==
+                OPENSSL_NPN_NEGOTIATED)
+                return SSL_TLSEXT_ERR_OK;
+            return SSL_TLSEXT_ERR_NOACK;
+        },
+        nullptr);
+    if (SSL_CTX_use_certificate_chain_file(ctx, (data + "/certs/server.crt").c_str()) != 1 ||
+        SSL_CTX_use_PrivateKey_file(ctx, (data + "/certs/server.key").c_str(), SSL_FILETYPE_PEM) !=
+            1) {
+        *error = "не удалось загрузить сертификат TLS из " + data + "/certs/";
+        SSL_CTX_free(ctx);
+        return nullptr;
+    }
+    return ctx;
 }
 
 // Слушающий сокет: "порт" или "адрес:порт".
@@ -200,16 +388,10 @@ int main(int argc, char** argv) {
         out << key;
     }
     app.mgmt_key = key;
-    SSL_CTX* ctx = SSL_CTX_new(TLS_server_method());
-    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
-    const unsigned char alpn[] = "\x02h2\x08http/1.1";
-    SSL_CTX_set_alpn_select_cb(ctx, [](SSL*, const unsigned char** out, unsigned char* outlen, const unsigned char* in, unsigned int inlen, void*) -> int {
-        if (SSL_select_next_proto((unsigned char**)out, outlen, (const unsigned char*)"\x02h2\x08http/1.1", 12, in, inlen) == OPENSSL_NPN_NEGOTIATED) return SSL_TLSEXT_ERR_OK;
-        return SSL_TLSEXT_ERR_NOACK;
-    }, nullptr);
-    if (SSL_CTX_use_certificate_chain_file(ctx, (data + "/certs/server.crt").c_str()) != 1 ||
-        SSL_CTX_use_PrivateKey_file(ctx, (data + "/certs/server.key").c_str(), SSL_FILETYPE_PEM) != 1) {
-        app.log_critical("Не удалось загрузить сертификат TLS из " + data + "/certs/");
+    std::string tls_error;
+    SSL_CTX* ctx = mpx::make_tls_context(data, &tls_error);
+    if (!ctx) {
+        app.log_critical("Не удалось подготовить TLS: " + tls_error);
         return 1;
     }
     int lfd = mpx::listen_on(listen);

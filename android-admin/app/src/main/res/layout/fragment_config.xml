@@ -11,6 +11,7 @@
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:tag="tour-chain"
         android:text="Цепочка — это ключи по порядку звеньев. Отметьте по одному ключу на каждый сервер, скопируйте цепочку и вставьте её в приложение."
         android:textColor="@color/muted"
         android:textSize="13sp" />

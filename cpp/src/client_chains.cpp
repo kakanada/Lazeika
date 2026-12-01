@@ -7,27 +7,20 @@
 // Клиентское TLS-соединение с раздельными адресом TCP и TLS-именем:
 // TCP идёт на host, а SNI/ALPN/проверка сертификата — на tlsName.
 //
-// Профиль провода задаёт и вид TLS-рукопожатия, и размеры исходящих
-// TLS-записей. Раньше каждый write_all уходил отдельной записью: на проводе
-// получались мелкие записи, по которым видна мозаика кадров MPX1. Теперь
-// байты копятся и уходят крупными записями 12–16 КиБ (у профиля «сайт» —
-// 1–4 КиБ) со случайным хвостом, без квантования.
+// Профиль провода больше не различает TLS-рукопожатия: единый браузероподобный
+// ClientHello (TLS 1.3 + 1.2, SNI, ALPN h2, тикеты для возобновления) уходит во
+// всех соединениях клиента. Профиль маскировки задаёт только вид POST-запроса
+// (путь и тип) и размеры исходящих TLS-записей: байты копятся крупными
+// записями 12–16 КиБ со случайным хвостом, без квантования — так на проводе не
+// видно мозаики из служебных кадров MPX1.
 
 WireProfile wireProfileFor(const QString& profile) {
-    WireProfile w;
-    if (profile == "video") {
-        w.browser = true;  // 12–16 КиБ, как у видеострима
-    } else if (profile == "http2_site") {
-        w.browser = true;
-        w.rec_lo = 1024;   // сайт: записи 1–4 КиБ + джиттер
-        w.rec_hi = 3896;
-    } else if (profile == "auto" || profile.isEmpty()) {
-        // В «авто» профиль выбирает узел, и по умолчанию это веб-профили
-        // (http2_site/video/...): браузерный отпечаток там уместнее, чем
-        // Schannel-клиент с фиксированным порядком шифров.
-        w.browser = true;
-    }
-    return w;
+    // Один и тот же профиль на все маршруты, иначе на проводе видно несколько
+    // разных TLS-отпечатков от одного клиента — это и выдавало приложение.
+    // Параметр оставлен для совместимости: профили задают «лицо» запроса, а не
+    // вид рукопожатия.
+    Q_UNUSED(profile);
+    return WireProfile();
 }
 
 // На Windows Qt по умолчанию берёт Schannel: он не даёт ни порядка шифров, ни
@@ -42,28 +35,37 @@ void ensureTlsBackend() {
     });
 }
 
-// Браузерный ClientHello в тех пределах, что даёт OpenSSL через Qt:
-// TLS 1.3 предлагается (TlsV1_2OrLater), ALPN h2, шифры в браузерном порядке
-// AES128-GCM → AES256-GCM → CHACHA20, группы X25519/P-256/P-384.
-void logTlsProbe(const QSslConfiguration& conf, const QSslSocket& sock, const WireProfile& wp,
-                 const QString& sni);
-
+// Браузерный ClientHello в тех пределах, что даёт OpenSSL через Qt: TLS 1.3
+// и 1.2 (никаких 1.0/1.1), ALPN h2, шифры в браузерном порядке
+// AES128-GCM → AES256-GCM → CHACHA20, группы X25519/P-256/P-384, тикеты
+// сессий для возобновления (TLS 1.3 shortened handshake).
 void applyBrowserTls(QSslConfiguration& conf) {
     conf.setProtocol(QSsl::TlsV1_2OrLater);
+    // Без этого Qt отдаёт sessionTicket() пустым и не принимает setSessionTicket:
+    // возобновление молча не работает. Тикеты держим только в памяти процесса.
+    conf.setSslOption(QSsl::SslOptionDisableSessionPersistence, false);
+    conf.setSslOption(QSsl::SslOptionDisableSessionTickets, false);
+    conf.setSslOption(QSsl::SslOptionDisableServerNameIndication, false);
+    // TLS 1.3-наборы (если Qt/OpenSSL их перечисляет) — в том же браузерном
+    // порядке: AES128 → AES256 → CHACHA20. У TLS 1.2-шифров свой список.
+    static const char* const kTls13[] = {"TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384",
+                                         "TLS_CHACHA20_POLY1305_SHA256"};
     static const char* const kCiphers[] = {
         "ECDHE-ECDSA-AES128-GCM-SHA256", "ECDHE-RSA-AES128-GCM-SHA256",
         "ECDHE-ECDSA-AES256-GCM-SHA384", "ECDHE-RSA-AES256-GCM-SHA384",
         "ECDHE-ECDSA-CHACHA20-POLY1305", "ECDHE-RSA-CHACHA20-POLY1305"};
     QList<QSslCipher> want;
     const QList<QSslCipher> supported = QSslConfiguration::supportedCiphers();
-    for (const char* name : kCiphers) {
+    auto addByName = [&](const char* name) {
         for (const QSslCipher& c : supported) {
             if (c.name().compare(QLatin1String(name), Qt::CaseInsensitive) == 0) {
                 want.push_back(c);
-                break;
+                return;
             }
         }
-    }
+    };
+    for (const char* name : kTls13) addByName(name);
+    for (const char* name : kCiphers) addByName(name);
     if (!want.isEmpty()) conf.setCiphers(want);
     // Группы: Qt описывает только классические кривые, X25519 в его списке
     // может отсутствовать. Если так, не трогаем список вовсе: у OpenSSL по
@@ -78,6 +80,101 @@ void applyBrowserTls(QSslConfiguration& conf) {
     }
     if (hasX25519 && !curves.isEmpty()) conf.setEllipticCurves(curves);
 }
+
+// --- Кэш сессионных тикетов TLS -------------------------------------------
+// Один общий на процесс: тикет, полученный от узла на одном соединении,
+// предлагается следующему соединению к тому же узлу. Так вместо полного
+// рукопожатия с сертификатом приходит сокращённое (TLS 1.3 PSK). Живёт только
+// в памяти, на диск не пишется.
+namespace {
+// Минимальная проверка ASN.1-сессии TLS (DER). Qt/OpenSSL на первый
+// NewSessionTicket отдаёт блоб без PSK и session_id — предложить его нельзя,
+// рукопожатие всё равно будет полным. Берём только блоб, у которого непустой
+// master_key (третий OCTET STRING: version, ssl_version, cipher, session_id,
+// master_key...). Так в кэш не попадает заведомо бесполезный тикет.
+bool tlsTicketUsable(const QByteArray& blob) {
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(blob.constData());
+    const size_t n = (size_t)blob.size();
+    size_t off = 0;
+    auto readLen = [&](size_t& pos) -> long long {
+        if (pos >= n) return -1;
+        const unsigned char b = p[pos++];
+        if (!(b & 0x80)) return (long long)b;
+        const int cnt = b & 0x7F;
+        if (cnt < 1 || cnt > 4 || pos + (size_t)cnt > n) return -1;
+        long long v = 0;
+        for (int i = 0; i < cnt; i++) v = (v << 8) | (long long)p[pos++];
+        return v;
+    };
+    if (n < 4 || p[off++] != 0x30) return false;
+    const long long seqLen = readLen(off);
+    if (seqLen < 0) return false;
+    const size_t end = std::min(n, off + (size_t)seqLen);
+    int octets = 0;
+    while (off < end) {
+        const unsigned char tag = p[off++];
+        const long long len = readLen(off);
+        if (len < 0 || (size_t)len > end - off) return false;
+        if (tag == 0x04) {
+            ++octets;
+            if (octets == 3) return len > 0;  // master_key (PSK сессии)
+        }
+        off += (size_t)len;
+    }
+    return false;
+}
+
+struct TicketEntry {
+    QByteArray ticket;
+    std::chrono::steady_clock::time_point until{};
+    std::chrono::steady_clock::time_point used{};
+};
+struct TicketCache {
+    std::mutex mu;
+    std::map<QString, TicketEntry> items;
+};
+TicketCache& ticketCache() {
+    static TicketCache c;
+    return c;
+}
+}  // namespace
+
+QByteArray tlsTicketLoad(const QString& key) {
+    TicketCache& c = ticketCache();
+    std::lock_guard<std::mutex> g(c.mu);
+    auto it = c.items.find(key);
+    if (it == c.items.end()) return {};
+    if (it->second.until.time_since_epoch().count() != 0 &&
+        std::chrono::steady_clock::now() >= it->second.until) {
+        c.items.erase(it);
+        return {};
+    }
+    return it->second.ticket;
+}
+
+void tlsTicketSave(const QString& key, const QByteArray& ticket, int lifetimeSec) {
+    if (key.isEmpty() || !tlsTicketUsable(ticket)) return;
+    // Сервер присылает подсказку срока; если её нет, считаем тикет годным
+    // недолго — узел всё равно пришлёт новый при следующем рукопожатии.
+    int life = lifetimeSec > 0 ? lifetimeSec : 600;
+    if (life > 24 * 3600) life = 24 * 3600;
+    TicketCache& c = ticketCache();
+    std::lock_guard<std::mutex> g(c.mu);
+    auto now = std::chrono::steady_clock::now();
+    if (c.items.size() >= 16 && c.items.find(key) == c.items.end()) {
+        // Вытесняем самый давний по использованию ключ.
+        auto oldest = c.items.begin();
+        for (auto it = c.items.begin(); it != c.items.end(); ++it)
+            if (it->second.used < oldest->second.used) oldest = it;
+        c.items.erase(oldest);
+    }
+    TicketEntry e;
+    e.ticket = ticket;
+    e.until = now + std::chrono::seconds(life);
+    e.used = now;
+    c.items[key] = e;
+}
+
 void markPhase(ChainCfg& c, Face face, const QString& phase) {
     if (c.face == face && c.phase == phase && c.face_since.time_since_epoch().count() != 0) return;
     c.face = face;
@@ -124,22 +221,34 @@ void pad_random(mpx::Bytes& out, const std::array<uint8_t, 16>& chain, const std
 }
 // Один раз в журнал: что реально получилось на TLS-рукопожатии. По этой
 // строке видно, применён ли браузерный порядок шифров/групп (OpenSSL
-// применяет, Schannel игнорирует) и какой протокол/ALPN согласованы.
+// применяет, Schannel игнорирует), какой протокол/ALPN согласованы и было ли
+// предложено возобновление сессии. Если сервер его принял, в ServerHello нет
+// сертификата — на клиенте это видно по пустой цепочке сертификатов.
 void logTlsProbe(const QSslConfiguration& conf, const QSslSocket& sock, const WireProfile& wp,
-                 const QString& sni) {
+                 const QString& sni, bool ticketOffered) {
+    Q_UNUSED(wp);
     static std::atomic<int> calls{0};
-    if (calls.fetch_add(1) >= 12) return;
-    const QString proto = sock.sessionProtocol() == QSsl::TlsV1_3
-                              ? QString("TLS 1.3")
-                              : sock.sessionProtocol() == QSsl::TlsV1_2 ? QString("TLS 1.2")
-                                                                         : QString("иное");
-    logm(QString("TLS: %1 (%2), профиль %3, бэкенд %4, %5, шифр %6, ALPN %7, "
-                 "шифров задано %8, групп задано %9.")
-             .arg(sni, sock.peerAddress().toString(), wp.browser ? "браузерный" : "приложение",
-                  QSslSocket::activeBackend(), proto, sock.sessionCipher().name(),
-                  QString::fromLatin1(sock.sslConfiguration().nextNegotiatedProtocol()))
-             .arg(conf.ciphers().size())
-             .arg(conf.ellipticCurves().size()));
+    static std::atomic<int> resumedLogged{0};
+    const QSslConfiguration now = sock.sslConfiguration();
+    const bool resumed = ticketOffered && sock.peerCertificateChain().isEmpty();
+    if (calls.fetch_add(1) < 12) {
+        const QString proto = sock.sessionProtocol() == QSsl::TlsV1_3
+                                  ? QString("TLS 1.3")
+                                  : sock.sessionProtocol() == QSsl::TlsV1_2 ? QString("TLS 1.2")
+                                                                             : QString("иное");
+        logm(QString("TLS: %1 (%2), профиль %3, бэкенд %4, %5, шифр %6, ALPN %7, "
+                     "шифров задано %8, групп задано %9, возобновление %10.")
+                 .arg(sni, sock.peerAddress().toString(), "единый браузерный",
+                      QSslSocket::activeBackend(), proto, sock.sessionCipher().name(),
+                      QString::fromLatin1(now.nextNegotiatedProtocol()))
+                 .arg(conf.ciphers().size())
+                 .arg(conf.ellipticCurves().size())
+                 .arg(!ticketOffered ? QString("нет") : resumed ? QString("принято") : QString("предложено")));
+    }
+    if (resumed && resumedLogged.fetch_add(1) < 6)
+        logm(QString("TLS: соединение с %1 возобновлено по тикету — без повторной передачи "
+                     "сертификата и полного рукопожатия.")
+                 .arg(sni));
 }
 QString make_auth(const uint8_t sec[32], const QString& slot, const std::array<uint8_t, 16>& chain, int hop) {
     mpx::Bytes nonce = mpx::random_bytes(12);
@@ -176,10 +285,12 @@ QString dialHost(const ServerInfo& s, const QString& domain) {
     return ip.isEmpty() ? domain : ip;
 }
 
-// TLS-имя (SNI и проверка сертификата): пусто — значит берётся адрес TCP,
-// как было до появления connect_ip.
+// TLS-имя (SNI и проверка сертификата): всегда домен, даже если TCP идёт на
+// connect_ip. Соединение «по голому IP без SNI» — то, что отличает клиента-
+// туннель от браузера; здесь такого быть не должно ни при каких настройках.
 QString dialTlsName(const ServerInfo& s, const QString& domain) {
-    return s.connect_ip.trimmed().isEmpty() ? QString() : domain;
+    Q_UNUSED(s);
+    return domain.trimmed().isEmpty() ? QString() : domain.trimmed();
 }
 
 bool dialServer(ClientPipe& pipe, const ServerInfo& s, const QString& domain, bool insecure,
@@ -786,29 +897,28 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
     logm(QString("«%1»: подключён через %2%3.").arg(c.name, first_domain,
                                                    c.proto == 2 ? " (общее соединение)" : QString()));
     if (rotate) {
-        // Проба новой цепочки: открываем поток, шлём kControl и убеждаемся, что
-        // обмен не развалился. Если не вышло — прежний рабочий путь остаётся,
-        // ротация считается неудачной и уходит в backoff.
+        // Проба новой цепочки — только отдельным потоком уже открытого общего
+        // соединения (TLS-сессия не новая, отдельных TCP-подключений нет).
+        // Если пула ещё нет (прежний протокол v1), пробу не делаем вовсе:
+        // годность маршрута уже доказал ответ на объявление, а здоровье дальше
+        // видно по ошибкам потоков — лишний «холодный» TLS-хендшейк только
+        // выдавал клиента в захвате.
         bool probeOk = false;
         bool started = false;
-        QByteArray meta = QString("{\"proto\":\"tcp\",\"target\":\"example.com:443\"}").toUtf8();
-        auto sendControl = [&](const std::function<bool(const mpx::Bytes&)>& send) -> bool {
-            mpx::Bytes ct = mpx::seal(k, c.live.data(), 16, (const uint8_t*)meta.data(), meta.size());
-            mpx::Frame cf;
-            cf.type = mpx::kControl;
-            cf.chain = c.live;
-            cf.payload = ct;
-            mpx::Bytes enc;
-            mpx::append_frame(enc, cf);
-            return send(enc);
-        };
         auto probeMux = c.proto == 2 && group ? group->pick() : nullptr;
-        if (c.proto == 2 && probeMux && probeMux->alive()) {
-            // Проба — отдельным потоком одного из общих соединений.
+        if (probeMux && probeMux->alive()) {
+            QByteArray meta = QString("{\"proto\":\"tcp\",\"target\":\"example.com:443\"}").toUtf8();
             int32_t sid = probeMux->openStream("/api/v1/sync", "application/json");
             if (sid >= 0) {
                 started = true;
-                probeOk = sendControl([&](const mpx::Bytes& enc) { return probeMux->writeStream(sid, enc.data(), enc.size()); });
+                mpx::Bytes ct = mpx::seal(k, c.live.data(), 16, (const uint8_t*)meta.data(), meta.size());
+                mpx::Frame cf;
+                cf.type = mpx::kControl;
+                cf.chain = c.live;
+                cf.payload = ct;
+                mpx::Bytes enc;
+                mpx::append_frame(enc, cf);
+                probeOk = probeMux->writeStream(sid, enc.data(), enc.size());
                 if (probeOk) {
                     uint8_t pbuf[512];
                     int pn = probeMux->readStream(sid, pbuf, sizeof(pbuf), 1500);
@@ -816,23 +926,9 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
                 }
                 probeMux->closeStream(sid);
             }
-        } else {
-            ClientPipe probePipe;
-            mpx::H2Post probe(&probePipe);
-            started = dialServer(probePipe, first, first_domain, insecure, wire) &&
-                      probe.open(first_domain.toStdString(), "/api/v1/sync", "application/json");
-            if (started) {
-                probeOk = sendControl([&](const mpx::Bytes& enc) { return probe.write(enc.data(), enc.size()); });
-                if (probeOk) {
-                    uint8_t pbuf[512];
-                    int pn = probe.read_some(pbuf, sizeof(pbuf), 1500);
-                    if (pn < 0) probeOk = false;
-                }
-            }
         }
         if (started) logm(QString("Проверка «%1» %2.").arg(c.name, probeOk ? "прошла" : "не прошла"));
-        else logm(QString("Проверка «%1» не началась.").arg(c.name));
-        if (!probeOk) return fail("новый маршрут не прошёл проверку, трафик остаётся на прежнем");
+        if (started && !probeOk) return fail("новый маршрут не прошёл проверку, трафик остаётся на прежнем");
     }
     if (!c.hops.empty()) {
         QString ip = firstPeerIp;
@@ -876,6 +972,23 @@ bool announce_chain(ChainCfg& c, const std::vector<ServerInfo>& servers, const Q
     return true;
 }
 
+// Джиттер срока переобъявления: детерминированный для пары «uid + момент
+// прошлого объявления», поэтому announce_all и announceWaitMs считают его
+// одинаково. Убирает ровный «машинный» ритм служебных объявлений на проводе.
+namespace {
+int announceJitterMs(int uid, std::chrono::steady_clock::time_point last, int everySec) {
+    if (everySec <= 0) everySec = 60;
+    const int span = std::max(1000, everySec * 1000 / 6);  // ±every/6
+    const long long ns =
+        (long long)std::chrono::duration_cast<std::chrono::nanoseconds>(last.time_since_epoch()).count();
+    quint64 h = (quint64)ns ^ ((quint64)(quint32)uid * 0x9e3779b97f4a7c15ull);
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    return (int)(h % (quint64)(2 * span + 1)) - span;
+}
+}  // namespace
+
 void announce_all() {
     std::vector<ChainCfg> chains;
     std::vector<ServerInfo> servers;
@@ -910,17 +1023,19 @@ void announce_all() {
     for (auto& c : chains) {
         if (!c.enabled || c.hops.empty()) continue;
         bool needRotate = !c.ready || c.force_gen != c.applied_gen;
-        // Пора объявлять? Готовую цепочку — раз в reannounce, неготовую —
-        // когда истёк backoff после прошлой неудачи. Это и убирает шторм:
-        // каждая цепочка объявляется не чаще своего срока.
+        // Пора объявлять? Готовую цепочку — раз в reannounce плюс небольшой
+        // джиттер (чтобы на проводе не было ровного «машинного» ритма),
+        // неготовую — когда истёк backoff после прошлой неудачи. Это и убирает
+        // шторм: каждая цепочка объявляется не чаще своего срока.
         std::chrono::steady_clock::time_point due;
         if (needRotate) {
             due = c.next_try.time_since_epoch().count() != 0 ? c.next_try : now;
-        } else {
-            due = c.last_announce.time_since_epoch().count() != 0
-                      ? c.last_announce + std::chrono::seconds(every)
-                      : now;
+        } else if (c.last_announce.time_since_epoch().count() != 0) {
+            due = c.last_announce + std::chrono::seconds(every) +
+                  std::chrono::milliseconds(announceJitterMs(c.uid, c.last_announce, every));
             if (c.next_try > due) due = c.next_try;
+        } else {
+            due = now;
         }
         if (now < due) continue;
         if (needRotate) {
@@ -1014,11 +1129,12 @@ int announceWaitMs(const State& s) {
         bool needRotate = !c.ready || c.force_gen != c.applied_gen;
         if (needRotate) {
             due = c.next_try.time_since_epoch().count() != 0 ? c.next_try : now;
-        } else {
-            due = c.last_announce.time_since_epoch().count() != 0
-                      ? c.last_announce + std::chrono::seconds(s.reannounce)
-                      : now;
+        } else if (c.last_announce.time_since_epoch().count() != 0) {
+            due = c.last_announce + std::chrono::seconds(s.reannounce) +
+                  std::chrono::milliseconds(announceJitterMs(c.uid, c.last_announce, s.reannounce));
             if (c.next_try > due) due = c.next_try;
+        } else {
+            due = now;
         }
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(due - now).count();
         if (ms < best) best = (int)ms;

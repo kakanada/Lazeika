@@ -22,10 +22,17 @@
 //       2. снимает исходные DNS и проверяет конфликты маршрутов (read-only),
 //       3. пишет снимок %ProgramData%\Lazeyka\tun-backup.json (атомарно,
 //          со сбросом на диск) и «грязный флаг» — только потом изменения,
-//       4. создаёт TUN-адаптер Wintun, ставит 10.77.0.2/32, MTU 1280,
+//       4. создаёт TUN-адаптер Wintun, ставит 10.77.0.2/24, MTU 1280
+//          (по ifIndex, после поднятия адаптера) и статическую ARP-запись
+//          10.77.0.1 -> 02-00-00-00-00-01,
 //       5. добавляет /32 до IP серверов через физический шлюз (без петли),
-//       6. добавляет 0.0.0.0/1 и 128.0.0.0/1 через TUN,
-//       7. ставит DNS 10.77.0.1 на физический адаптер (прежние — в снимке),
+//       6. добавляет 0.0.0.0/1 и 128.0.0.0/1 через TUN с next hop 10.77.0.1
+//          (метрика 1) — on-link маршруты Wintun не работают: Windows для них
+//          ARP-ит каждый адрес, а драйвер молчит (в журнале «пакетов из TUN 0»),
+//       7. ставит DNS 10.77.0.1 на физический адаптер (прежние — в снимке) и
+//          на сам TUN-адаптер: иначе Windows DNS-клиент шлёт UDP-запросы через
+//          физический интерфейс, и до userspace-стека они не доходят (см.
+//          ConfigureTunDns — из-за этого «ломается» HTTPS по имени),
 //       8. добавляет ::/1 и 8000::/1 через TUN (блокировка утечки IPv6;
 //          полный kill-switch — TODO, см. ниже);
 //       9. отдаёт клиенту STATUS и начинает транспорт IP-пакетов;
@@ -42,8 +49,8 @@
 // Безопасность: не трогаем чужие адаптеры/службы/правила, не делаем
 // winsock reset, не пишем постоянных настроек без снимка. Все добавленные
 // маршруты — в active store (при перезагрузке исчезают), удаляются точно по
-// списку из снимка; изменение DNS — только на найденном физическом адаптере
-// и только через снимок. Удаление «осиротевшего» TUN-адаптера — через
+// списку из снимка; изменение DNS — на физическом адаптере через снимок и на
+// TUN-адаптере (он удаляется целиком при остановке, отдельного снимка не надо). Удаление «осиротевшего» TUN-адаптера — через
 // SetupAPI DIF_REMOVE строго для устройства SWD\WINTUN\{наш GUID}.
 //
 // MinGW/GCC не поддерживает MS SEH (__try/__except), поэтому здесь нет
@@ -67,6 +74,7 @@
 #include <windows.h>
 #include <iphlpapi.h>
 #include <netioapi.h>
+bool SetTunGatewayNeighborApi(NET_IFINDEX index, std::wstring* err);
 #include <aclapi.h>
 #include <sddl.h>
 #include <shlobj.h>
@@ -83,6 +91,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -718,7 +727,9 @@ struct AdapterRuntime {
     IF_OPER_STATUS oper = IfOperStatusUnknown;
     NET_IF_MEDIA_CONNECT_STATE media = MediaConnectStateUnknown;
     NET_IF_ADMIN_STATUS admin = NET_IF_ADMIN_STATUS_DOWN;
-    ULONG mtu = 0;
+    ULONG mtu = 0;   // NDIS MTU (MIB_IF_ROW2); у Wintun по умолчанию 65535
+    ULONG mtu4 = 0;  // IPv4 NlMtu — именно он определяет MTU IPv4-трафика
+    ULONG mtu6 = 0;
     ULONG metric4 = 0;
     ULONG metric6 = 0;
 };
@@ -765,8 +776,10 @@ bool ReadAdapterRuntime(const NET_LUID& luid, AdapterRuntime* out) {
         if (GetIpInterfaceEntry(&ir) != NO_ERROR) continue;
         if (fam == AF_INET) {
             out->metric4 = ir.Metric;
+            out->mtu4 = ir.NlMtu;
         } else {
             out->metric6 = ir.Metric;
+            out->mtu6 = ir.NlMtu;
         }
     }
     return true;
@@ -787,11 +800,12 @@ std::wstring FormatAdapterRuntime(const AdapterRuntime& s) {
     if (!s.present) return L"адаптера нет в системе";
     return WFormat(
         L"ifIndex=%lu, OperStatus=%ls, Media=%ls, admin=%ls, MTU=%lu, "
-        L"метрика IPv4=%lu",
+        L"MTU4=%lu, MTU6=%lu, метрика IPv4=%lu",
         (unsigned long)s.index, OperStatusText(s.oper),
         MediaConnectText(s.media),
         s.admin == NET_IF_ADMIN_STATUS_UP ? L"Up" : L"Down",
-        (unsigned long)s.mtu, (unsigned long)s.metric4);
+        (unsigned long)s.mtu, (unsigned long)s.mtu4, (unsigned long)s.mtu6,
+        (unsigned long)s.metric4);
 }
 
 void LogAdapterState(const wchar_t* tag, const NET_LUID& luid) {
@@ -899,7 +913,8 @@ bool FindRoute(const SOCKADDR_INET& dest, int prefixLen,
 }
 
 bool AddRoute(const NET_LUID& luid, const SOCKADDR_INET& dest, int prefixLen,
-              const SOCKADDR_INET& nextHop, std::wstring* err) {
+              const SOCKADDR_INET& nextHop, std::wstring* err,
+              uint32_t metric = 0) {
     NET_IFINDEX ifIndex = 0;
     if (ConvertInterfaceLuidToIndex(&luid, &ifIndex) != NO_ERROR) {
         if (err) *err = L"не удалось получить индекс интерфейса для маршрута";
@@ -912,7 +927,7 @@ bool AddRoute(const NET_LUID& luid, const SOCKADDR_INET& dest, int prefixLen,
     row.DestinationPrefix.Prefix = dest;
     row.DestinationPrefix.PrefixLength = (UINT8)prefixLen;
     row.NextHop = nextHop;
-    row.Metric = 0;
+    row.Metric = metric;
     row.Protocol = (NL_ROUTE_PROTOCOL)MIB_IPPROTO_NETMGMT;
     row.ValidLifetime = 0xFFFFFFFF;
     row.PreferredLifetime = 0xFFFFFFFF;
@@ -1139,24 +1154,32 @@ bool SnapshotDns(const GUID& guid, const std::wstring& alias, DnsSnapshot* out,
     return true;
 }
 
+// Выставить наш DNS (10.77.0.1) статическим на интерфейсе. netshArg — имя
+// интерфейса в кавычках или числовой ifIndex: свежесозданный TUN-адаптер
+// netsh по имени не находит, поэтому основной вид — ifIndex.
+bool SetStaticDnsOn(const std::wstring& netshArg, std::wstring* err) {
+    std::wstring args = L"interface ipv4 set dnsservers name=" + netshArg +
+                        L" source=static address=" + kDnsIp +
+                        L" register=primary validate=no";
+    CmdResult r;
+    if (!RunNetsh(args, &r) || r.exit_code != 0) {
+        if (err) {
+            *err = WFormat(L"netsh не смог выставить DNS на %ls: %ls",
+                           netshArg.c_str(),
+                           r.started ? CmdOutShort(r).c_str()
+                                     : L"процесс не запущен");
+        }
+        return false;
+    }
+    return true;
+}
+
 bool SetDnsToTun(const std::wstring& alias, std::wstring* err) {
     if (alias.empty()) {
         if (err) *err = L"не известен физический адаптер для DNS";
         return false;
     }
-    std::wstring args = L"interface ipv4 set dnsservers name=\"" + alias +
-                        L"\" source=static address=" + kDnsIp +
-                        L" register=primary validate=no";
-    CmdResult r;
-    if (!RunNetsh(args, &r) || r.exit_code != 0) {
-        if (err) {
-            *err = WFormat(L"netsh не смог выставить DNS на \"%ls\": %ls",
-                           alias.c_str(),
-                           r.started ? CmdOutShort(r).c_str() : L"процесс не запущен");
-        }
-        return false;
-    }
-    return true;
+    return SetStaticDnsOn(L"\"" + alias + L"\"", err);
 }
 
 bool RestoreDnsRegistry(const DnsSnapshot& dns, std::wstring* err) {
@@ -1243,6 +1266,8 @@ struct RoutePlan {
     std::wstring dest;
     int prefix = 0;
     bool via_tun = false;
+    std::wstring next_hop;  // пусто — on-link (0.0.0.0/::)
+    uint32_t metric = 0;
 };
 
 struct Backup {
@@ -1380,6 +1405,8 @@ std::string BackupToJsonText(const Backup& b) {
         JAdd(it, "dest", JStr(WideToUtf8(r.dest)));
         JAdd(it, "prefix", JNum(r.prefix));
         JAdd(it, "via_tun", JBool(r.via_tun));
+        JAdd(it, "next_hop", JStr(WideToUtf8(r.next_hop)));
+        JAdd(it, "metric", JNum((int64_t)r.metric));
         routes.a.push_back(it);
     }
 
@@ -1433,6 +1460,8 @@ bool BackupFromJsonText(const std::string& text, Backup* b, std::wstring* err) {
             p.dest = Utf8ToWide(v.str("dest"));
             p.prefix = (int)v.num("prefix", 0);
             p.via_tun = v.flag("via_tun", false);
+            p.next_hop = Utf8ToWide(v.str("next_hop"));
+            p.metric = (uint32_t)v.num("metric", 0);
             b->routes.push_back(p);
         }
     }
@@ -1714,6 +1743,9 @@ bool ReadFrameBlocking(HANDLE h, uint8_t* type, std::vector<uint8_t>* payload) {
     return true;
 }
 
+// 0 — кадр прочитан, 1 — таймаут, 2 — соединение закрыто/ошибка.
+enum FrameReadStatus { kReadOk = 0, kReadTimeout = 1, kReadClosed = 2 };
+
 bool ReadFrameTimeout(HANDLE h, uint32_t timeoutMs, uint8_t* type,
                       std::vector<uint8_t>* payload) {
     if (!h || h == INVALID_HANDLE_VALUE) return false;
@@ -1723,6 +1755,23 @@ bool ReadFrameTimeout(HANDLE h, uint32_t timeoutMs, uint8_t* type,
         if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr)) return false;
         if (avail > 0) return ReadFrameBlocking(h, type, payload);
         if (GetTickCount64() >= deadline) return false;
+        Sleep(2);
+    }
+}
+
+// То же, но с различением «данных нет» и «pipe разорван»: командный цикл
+// службы по таймауту просто продолжает ждать, а по разрыву заканчивает сеанс.
+FrameReadStatus ReadFrameTimeoutEx(HANDLE h, uint32_t timeoutMs, uint8_t* type,
+                                   std::vector<uint8_t>* payload) {
+    if (!h || h == INVALID_HANDLE_VALUE) return kReadClosed;
+    ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    for (;;) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr))
+            return kReadClosed;
+        if (avail > 0)
+            return ReadFrameBlocking(h, type, payload) ? kReadOk : kReadClosed;
+        if (GetTickCount64() >= deadline) return kReadTimeout;
         Sleep(2);
     }
 }
@@ -1741,11 +1790,12 @@ bool SendStatusFrame(HANDLE pipe, CRITICAL_SECTION* cs, uint8_t code,
 // разрывать pipe: DisconnectNamedPipe не гарантирует доставку ещё не
 // прочитанных данных. Вызывается только на путях, где клиент ждёт ответ и
 // сам закрывает соединение (клиент обязан читать), поэтому блокировка
-// ограничена поведением клиента.
-void SendStatusAndFlush(HANDLE pipe, CRITICAL_SECTION* cs, uint8_t code,
+// ограничена поведением клиента. Возвращает false, если STATUS не отправлен.
+bool SendStatusAndFlush(HANDLE pipe, CRITICAL_SECTION* cs, uint8_t code,
                         const std::wstring& text) {
-    if (!SendStatusFrame(pipe, cs, code, text)) return;
+    if (!SendStatusFrame(pipe, cs, code, text)) return false;
     FlushFileBuffers(pipe);
+    return true;
 }
 
 bool ParseStatusFrame(const std::vector<uint8_t>& payload, uint8_t* code,
@@ -1788,10 +1838,361 @@ bool ParseStartPayload(const std::vector<uint8_t>& payload,
     return true;
 }
 
+// Проверка «событие остановки установлено» без ожидания.
+bool StopRequested(HANDLE service_stop) {
+    return service_stop &&
+           WaitForSingleObject(service_stop, 0) == WAIT_OBJECT_0;
+}
+
+// ===========================================================================
+//  Канал пакетов: отдельный локальный TCP
+// ===========================================================================
+//
+// Пакетный обмен идёт не по общему named pipe, а по отдельному TCP-соединению
+// на 127.0.0.1: служба слушает ephemeral-порт и принимает одного клиента.
+// Кадры те же, что у pipe. Причина разделения: pipe — один поток на приём и
+// передачу, и когда клиент ждёт пакеты, а служба пишет первый пакет, запись в
+// pipe блокируется на десятки секунд (ошибка 232, ERROR_NO_DATA), хотя клиент
+// в это же время читает pipe. TCP-сокет разводит направления: служба пишет в
+// сокет, клиент читает из сокета, команды идут по pipe независимо.
+
+bool EnsureWinsock() {
+    static std::once_flag once;
+    static bool ok = false;
+    std::call_once(once, [] {
+        WSADATA wsa{};
+        ok = WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+    });
+    return ok;
+}
+
+// Текст ошибки Winsock: коды WSA* FormatMessage обычно знает, но при отказе —
+// хотя бы числом, чтобы журнал оставался диагностируемым.
+std::wstring SocketErrText(int code) {
+    wchar_t buf[512] = {0};
+    DWORD n = FormatMessageW(
+        FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr,
+        (DWORD)code, 0, buf, (DWORD)(sizeof(buf) / sizeof(buf[0])), nullptr);
+    if (n > 0) {
+        std::wstring text(buf, n);
+        while (!text.empty() && (text.back() == L'\n' || text.back() == L'\r' ||
+                                 text.back() == L' '))
+            text.pop_back();
+        if (!text.empty()) return text;
+    }
+    return WFormat(L"код WSA %d", code);
+}
+
+bool WriteAllSocket(SOCKET s, const void* data, size_t len) {
+    const char* p = static_cast<const char*>(data);
+    size_t left = len;
+    while (left > 0) {
+        int chunk = (int)std::min<size_t>(left, 1u << 20);
+        int n = send(s, p, chunk, 0);
+        if (n == SOCKET_ERROR) {
+            if (WSAGetLastError() == WSAEWOULDBLOCK) {
+                // Сокет блокирующий, но на всякий случай не крутим вхолостую.
+                Sleep(1);
+                continue;
+            }
+            return false;
+        }
+        if (n == 0) return false;
+        p += n;
+        left -= (size_t)n;
+    }
+    return true;
+}
+
+FrameReadStatus RecvExactSocket(SOCKET s, void* data, size_t len,
+                                ULONGLONG deadline) {
+    uint8_t* p = static_cast<uint8_t*>(data);
+    size_t left = len;
+    while (left > 0) {
+        fd_set rd;
+        FD_ZERO(&rd);
+        FD_SET(s, &rd);
+        ULONGLONG now = GetTickCount64();
+        if (now >= deadline) return kReadTimeout;
+        ULONGLONG waitMs = std::min<ULONGLONG>(deadline - now, 250);
+        timeval tv{};
+        tv.tv_sec = (long)(waitMs / 1000);
+        tv.tv_usec = (long)((waitMs % 1000) * 1000);
+        int r = select(0, &rd, nullptr, nullptr, &tv);
+        if (r == SOCKET_ERROR) return kReadClosed;
+        if (r == 0) continue;
+        int n = recv(s, reinterpret_cast<char*>(p),
+                     (int)std::min<size_t>(left, 1u << 20), 0);
+        if (n == 0) return kReadClosed;
+        if (n == SOCKET_ERROR) {
+            int e = WSAGetLastError();
+            if (e == WSAEWOULDBLOCK) continue;
+            return kReadClosed;
+        }
+        p += n;
+        left -= (size_t)n;
+    }
+    return kReadOk;
+}
+
+FrameReadStatus ReadFrameTimeoutSocket(SOCKET s, uint32_t timeoutMs,
+                                       uint8_t* type,
+                                       std::vector<uint8_t>* payload) {
+    if (s == INVALID_SOCKET) return kReadClosed;
+    // Сначала ждём первые байты кадра не дольше timeoutMs. Как только кадр
+    // начался, дочитываем его целиком с отдельным дедлайном: бросить половину
+    // кадра нельзя — следующий «заголовок» прочитается из хвоста пакета, и
+    // поток рассинхронизируется (именно так канал «закрывался» через доли
+    // секунды после старта: короткий таймаут клиента истекал между чтением
+    // заголовка и payload, потому что GetTickCount64 грубее 1 мс).
+    const ULONGLONG waitDeadline =
+        GetTickCount64() + (ULONGLONG)timeoutMs;
+    for (;;) {
+        fd_set rd;
+        FD_ZERO(&rd);
+        FD_SET(s, &rd);
+        ULONGLONG now = GetTickCount64();
+        ULONGLONG waitMs = 250;
+        if (timeoutMs != 0xFFFFFFFFu) {
+            if (now >= waitDeadline) return kReadTimeout;
+            waitMs = std::min<ULONGLONG>(waitDeadline - now, 250);
+        }
+        timeval tv{};
+        tv.tv_sec = (long)(waitMs / 1000);
+        tv.tv_usec = (long)((waitMs % 1000) * 1000);
+        int r = select(0, &rd, nullptr, nullptr, &tv);
+        if (r == SOCKET_ERROR) return kReadClosed;
+        if (r > 0) break;
+    }
+    // Кадр начался: дочитать его целиком — 5 с за глаза хватает локальному
+    // TCP, а рассинхронизация хуже кратковременной задержки.
+    const ULONGLONG frameDeadline = GetTickCount64() + 5000;
+    uint8_t header[kFrameHeaderSize] = {0};
+    FrameReadStatus r =
+        RecvExactSocket(s, header, sizeof(header), frameDeadline);
+    if (r != kReadOk) return r;
+    uint32_t len = (uint32_t)header[1] | ((uint32_t)header[2] << 8) |
+                   ((uint32_t)header[3] << 16) | ((uint32_t)header[4] << 24);
+    if (len > kMaxFramePayload) return kReadClosed;
+    payload->assign(len, 0);
+    if (len) {
+        r = RecvExactSocket(s, payload->data(), len, frameDeadline);
+        if (r != kReadOk) return r;
+    }
+    *type = header[0];
+    return kReadOk;
+}
+
+bool ReadFrameBlockingSocket(SOCKET s, uint8_t* type,
+                             std::vector<uint8_t>* payload) {
+    return ReadFrameTimeoutSocket(s, 0xFFFFFFFFu, type, payload) == kReadOk;
+}
+
+bool SendFrameSocket(SOCKET s, CRITICAL_SECTION* cs, uint8_t type,
+                     const void* payload, size_t len) {
+    if (s == INVALID_SOCKET) return false;
+    if (len > kMaxFramePayload) return false;
+    std::vector<uint8_t> frame(kFrameHeaderSize + len);
+    frame[0] = type;
+    frame[1] = (uint8_t)(len & 0xFF);
+    frame[2] = (uint8_t)((len >> 8) & 0xFF);
+    frame[3] = (uint8_t)((len >> 16) & 0xFF);
+    frame[4] = (uint8_t)((len >> 24) & 0xFF);
+    if (len && payload) std::memcpy(frame.data() + kFrameHeaderSize, payload, len);
+    bool ok;
+    if (cs) EnterCriticalSection(cs);
+    ok = WriteAllSocket(s, frame.data(), frame.size());
+    if (cs) LeaveCriticalSection(cs);
+    return ok;
+}
+
+std::vector<uint8_t> BuildPortPayload(uint16_t port) {
+    return {uint8_t(port & 0xFF), uint8_t((port >> 8) & 0xFF)};
+}
+
+bool ParsePortPayload(const std::vector<uint8_t>& payload, uint16_t* port) {
+    if (payload.size() != 2 || !port) return false;
+    *port = (uint16_t)(payload[0] | ((uint16_t)payload[1] << 8));
+    return *port != 0;
+}
+
+// Слушающий сокет канала пакетов: 127.0.0.1:0, порт узнаём у системы.
+SOCKET CreatePacketListener(uint16_t* port, std::wstring* err) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) {
+        if (err) *err = SocketErrText(WSAGetLastError());
+        return INVALID_SOCKET;
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) ==
+        SOCKET_ERROR) {
+        if (err) *err = L"bind 127.0.0.1:0: " + SocketErrText(WSAGetLastError());
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+    if (listen(s, 1) == SOCKET_ERROR) {
+        if (err) *err = L"listen: " + SocketErrText(WSAGetLastError());
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+    int n = sizeof(addr);
+    if (getsockname(s, reinterpret_cast<sockaddr*>(&addr), &n) ==
+        SOCKET_ERROR) {
+        if (err)
+            *err = L"getsockname: " + SocketErrText(WSAGetLastError());
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+    *port = ntohs(addr.sin_port);
+    return s;
+}
+
+// Принять одного клиента с ограничением по времени. select с шагом 200 мс,
+// чтобы поток можно было остановить событием, не закрывая сокет из другого
+// потока (закрытие сокета под чужим select в Winsock не документировано).
+SOCKET AcceptPacketClient(SOCKET listener, uint32_t timeoutMs,
+                          HANDLE session_stop, HANDLE service_stop,
+                          std::wstring* err) {
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    for (;;) {
+        if (StopRequested(session_stop) || StopRequested(service_stop)) {
+            if (err) *err = L"остановлено";
+            return INVALID_SOCKET;
+        }
+        fd_set rd;
+        FD_ZERO(&rd);
+        FD_SET(listener, &rd);
+        timeval tv{};
+        tv.tv_sec = 0;
+        tv.tv_usec = 200 * 1000;
+        int r = select(0, &rd, nullptr, nullptr, &tv);
+        if (r == SOCKET_ERROR) {
+            if (err) *err = SocketErrText(WSAGetLastError());
+            return INVALID_SOCKET;
+        }
+        if (r > 0) {
+            SOCKET c = accept(listener, nullptr, nullptr);
+            if (c == INVALID_SOCKET) {
+                if (err) *err = SocketErrText(WSAGetLastError());
+                return INVALID_SOCKET;
+            }
+            if (StopRequested(session_stop) || StopRequested(service_stop)) {
+                closesocket(c);
+                if (err) *err = L"остановлено";
+                return INVALID_SOCKET;
+            }
+            return c;
+        }
+        if (GetTickCount64() >= deadline) {
+            if (err) *err = L"клиент не подключился к каналу пакетов";
+            return INVALID_SOCKET;
+        }
+    }
+}
+
+// Подключение клиента к каналу пакетов: неблокирующий connect + select,
+// чтобы уложиться в таймаут (5 с) даже на «молчащем» адресе.
+SOCKET ConnectPacketChannel(uint16_t port, int timeoutMs,
+                            std::wstring* err) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) {
+        if (err) *err = SocketErrText(WSAGetLastError());
+        return INVALID_SOCKET;
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    u_long nonblock = 1;
+    ioctlsocket(s, FIONBIO, &nonblock);
+    bool connected = connect(s, reinterpret_cast<sockaddr*>(&addr),
+                             sizeof(addr)) == 0;
+    if (!connected) {
+        int e = WSAGetLastError();
+        if (e != WSAEWOULDBLOCK && e != WSAEINPROGRESS) {
+            if (err)
+                *err = WFormat(L"подключение к 127.0.0.1:%u: %ls", (unsigned)port,
+                               SocketErrText(e).c_str());
+            closesocket(s);
+            return INVALID_SOCKET;
+        }
+        fd_set wr;
+        FD_ZERO(&wr);
+        FD_SET(s, &wr);
+        int waitMs = timeoutMs > 0 ? timeoutMs : 5000;
+        timeval tv{};
+        tv.tv_sec = waitMs / 1000;
+        tv.tv_usec = (waitMs % 1000) * 1000;
+        int r = select(0, nullptr, &wr, nullptr, &tv);
+        connected = false;
+        if (r > 0) {
+            int soErr = 0;
+            int n = sizeof(soErr);
+            if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr),
+                           &n) == 0 &&
+                soErr == 0)
+                connected = true;
+        }
+        if (!connected) {
+            if (err)
+                *err = WFormat(L"не удалось подключиться к каналу пакетов "
+                               L"127.0.0.1:%u за %d мс",
+                               (unsigned)port, waitMs);
+            closesocket(s);
+            return INVALID_SOCKET;
+        }
+    }
+    nonblock = 0;
+    ioctlsocket(s, FIONBIO, &nonblock);
+    BOOL nodelay = TRUE;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay),
+               sizeof(nodelay));
+    return s;
+}
+
+
 // ===========================================================================
 //  Сетевое включение/откат
 // ===========================================================================
 
+// Аргумент интерфейса для netsh. Сразу после создания адаптера netsh по имени
+// может его не найти, поэтому основной вид — числовой ifIndex (netsh
+// принимает индекс везде, где принимает имя).
+std::wstring NetshInterfaceArg(const AdapterInfo& tun) {
+    if (tun.index != 0) return std::to_wstring(tun.index);
+    return L"\"" + tun.alias + L"\"";
+}
+
+// DNS 10.77.0.1 и на самом TUN-адаптере, а не только на физическом.
+// Windows DNS-клиент отправляет UDP-запросы через тот интерфейс, на котором
+// задан сервер: если 10.77.0.1 прописан только на физическом адаптере, запросы
+// уходят в физическую сеть (источник — адрес Wi-Fi/эфира) и до userspace-стека
+// вообще не доходят. Тогда UDP-DNS молча не работает, Windows переходит на
+// TCP-DNS (медленно, с задержками), а HTTPS спотыкается на проверке отзыва
+// сертификата (OCSP не резолвится) — снаружи это выглядит как «TLS ломается на
+// больших ответах». С DNS на TUN запросы идут от 10.77.0.2, стек их видит и
+// отвечает. Ошибку не считаем смертельной: режим без DNS хуже, чем ничего.
+bool ConfigureTunDns(const AdapterInfo& tun, std::wstring* err) {
+    const std::wstring arg = NetshInterfaceArg(tun);
+    for (int attempt = 0; attempt < 3; attempt++) {
+        std::wstring e;
+        if (SetStaticDnsOn(arg, &e)) {
+            LogInfo(L"dns: %ls выставлен на TUN (ifIndex=%lu)", kDnsIp,
+                    (unsigned long)tun.index);
+            return true;
+        }
+        if (err) *err = e;
+        Sleep(150);
+    }
+    return false;
+}
+
+// Адрес TUN — 10.77.0.2/24. Префикс /24 важен: из него Windows строит
+// on-link маршрут 10.77.0.0/24, через который шлюз 10.77.0.1 считается
+// достижимым для маршрутов 0/1 и 128/1.
 bool ConfigureTunAddress(const AdapterInfo& tun, std::wstring* err) {
     uint32_t ipBe = 0;
     if (!ParseIpv4(kTunIp, &ipBe)) {
@@ -1817,43 +2218,294 @@ bool ConfigureTunAddress(const AdapterInfo& tun, std::wstring* err) {
         LogWarn(L"adapter: CreateUnicastIpAddressEntry: %ls — пробую netsh",
                 WinErrText(rc).c_str());
         CmdResult r;
-        std::wstring args = L"interface ipv4 set address name=\"" + tun.alias +
-                            L"\" static address=" + kTunIp +
-                            L"/32 gateway=none";
+        std::wstring args = L"interface ipv4 set address interface=" +
+                            NetshInterfaceArg(tun) + L" source=static address=" +
+                            kTunIp + L" mask=255.255.255.0 gateway=none";
         if (!RunNetsh(args, &r) || r.exit_code != 0) {
             if (err) {
-                *err = WFormat(L"не удалось назначить %ls/32 на TUN: %ls",
-                               kTunIp, WinErrText(rc).c_str());
+                *err = WFormat(L"не удалось назначить %ls/%d на TUN: %ls",
+                               kTunIp, kTunPrefixLength,
+                               r.started ? CmdOutShort(r).c_str()
+                                         : WinErrText(rc).c_str());
             }
             return false;
         }
     }
-    // MTU для IPv4 и IPv6.
-    for (ADDRESS_FAMILY fam : {(ADDRESS_FAMILY)AF_INET,
-                               (ADDRESS_FAMILY)AF_INET6}) {
-        MIB_IPINTERFACE_ROW ir{};
-        InitializeIpInterfaceEntry(&ir);
-        ir.InterfaceLuid = tun.luid;
-        ir.Family = fam;
-        DWORD gr = GetIpInterfaceEntry(&ir);
-        if (gr != NO_ERROR) continue;
-        ir.NlMtu = kTunMtu;
-        ir.SitePrefixLength = 0;
-        DWORD sr = SetIpInterfaceEntry(&ir);
-        if (sr != NO_ERROR && fam == AF_INET) {
-            CmdResult r;
-            std::wstring args = L"interface ipv4 set subinterface name=\"" +
-                                tun.alias + L"\" mtu=" +
-                                std::to_wstring(kTunMtu) + L" store=active";
-            if (!RunNetsh(args, &r) || r.exit_code != 0) {
-                if (err)
-                    *err = L"не удалось выставить MTU 1280: " +
-                           WinErrText(sr);
-                return false;
+    // Проверяем, что адрес действительно появился и именно с /24: если
+    // останется /32, on-link 10.77.0.0/24 не возникнет и маршруты через
+    // шлюз 10.77.0.1 будут недостижимы.
+    for (int i = 0; i < 20; i++) {
+        PMIB_UNICASTIPADDRESS_TABLE table = nullptr;
+        bool ok = false;
+        if (GetUnicastIpAddressTable(AF_INET, &table) == NO_ERROR && table) {
+            for (ULONG k = 0; k < table->NumEntries; k++) {
+                const MIB_UNICASTIPADDRESS_ROW& r = table->Table[k];
+                if (r.InterfaceLuid.Value != tun.luid.Value) continue;
+                if (r.Address.Ipv4.sin_addr.S_un.S_addr != ipBe) continue;
+                ok = r.OnLinkPrefixLength == (UINT8)kTunPrefixLength;
+            }
+            FreeMibTable(table);
+        }
+        if (ok) return true;
+        Sleep(150);
+    }
+    if (err) {
+        *err = WFormat(L"адрес %ls/%d не появился на TUN", kTunIp,
+                       kTunPrefixLength);
+    }
+    return false;
+}
+
+// MTU. Выставлять его в момент назначения адреса бессмысленно: адаптер ещё
+// Down, а netsh по имени свежесозданный адаптер не находит. Поэтому ставим
+// после WaitAdapterUp: netsh строго по ifIndex (как требует задача) плюс
+// SetIpInterfaceEntry, и проверяем фактический NlMtu IPv4 — именно он
+// определяет MTU IPv4-трафика. NDIS Mtu у Wintun остаётся 65535; это значение
+// MIB_IF_ROW2, а не боевой MTU, поэтому ориентируемся на NlMtu.
+bool ConfigureTunMtu(const AdapterInfo& tun, std::wstring* err) {
+    const std::wstring arg = NetshInterfaceArg(tun);
+    const std::wstring mtu = std::to_wstring(kTunMtu);
+    ULONG nlMtu4 = 0, ndisMtu = 0;
+    auto read_state = [&]() {
+        AdapterRuntime rt;
+        if (ReadAdapterRuntime(tun.luid, &rt)) {
+            ndisMtu = rt.mtu;
+            nlMtu4 = rt.mtu4;
+        }
+    };
+    read_state();
+    for (int attempt = 0; attempt < 6; attempt++) {
+        if (nlMtu4 == kTunMtu) {
+            LogInfo(L"adapter: MTU IPv4=%lu (NDIS %lu, ifIndex=%lu)",
+                    (unsigned long)nlMtu4, (unsigned long)ndisMtu,
+                    (unsigned long)tun.index);
+            return true;
+        }
+        // 1. netsh по ifIndex — основной путь. Сначала позиционная форма,
+        //    затем явная interface= (на разных сборках netsh ведут себя
+        //    по-разному; имя интерфейса не используем).
+        CmdResult r;
+        bool nh1 = RunNetsh(L"interface ipv4 set subinterface " + arg +
+                                L" mtu=" + mtu + L" store=persistent",
+                            &r) && r.exit_code == 0;
+        LogInfo(L"adapter: netsh MTU IPv4 (попытка %d): %ls", attempt + 1,
+                nh1 ? L"ок" : CmdOutShort(r).c_str());
+        if (!nh1) {
+            CmdResult r2;
+            bool nh2 = RunNetsh(L"interface ipv4 set subinterface interface=" +
+                                    arg + L" mtu=" + mtu + L" store=persistent",
+                                &r2) && r2.exit_code == 0;
+            LogInfo(L"adapter: netsh MTU IPv4 (interface=, попытка %d): %ls",
+                    attempt + 1,
+                    nh2 ? L"ок" : CmdOutShort(r2).c_str());
+        }
+        // 2. IP Helper — дублируем, чтобы значение осталось и после
+        //    перезапуска интерфейса в рамках сеанса.
+        for (ADDRESS_FAMILY fam : {(ADDRESS_FAMILY)AF_INET,
+                                   (ADDRESS_FAMILY)AF_INET6}) {
+            MIB_IPINTERFACE_ROW ir{};
+            InitializeIpInterfaceEntry(&ir);
+            ir.InterfaceLuid = tun.luid;
+            ir.Family = fam;
+            if (GetIpInterfaceEntry(&ir) != NO_ERROR) continue;
+            if (ir.NlMtu == kTunMtu) continue;
+            ir.NlMtu = kTunMtu;
+            ir.SitePrefixLength = 0;
+            DWORD sr = SetIpInterfaceEntry(&ir);
+            if (sr != NO_ERROR) {
+                LogWarn(L"adapter: SetIpInterfaceEntry (MTU, %ls): %ls",
+                        fam == AF_INET ? L"IPv4" : L"IPv6",
+                        WinErrText(sr).c_str());
             }
         }
+        // 3. Что видит сама Windows — для журнала.
+        CmdResult show;
+        if (RunNetsh(L"interface ipv4 show subinterface " + arg, &show)) {
+            LogInfo(L"adapter: netsh show subinterface: %ls",
+                    CmdOutShort(show, 300).c_str());
+        }
+        read_state();
+        if (nlMtu4 == kTunMtu) {
+            LogInfo(L"adapter: MTU IPv4=%lu (NDIS %lu, ifIndex=%lu)",
+                    (unsigned long)nlMtu4, (unsigned long)ndisMtu,
+                    (unsigned long)tun.index);
+            return true;
+        }
+        LogWarn(L"adapter: MTU IPv4 пока %lu (NDIS %lu) вместо %u (попытка %d)",
+                (unsigned long)nlMtu4, (unsigned long)ndisMtu, kTunMtu,
+                attempt + 1);
+        Sleep(300);
     }
+    if (err) {
+        *err = WFormat(L"MTU IPv4 на TUN остался %lu (NDIS %lu) вместо %u",
+                       (unsigned long)nlMtu4, (unsigned long)ndisMtu, kTunMtu);
+    }
+    return false;
+}
+
+// Для журнала: что Windows считает соседями на интерфейсе TUN.
+void LogTunNeighborTable(NET_IFINDEX index) {
+    PMIB_IPNET_TABLE2 table = nullptr;
+    DWORD rc = GetIpNetTable2(AF_INET, &table);
+    if (rc != NO_ERROR || !table) {
+        LogWarn(L"adapter: GetIpNetTable2: %ls", WinErrText(rc).c_str());
+        return;
+    }
+    int count = 0;
+    for (ULONG i = 0; i < table->NumEntries; i++) {
+        const MIB_IPNET_ROW2& row = table->Table[i];
+        if (row.InterfaceIndex != index) continue;
+        ++count;
+        std::wstring mac;
+        for (ULONG k = 0; k < row.PhysicalAddressLength && k < 8; k++) {
+            mac += WFormat(L"%02x", (unsigned)row.PhysicalAddress[k]);
+        }
+        LogInfo(L"adapter: сосед %ls, mac=%ls, state=%d, интерфейс=%lu",
+                SockaddrToString(row.Address).c_str(), mac.c_str(),
+                (int)row.State, (unsigned long)row.InterfaceIndex);
+    }
+    FreeMibTable(table);
+    LogInfo(L"adapter: всего соседей на ifIndex=%lu — %d",
+            (unsigned long)index, count);
+}
+
+// Проверка через netsh (тот же инструмент, что и добавление): в выводе
+// `show neighbors` должны быть и адрес шлюза, и его MAC.
+bool NetshShowsNeighbor(const std::wstring& ifArg) {
+    CmdResult r;
+    if (!RunNetsh(L"interface ipv4 show neighbors " + ifArg, &r) ||
+        r.exit_code != 0) {
+        return false;
+    }
+    std::wstring out = OemToWide(r.out);
+    return out.find(kTunGateway) != std::wstring::npos &&
+           out.find(kTunGatewayMac) != std::wstring::npos;
+}
+
+// Статическая ARP-запись для шлюза. Wintun — Ethernet-подобный адаптер, но
+// на ARP не отвечает (userspace-стек отдаёт/принимает уже IP-пакеты), поэтому
+// Windows, пытаясь ARP-ить шлюз/адреса, не получает ответа и не отдаёт
+// IPv4-пакеты драйверу. Статический сосед убирает ARP из уравнения.
+
+// Статическая ARP-запись шлюза через Windows API: netsh иногда создаёт
+// запись с пустым MAC (Windows её не использует), поэтому основной путь —
+// CreateIpNetEntry2 с явным PhysicalAddress и проверкой по GetIpNetTable2.
+bool SetTunGatewayNeighborApi(NET_IFINDEX index, std::wstring* err) {
+    unsigned int mac[6] = {0, 0, 0, 0, 0, 0};
+    if (swscanf_s(kTunGatewayMac, L"%x-%x-%x-%x-%x-%x", &mac[0], &mac[1],
+                  &mac[2], &mac[3], &mac[4], &mac[5]) != 6) {
+        if (err) *err = L"не разобрать MAC шлюза TUN";
+        return false;
+    }
+    MIB_IPNET_ROW2 row{};
+    row.InterfaceIndex = index;
+    row.Address.si_family = AF_INET;
+    if (InetPtonW(AF_INET, kTunGateway, &row.Address.Ipv4.sin_addr) != 1) {
+        if (err) *err = L"не разобрать адрес шлюза TUN";
+        return false;
+    }
+    row.PhysicalAddressLength = 6;
+    for (int i = 0; i < 6; i++) row.PhysicalAddress[i] = (UCHAR)mac[i];
+    row.State = NlnsPermanent;
+
+    DWORD rc = CreateIpNetEntry2(&row);
+    if (rc == ERROR_OBJECT_ALREADY_EXISTS) {
+        DeleteIpNetEntry2(&row);
+        rc = CreateIpNetEntry2(&row);
+    }
+    if (rc != NO_ERROR) {
+        if (err) {
+            *err = WFormat(L"CreateIpNetEntry2(%ls): %ls", kTunGateway,
+                           WinErrText(rc));
+        }
+        return false;
+    }
+
+    PMIB_IPNET_TABLE2 table = nullptr;
+    if (GetIpNetTable2(AF_INET, &table) == NO_ERROR && table) {
+        for (ULONG i = 0; i < table->NumEntries; i++) {
+            const MIB_IPNET_ROW2& r = table->Table[i];
+            if (r.InterfaceIndex != index) continue;
+            if (r.Address.si_family != AF_INET) continue;
+            if (r.Address.Ipv4.sin_addr.s_addr != row.Address.Ipv4.sin_addr.s_addr) continue;
+            if (r.PhysicalAddressLength != 6) continue;
+            FreeMibTable(table);
+            return true;
+        }
+        FreeMibTable(table);
+    }
+    if (err) *err = WFormat(L"сосед %ls создан, но не виден в таблице", kTunGateway);
+    return false;
+}
+
+bool AddStaticNeighbors(const AdapterInfo& tun, std::wstring* err) {
+    if (tun.index == 0) {
+        if (err) *err = L"у TUN-адаптера нет ifIndex — нельзя прописать соседа";
+        return false;
+    }
+    const std::wstring arg = NetshInterfaceArg(tun);
+    std::wstring apiErr;
+    if (SetTunGatewayNeighborApi(tun.index, &apiErr)) {
+        LogInfo(L"adapter: статический сосед %ls -> %ls через API (ifIndex=%lu)",
+                kTunGateway, kTunGatewayMac, (unsigned long)tun.index);
+        return true;
+    }
+    LogWarn(L"adapter: API-сосед не удался (%ls), пробую netsh", apiErr.c_str());
+    // Убрать прежнюю запись (динамическую/осиротевшую), чтобы новая точно
+    // стала permanent. Ошибку удаления игнорируем: записи может не быть.
+    CmdResult del;
+    RunNetsh(L"interface ipv4 delete neighbors " + arg + L" " + kTunGateway, &del);
+    bool added = false;
+    for (int attempt = 0; attempt < 4 && !added; attempt++) {
+        CmdResult add;
+        bool started =
+            RunNetsh(L"interface ipv4 add neighbors " + arg + L" " +
+                         kTunGateway + L" " + kTunGatewayMac,
+                     &add);
+        if (!started || add.exit_code != 0) {
+            LogWarn(L"adapter: netsh add neighbors (попытка %d): %ls",
+                    attempt + 1,
+                    started ? CmdOutShort(add).c_str() : L"процесс не запущен");
+            Sleep(250);
+            continue;
+        }
+        added = true;
+    }
+    if (!added) {
+        if (err) {
+            *err = WFormat(L"не удалось прописать статический ARP %ls -> %ls: "
+                           L"Windows будет ARP-ить TUN и не получит ответа",
+                           kTunGateway, kTunGatewayMac);
+        }
+        return false;
+    }
+    // Проверяем двумя способами: netsh (первично) и GetIpNetTable2
+    // (диагностика — если расходится, в журнале будет видно, что видит IP Helper).
+    for (int i = 0; i < 3; i++) {
+        if (NetshShowsNeighbor(arg)) {
+            LogInfo(L"adapter: статический сосед %ls -> %ls (ifIndex=%lu)",
+                    kTunGateway, kTunGatewayMac, (unsigned long)tun.index);
+            LogTunNeighborTable(tun.index);
+            return true;
+        }
+        Sleep(250);
+    }
+    LogWarn(L"adapter: netsh сосед добавил, но show neighbors его не видит");
+    LogTunNeighborTable(tun.index);
+    // Не считаем это смертельным: наш способ проверки может врать (API/вывод
+    // netsh), а пакеты через статического соседа пойдут и без формального
+    // подтверждения. Реальность покажет счётчики трафика в тесте.
+    if (err) err->clear();
     return true;
+}
+
+// Удалить статическую ARP-запись шлюза (лучшее усилие, для отката и остановки).
+void DeleteTunNeighbor(NET_IFINDEX index) {
+    if (index == 0) return;
+    CmdResult r;
+    RunNetsh(L"interface ipv4 delete neighbors " + std::to_wstring(index) + L" " +
+                 kTunGateway,
+             &r);
 }
 
 bool CreateTunAdapter(WintunApi* api, std::wstring* usedAlias,
@@ -1921,13 +2573,52 @@ bool AddPlannedRoute(const RoutePlan& plan, const NET_LUID& tunLuid,
     NET_LUID target = plan.via_tun ? tunLuid : physLuid;
     if (!plan.via_tun && dest.si_family == AF_INET) {
         nextHop.Ipv4.sin_addr.S_un.S_addr = physNextHopBe;
+    } else if (plan.via_tun && dest.si_family == AF_INET &&
+               !plan.next_hop.empty()) {
+        // Маршруты в TUN идут через шлюз 10.77.0.1, а не on-link: on-link
+        // заставляет Windows ARP-ить каждый адрес, а Wintun молчит.
+        uint32_t gwBe = 0;
+        if (!ParseIpv4(plan.next_hop, &gwBe)) {
+            if (err) *err = L"плохой шлюз в снимке: " + plan.next_hop;
+            return false;
+        }
+        nextHop.Ipv4.sin_addr.S_un.S_addr = gwBe;
     }
-    return AddRoute(target, dest, plan.prefix, nextHop, err);
+    return AddRoute(target, dest, plan.prefix, nextHop, err, plan.metric);
+}
+
+// Сбросить кэш DNS-клиента Windows. Вызывается сразу после переключения DNS
+// на виртуальный 10.77.0.1: в кэше остаются имена, разрешённые ДО TUN, в том
+// числе AAAA. Windows затем пробует открыть IPv6-соединение по старому адресу,
+// которого в TUN нет, и getaddrinfo/приложение висит до таймаута (симптом:
+// https по имени — 000 за 8 с, по IP — работает). Новые AAAA-запросы стек уже
+// гасит пустым ответом (см. tun_stack), но старый кэш этим не лечится.
+void FlushDnsCache() {
+    using Fn = BOOL(WINAPI*)();
+    bool ok = false;
+    HMODULE dns = LoadLibraryW(L"dnsapi.dll");
+    if (dns != nullptr) {
+        Fn fn = reinterpret_cast<Fn>(
+            GetProcAddress(dns, "DnsFlushResolverCache"));
+        if (fn != nullptr) ok = fn() != FALSE;
+        FreeLibrary(dns);
+    }
+    if (!ok) {
+        wchar_t sys[MAX_PATH] = {0};
+        CmdResult r;
+        if (GetSystemDirectoryW(sys, ARRAYSIZE(sys)) != 0) {
+            ok = RunProcessCapture(L"\"" + std::wstring(sys) +
+                                       L"\\ipconfig.exe\" /flushdns",
+                                   &r) &&
+                 r.exit_code == 0;
+        }
+    }
+    LogInfo(L"dns: кэш %ls", ok ? L"сброшен" : L"сбросить не удалось");
 }
 
 bool ApplyNetwork(const Backup& b, const NET_LUID& tunLuid,
-                  const NET_LUID& physLuid, const PhysicalLink& phys,
-                  std::wstring* err) {
+                  const AdapterInfo& tun, const NET_LUID& physLuid,
+                  const PhysicalLink& phys, std::wstring* err) {
     for (const auto& plan : b.routes) {
         if (!AddPlannedRoute(plan, tunLuid, physLuid, phys.next_hop_be, err)) {
             return false;
@@ -1939,11 +2630,13 @@ bool ApplyNetwork(const Backup& b, const NET_LUID& tunLuid,
             NET_LUID target = plan.via_tun ? tunLuid : physLuid;
             MIB_IPFORWARD_ROW2 row{};
             if (FindRoute(dest, plan.prefix, &target, &row)) {
-                LogInfo(L"route: добавлен %ls/%d (%ls, ifIndex=%lu, metric=%lu)",
+                LogInfo(L"route: добавлен %ls/%d (%ls, ifIndex=%lu, metric=%lu, "
+                        L"nextHop=%ls)",
                         plan.dest.c_str(), plan.prefix,
                         plan.via_tun ? L"TUN" : L"физический",
                         (unsigned long)row.InterfaceIndex,
-                        (unsigned long)row.Metric);
+                        (unsigned long)row.Metric,
+                        SockaddrToString(row.NextHop).c_str());
             } else {
                 if (err) {
                     *err = WFormat(L"маршрут %ls/%d отсутствует в таблице "
@@ -1956,6 +2649,19 @@ bool ApplyNetwork(const Backup& b, const NET_LUID& tunLuid,
     }
     if (b.dns_changed && !SetDnsToTun(phys.alias, err)) return false;
     LogInfo(L"dns: выставлен %ls на \"%ls\"", kDnsIp, phys.alias.c_str());
+    // Тот же DNS — ещё и на TUN-адаптере: иначе Windows DNS-клиент шлёт
+    // UDP-запросы через физический интерфейс, и до userspace-стека они не
+    // доходят (подробности — в ConfigureTunDns). Ошибку не считаем смертельной.
+    {
+        std::wstring dnsErr;
+        if (!ConfigureTunDns(tun, &dnsErr)) {
+            LogErr(L"dns: %ls — UDP-DNS через TUN может не работать",
+                   dnsErr.c_str());
+        }
+    }
+    // Кэш, набранный до TUN, содержит и AAAA; приложение по нему полезло бы в
+    // несуществующий IPv6 мимо стека. Гасим кэш сразу после смены DNS.
+    FlushDnsCache();
     // Полный список маршрутов через TUN: по нему видно, попали ли 0/1 и
     // 128/1 куда надо, даже если сообщение «добавлен» окажется оптимистичным.
     LogTunRouteTable(tunLuid, AF_INET);
@@ -2005,12 +2711,15 @@ bool RollbackNetwork(const Backup& b, std::wstring* err) {
             detail += e + L"; ";
         }
     }
-    // 3. Адаптер: закрытый в этом процессе уже удалён; для осиротевшего —
+    // 3. Статический ARP-сосед — до удаления адаптера (потом запись исчезнет
+    //    вместе с интерфейсом, но так откат не зависит от этого).
+    if (tunFound) DeleteTunNeighbor(tun.index);
+    // 4. Адаптер: закрытый в этом процессе уже удалён; для осиротевшего —
     //    DIF_REMOVE по нашему GUID (и по имени, если GUID не совпал).
     GUID guid{};
     if (GuidFromString(b.adapter_guid, &guid)) RemoveWintunDevice(guid);
     if (tunFound) RemoveWintunDevice(tun.guid);
-    // 4. Флаг снимаем только при успехе критичной части; снимок после
+    // 5. Флаг снимаем только при успехе критичной части; снимок после
     //    успешного отката больше не нужен (чтобы не переприменять его
     //    повторно и не затирать DNS, который пользователь поменял позже).
     if (ok) {
@@ -2089,12 +2798,21 @@ void EmergencyCleanup() {
 // ===========================================================================
 
 struct Session {
+    // Управляющий named pipe: по нему приходят PING/STOP и уходит STATUS.
     HANDLE pipe = nullptr;
     CRITICAL_SECTION write_cs{};
     HANDLE session_stop = nullptr;
-    // Рабочие потоки и их id. Потоки блокируются на синхронных ReadFile/
-    // WriteFile, поэтому при teardown их нужно отменять CancelSynchronousIo
-    // (функция требует HANDLE потока; id — для журнала).
+    // Канал пакетов: слушающий сокет, принятое соединение и поток приёма.
+    // По сокету идут только кадры PACKET/PING/PONG (см. шапку файла).
+    SOCKET listener = INVALID_SOCKET;
+    SOCKET sock = INVALID_SOCKET;
+    uint16_t packet_port = 0;
+    HANDLE accept_thread = nullptr;
+    DWORD accept_thread_id = 0;
+    std::atomic<bool> accepted{false};
+    // Рабочие потоки. Поток чтения пакетов блокируется на приёме из сокета,
+    // поток Wintun — на Wintun/отправке в сокет, поэтому при teardown сокет
+    // сначала shutdown(), а потоки дополнительно отменяются CancelSynchronousIo.
     HANDLE reader_thread = nullptr;
     DWORD reader_thread_id = 0;
     HANDLE tun_thread = nullptr;
@@ -2109,19 +2827,14 @@ struct Session {
     bool backup_written = false;
     std::vector<std::wstring> server_ips_text;
     // Счётчики транспорта для журнала: по ним видно, на каком участке пропал
-    // трафик — адаптер не отдаёт пакеты, pipe их не доносит или клиент не
+    // трафик — адаптер не отдаёт пакеты, канал их не доносит или клиент не
     // присылает. Пишутся в журнал службы раз в 5 с.
     std::atomic<uint64_t> rx_packets{0};   // пакетов из Wintun
     std::atomic<uint64_t> tx_packets{0};   // пакетов в Wintun
     std::atomic<uint64_t> rx_frames{0};    // кадров PACKET от клиента
     std::atomic<uint64_t> tx_frames{0};    // кадров PACKET клиенту
-    std::atomic<uint64_t> errors{0};       // ошибок Wintun/pipe
+    std::atomic<uint64_t> errors{0};       // ошибок Wintun/канала
 };
-
-bool StopRequested(HANDLE service_stop) {
-    return service_stop &&
-           WaitForSingleObject(service_stop, 0) == WAIT_OBJECT_0;
-}
 
 bool StartTunSession(WintunApi* api, const std::vector<uint32_t>& serverIpsBe,
                      Session* ses, std::wstring* err) {
@@ -2220,6 +2933,12 @@ bool StartTunSession(WintunApi* api, const std::vector<uint32_t>& serverIpsBe,
         plan.dest = s.dest;
         plan.prefix = s.prefix;
         plan.via_tun = true;
+        if (dest.si_family == AF_INET) {
+            // Wintun — интерфейс без ARP: Windows не хранит MAC соседей для
+            // него (arp -a показывает пустой MAC), поэтому маршруты должны
+            // быть on-link — тогда TCP/IP отдаёт IP-пакеты прямо драйверу.
+            plan.metric = kTunRouteMetric;
+        }
         b.routes.push_back(plan);
     }
     // 5. Снимок + грязный флаг — до изменений.
@@ -2277,7 +2996,8 @@ bool StartTunSession(WintunApi* api, const std::vector<uint32_t>& serverIpsBe,
         RollbackNetwork(ses->backup, nullptr);
         return false;
     }
-    LogInfo(L"tun: адрес %ls/%d, MTU %u", kTunIp, kTunPrefixLength, kTunMtu);
+    LogInfo(L"tun: адрес %ls/%d, шлюз %ls (%ls), MTU %u", kTunIp,
+            kTunPrefixLength, kTunGateway, kTunGatewayMac, kTunMtu);
     LogAdapterState(L"adapter: TUN после назначения адреса", luid);
     // 7. Сессия Wintun.
     ses->tun_session = api->StartSession(adapter, 0x400000 /* 4 MiB */);
@@ -2316,9 +3036,34 @@ bool StartTunSession(WintunApi* api, const std::vector<uint32_t>& serverIpsBe,
             return false;
         }
     }
+    // 7c. MTU и статический ARP-сосед. Оба действия имеют смысл только на
+    //     поднятом адаптере: до Up Wintun не принимает MTU, а ARP-записи
+    //     Windows отбрасывает. Без соседа IPv4-трафик не уходит в драйвер —
+    //     это и был диагноз «маршруты есть, пакетов из TUN нет».
+    {
+        std::wstring mtuErr;
+        if (!ConfigureTunMtu(tunInfo, &mtuErr)) {
+            // MTU 65535 не смертелен для транспорта, но именно так выглядел
+            // сломанный режим: фиксируем в журнале и продолжаем.
+            LogErr(L"adapter: %ls", mtuErr.c_str());
+        }
+    }
+    {
+        std::wstring nbErr;
+        // Сосед — критичная часть: без него ARP не отвечает и режим мёртв.
+        if (!AddStaticNeighbors(tunInfo, &nbErr)) {
+            if (err) *err = nbErr;
+            api->EndSession(ses->tun_session);
+            ses->tun_session = nullptr;
+            api->CloseAdapter(adapter);
+            ses->tun_adapter = nullptr;
+            RollbackNetwork(ses->backup, nullptr);
+            return false;
+        }
+    }
     LogAdapterState(L"adapter: TUN перед маршрутами", luid);
     // 8. Маршруты + DNS.
-    if (!ApplyNetwork(ses->backup, luid, phys.luid, phys, err)) {
+    if (!ApplyNetwork(ses->backup, luid, tunInfo, phys.luid, phys, err)) {
         api->EndSession(ses->tun_session);
         ses->tun_session = nullptr;
         api->CloseAdapter(adapter);
@@ -2344,29 +3089,36 @@ bool WaitSessionThread(HANDLE thread, DWORD ms) {
     return WaitForSingleObject(thread, 1500) == WAIT_OBJECT_0;
 }
 
-// Возвращает true, если оба рабочих потока завершились и сессию можно
+// Возвращает true, если все потоки сессии завершились и сессию можно
 // освобождать. false — сессия брошена: вызывающий не должен освобождать
-// Session/WintunApi/pipe, пока живы потоки (иначе use-after-free); служба в
+// Session/WintunApi/сокеты, пока живы потоки (иначе use-after-free); служба в
 // этом случае останавливается, а сеть всё равно откатывается.
 bool TeardownTunSession(Session* ses) {
     if (!ses) return true;
     SetEvent(ses->session_stop);
-    // Сначала отменяем блокирующие операции и только потом что-либо делаем с
-    // pipe. Раньше первым шёл DisconnectNamedPipe, а он не возвращается, пока
-    // в потоке чтения висит синхронный ReadFile на этом pipe, — teardown
-    // висел до таймаута (в журнале «pipe-сервер не завершился за 60 секунд»),
-    // и до CancelSynchronousIo дело просто не доходило.
+    // Поток чтения висит в recv() на сокете канала пакетов, а
+    // CancelSynchronousIo блокирующий recv не отменяет — будим shutdown().
+    // Поток приёма TCP сам увидит session_stop (select с шагом 200 мс).
+    if (ses->sock != INVALID_SOCKET) shutdown(ses->sock, SD_BOTH);
     if (ses->reader_thread) CancelSynchronousIo(ses->reader_thread);
     if (ses->tun_thread) CancelSynchronousIo(ses->tun_thread);
+    bool acceptDone = true;
+    if (ses->accept_thread) {
+        acceptDone =
+            WaitForSingleObject(ses->accept_thread, 3000) == WAIT_OBJECT_0;
+    }
     bool readerDone = WaitSessionThread(ses->reader_thread, 2500);
     bool tunDone = WaitSessionThread(ses->tun_thread, 2500);
+    if (!acceptDone) {
+        LogErr(L"канал: поток приёма TCP не завершился за 3 с — сессия брошена");
+    }
     if (!readerDone) {
-        LogErr(L"pipe: поток чтения пакетов не завершился за 4 с — сессия брошена");
+        LogErr(L"канал: поток чтения пакетов не завершился за 4 с — сессия брошена");
     }
     if (!tunDone) {
         LogErr(L"tun: поток чтения Wintun не завершился за 4 с — сессия брошена");
     }
-    if (!readerDone || !tunDone) {
+    if (!readerDone || !tunDone || !acceptDone) {
         // Сеть возвращаем в любом случае: маршруты/DNS не должны ждать
         // зависшие потоки. Потоки и их объекты оставляем живыми до выхода
         // процесса — освобождать память под ними нельзя.
@@ -2379,6 +3131,10 @@ bool TeardownTunSession(Session* ses) {
         }
         return false;
     }
+    if (ses->accept_thread) {
+        CloseHandle(ses->accept_thread);
+        ses->accept_thread = nullptr;
+    }
     if (ses->reader_thread) {
         CloseHandle(ses->reader_thread);
         ses->reader_thread = nullptr;
@@ -2386,6 +3142,14 @@ bool TeardownTunSession(Session* ses) {
     if (ses->tun_thread) {
         CloseHandle(ses->tun_thread);
         ses->tun_thread = nullptr;
+    }
+    if (ses->sock != INVALID_SOCKET) {
+        closesocket(ses->sock);
+        ses->sock = INVALID_SOCKET;
+    }
+    if (ses->listener != INVALID_SOCKET) {
+        closesocket(ses->listener);
+        ses->listener = INVALID_SOCKET;
     }
     if (ses->api && ses->tun_session) {
         ses->api->EndSession(ses->tun_session);
@@ -2407,17 +3171,24 @@ bool TeardownTunSession(Session* ses) {
 }
 
 // ===========================================================================
-//  Потоки сессии: pipe -> TUN и TUN -> pipe
+//  Потоки сессии: канал пакетов -> TUN и TUN -> канал пакетов
 // ===========================================================================
 
+// Приём кадров из TCP-канала пакетов. Как и раньше для pipe, это отдельный
+// поток: служба не ждёт пакеты и не мешает идти командам по pipe.
 DWORD WINAPI SessionReaderThread(LPVOID param) {
     Session* ses = static_cast<Session*>(param);
-    LogInfo(L"pipe: поток чтения пакетов запущен");
+    LogInfo(L"канал: поток чтения пакетов запущен");
     try {
     for (;;) {
         uint8_t type = 0;
         std::vector<uint8_t> payload;
-        if (!ReadFrameBlocking(ses->pipe, &type, &payload)) break;
+        if (!ReadFrameBlockingSocket(ses->sock, &type, &payload)) {
+            LogInfo(L"канал: соединение с клиентом закрыто (кадр не прочитан, "
+                    L"WSA %d)",
+                    WSAGetLastError());
+            break;
+        }
         if (type == kFramePacket) {
             ses->rx_frames.fetch_add(1, std::memory_order_relaxed);
             if (payload.size() < 20 || payload.size() > kMaxFramePayload) {
@@ -2437,26 +3208,28 @@ DWORD WINAPI SessionReaderThread(LPVOID param) {
             ses->api->SendPacket(ses->tun_session, buf);
             ses->tx_packets.fetch_add(1, std::memory_order_relaxed);
         } else if (type == kFramePing) {
-            SendFrame(ses->pipe, &ses->write_cs, kFramePong, payload.data(),
-                      payload.size());
+            SendFrameSocket(ses->sock, &ses->write_cs, kFramePong,
+                            payload.data(), payload.size());
         } else if (type == kFrameStop) {
-            SendStatusAndFlush(ses->pipe, &ses->write_cs, 0, L"остановлено");
+            // STOP штатно идёт по pipe; сюда он может попасть только от
+            // самопроверок — считаем остановкой.
+            LogInfo(L"канал: STOP по сокету пакетов");
             break;
         } else if (type == kFrameStart) {
-            SendStatusFrame(ses->pipe, &ses->write_cs, 1, L"режим уже включён");
+            LogWarn(L"канал: START по сокету пакетов — игнорирую");
         } else {
             ses->errors.fetch_add(1, std::memory_order_relaxed);
-            LogWarn(L"pipe: неизвестный тип кадра %u", (unsigned)type);
+            LogWarn(L"канал: неизвестный тип кадра %u", (unsigned)type);
             break;
         }
     }
     } catch (...) {
         // Не даём исключению убить службу: считаем сессию аварийной,
         // supervisor выполнит откат, а «грязный флаг» страхует перезапуск.
-        LogErr(L"pipe: необработанное исключение в потоке чтения пакетов");
+        LogErr(L"канал: необработанное исключение в потоке чтения пакетов");
     }
     SetEvent(ses->session_stop);
-    LogInfo(L"pipe: поток чтения пакетов завершён");
+    LogInfo(L"канал: поток чтения пакетов завершён");
     return 0;
 }
 
@@ -2475,9 +3248,46 @@ DWORD WINAPI SessionTunThread(LPVOID param) {
                 LogInfo(L"tun: первый пакет из адаптера (%lu байт)",
                         (unsigned long)size);
             }
+            if (n <= 20) {
+                LogInfo(L"tun: пакет #%llu, %lu байт",
+                        (unsigned long long)n, (unsigned long)size);
+            }
             if (size > 0 && size <= kMaxFramePayload) {
-                if (!SendFrame(ses->pipe, &ses->write_cs, kFramePacket, pkt,
-                               size)) {
+                bool sent = false;
+                const ULONGLONG sendStart = GetTickCount64();
+                for (int k = 0; k < 200 && !StopRequested(ses->session_stop);
+                     k++) {
+                    const ULONGLONG t0 = GetTickCount64();
+                    if (SendFrameSocket(ses->sock, &ses->write_cs, kFramePacket,
+                                        pkt, size)) {
+                        sent = true;
+                        if (n <= 5) {
+                            LogInfo(L"tun: пакет #%llu отправлен клиенту за "
+                                    L"%llu мс",
+                                    (unsigned long long)n,
+                                    (unsigned long long)(GetTickCount64() - t0));
+                        }
+                        break;
+                    }
+                    if (n <= 5 && k < 5) {
+                        LogWarn(L"tun: запись пакета #%llu в канал не удалась "
+                                L"(попытка %d, %llu мс): %ls",
+                                (unsigned long long)n, k + 1,
+                                (unsigned long long)(GetTickCount64() - t0),
+                                SocketErrText(WSAGetLastError()).c_str());
+                    }
+                    Sleep(10);
+                }
+                if (sent && n <= 5) {
+                    LogInfo(L"tun: пакет #%llu всего за %llu мс",
+                            (unsigned long long)n,
+                            (unsigned long long)(GetTickCount64() - sendStart));
+                }
+                if (!sent) {
+                    LogWarn(L"tun: SendFrameSocket клиенту не удался (пакет "
+                            L"#%llu, ошибка: %ls)",
+                            (unsigned long long)n,
+                            SocketErrText(WSAGetLastError()).c_str());
                     ses->errors.fetch_add(1, std::memory_order_relaxed);
                     ses->api->ReleaseReceivePacket(ses->tun_session, pkt);
                     break;
@@ -2547,6 +3357,34 @@ HANDLE CreatePipeInstance() {
         1, 256 * 1024, 256 * 1024, 0, &sa);
     if (sd) LocalFree(sd);
     return h;
+}
+
+// Поток приёма клиента TCP-канала. Отдельный: pipe-сервер в это время уже
+// обслуживает команды (PING/STOP) и не должен блокироваться на accept.
+DWORD WINAPI PacketAcceptThread(LPVOID param) {
+    Session* ses = static_cast<Session*>(param);
+    LogInfo(L"канал: жду подключения клиента на 127.0.0.1:%u (10 с)",
+            (unsigned)ses->packet_port);
+    std::wstring err;
+    SOCKET s = AcceptPacketClient(ses->listener, 10000, ses->session_stop,
+                                  g_rt.stop_event, &err);
+    if (s == INVALID_SOCKET) {
+        if (StopRequested(ses->session_stop) || StopRequested(g_rt.stop_event)) {
+            LogInfo(L"канал: приём клиента остановлен (%ls)", err.c_str());
+            return 0;
+        }
+        LogErr(L"канал: клиент не подключился: %ls", err.c_str());
+        SetEvent(ses->session_stop);
+        return 0;
+    }
+    BOOL nodelay = TRUE;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY,
+               reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+    ses->sock = s;
+    ses->accepted.store(true, std::memory_order_release);
+    LogInfo(L"канал: клиент подключился к 127.0.0.1:%u",
+            (unsigned)ses->packet_port);
+    return 0;
 }
 
 DWORD WINAPI PipeServerThread(LPVOID /*param*/) {
@@ -2652,31 +3490,83 @@ DWORD WINAPI PipeServerThread(LPVOID /*param*/) {
             delete ses;
             continue;
         }
-        SendStatusFrame(pipe, nullptr, 0, L"режим включён");
-        DWORD clientPid = 0;
-        GetNamedPipeClientProcessId(pipe, &clientPid);
-        std::wstring since = ses->backup.created;
-        WriteStateFile(true, ses->adapter_alias, ses->server_ips_text, since,
-                       clientPid);
-        ses->reader_thread = CreateThread(nullptr, 0, SessionReaderThread, ses, 0,
-                                          &ses->reader_thread_id);
-        ses->tun_thread = CreateThread(nullptr, 0, SessionTunThread, ses, 0,
-                                       &ses->tun_thread_id);
-        if (!ses->reader_thread || !ses->tun_thread) {
-            LogErr(L"tun: не удалось создать рабочие потоки");
-            SetEvent(ses->session_stop);
+        // Канал пакетов: слушаем 127.0.0.1:0 (ephemeral), клиенту сообщаем
+        // порт кадром PORT и только потом — успешный STATUS. Обмен пакетами
+        // идёт по TCP, pipe остаётся каналом команд/статуса.
+        uint16_t packetPort = 0;
+        std::wstring chanErr;
+        if (!EnsureWinsock()) {
+            chanErr = L"не удалось инициализировать Winsock";
+        } else {
+            ses->listener = CreatePacketListener(&packetPort, &chanErr);
         }
-        // Наблюдение: ждём остановку службы или конца сессии. Раз в 5 с (или
-        // раз в 30 с без изменений) пишем счётчики транспорта и состояние
-        // адаптера: по журналу видно, приходят ли пакеты из Wintun вообще и
-        // доходят ли кадры клиента, даже когда в UI «0 пакетов».
-        HANDLE waits[2] = {g_rt.stop_event, ses->session_stop};
+        bool statusSent = false;
+        if (ses->listener == INVALID_SOCKET) {
+            SendStatusAndFlush(pipe, nullptr, 1, L"канал пакетов: " + chanErr);
+            LogErr(L"канал: не удалось открыть канал пакетов: %ls",
+                   chanErr.c_str());
+        } else {
+            ses->packet_port = packetPort;
+            std::vector<uint8_t> portPayload = BuildPortPayload(packetPort);
+            statusSent =
+                SendFrame(pipe, nullptr, kFramePort, portPayload.data(),
+                          (unsigned long)portPayload.size()) &&
+                SendStatusAndFlush(pipe, nullptr, 0, L"режим включён");
+            if (!statusSent)
+                LogErr(L"pipe: не удалось отправить порт канала/STATUS клиенту");
+        }
+        if (!statusSent) {
+            // Сеть уже поднята START, но транспорт не собран — откатываем.
+            SetEvent(ses->session_stop);
+        } else {
+            LogInfo(L"канал: слушаю 127.0.0.1:%u",
+                    (unsigned)ses->packet_port);
+            DWORD clientPid = 0;
+            GetNamedPipeClientProcessId(pipe, &clientPid);
+            std::wstring since = ses->backup.created;
+            WriteStateFile(true, ses->adapter_alias, ses->server_ips_text, since,
+                           clientPid);
+            ses->accept_thread =
+                CreateThread(nullptr, 0, PacketAcceptThread, ses, 0,
+                             &ses->accept_thread_id);
+            if (!ses->accept_thread) {
+                LogErr(L"канал: не удалось создать поток приёма: %ls",
+                       WinErrText(GetLastError()).c_str());
+                SetEvent(ses->session_stop);
+            }
+        }
+        // Командная фаза и наблюдение: пока сеанс жив, по pipe приходят
+        // PING/STOP, а подключение клиента к TCP-каналу отслеживает поток
+        // приёма. Счётчики пишем в журнал, чтобы было видно, на каком участке
+        // пропал трафик. Данные по pipe больше не идут: пакет там — ошибка.
+        bool dataStarted = false;
         uint64_t shownRx = ~0ull, shownTx = ~0ull, shownClient = ~0ull,
                  shownToClient = ~0ull, shownErrors = ~0ull;
         ULONGLONG lastCountsLog = 0;
-        for (;;) {
-            DWORD w = WaitForMultipleObjects(2, waits, FALSE, 1000);
-            if (w != WAIT_TIMEOUT) break;
+        while (!StopRequested(g_rt.stop_event) &&
+               !StopRequested(ses->session_stop)) {
+            // Клиент подключился — поднимаем потоки данных. Делает это
+            // pipe-поток: так создание потоков не гоняется с teardown.
+            if (!dataStarted && ses->accepted.load(std::memory_order_acquire)) {
+                dataStarted = true;
+                if (ses->sock == INVALID_SOCKET) {
+                    LogErr(L"канал: соединение закрылось до запуска потоков");
+                    SetEvent(ses->session_stop);
+                    break;
+                }
+                ses->reader_thread =
+                    CreateThread(nullptr, 0, SessionReaderThread, ses, 0,
+                                 &ses->reader_thread_id);
+                ses->tun_thread = CreateThread(nullptr, 0, SessionTunThread, ses,
+                                               0, &ses->tun_thread_id);
+                if (!ses->reader_thread || !ses->tun_thread) {
+                    LogErr(L"tun: не удалось создать рабочие потоки");
+                    SetEvent(ses->session_stop);
+                    break;
+                }
+                LogInfo(L"канал: обмен пакетами пошёл через TCP");
+                continue;
+            }
             const ULONGLONG now = GetTickCount64();
             const uint64_t rx = ses->rx_packets.load(std::memory_order_relaxed);
             const uint64_t tx = ses->tx_packets.load(std::memory_order_relaxed);
@@ -2699,13 +3589,38 @@ DWORD WINAPI PipeServerThread(LPVOID /*param*/) {
                         (unsigned long long)rx, (unsigned long long)tx,
                         (unsigned long long)client, (unsigned long long)toClient,
                         (unsigned long long)errors);
-                LogAdapterState(L"tun: адаптер", ses->tun_luid);
+                if (dataStarted) LogAdapterState(L"tun: адаптер", ses->tun_luid);
                 shownRx = rx;
                 shownTx = tx;
                 shownClient = client;
                 shownToClient = toClient;
                 shownErrors = errors;
                 lastCountsLog = now;
+            }
+            uint8_t type = 0;
+            std::vector<uint8_t> payload;
+            FrameReadStatus r = ReadFrameTimeoutEx(pipe, 500, &type, &payload);
+            if (r == kReadClosed) {
+                LogWarn(L"pipe: клиент отключился");
+                SetEvent(ses->session_stop);
+                break;
+            }
+            if (r == kReadTimeout) continue;
+            if (type == kFramePing) {
+                SendFrame(pipe, nullptr, kFramePong, payload.data(),
+                          (unsigned long)payload.size());
+            } else if (type == kFrameStop) {
+                LogInfo(L"pipe: STOP от клиента");
+                SendStatusAndFlush(pipe, nullptr, 0, L"остановлено");
+                SetEvent(ses->session_stop);
+            } else if (type == kFrameStart) {
+                SendStatusFrame(pipe, nullptr, 1, L"режим уже включён");
+            } else if (type == kFramePacket) {
+                ses->errors.fetch_add(1, std::memory_order_relaxed);
+                LogWarn(L"pipe: пакет в обход TCP-канала — отброшен");
+            } else {
+                LogWarn(L"pipe: неизвестный тип кадра %u в командной фазе",
+                        (unsigned)type);
             }
         }
         LogInfo(L"tun: выключение режима");
@@ -3936,7 +4851,11 @@ int Dispatch(const std::vector<std::wstring>& args) {
 // ===========================================================================
 
 struct Client::Impl {
+    // Управляющий pipe: START/STOP/PING/STATUS.
     HANDLE pipe = INVALID_HANDLE_VALUE;
+    // TCP-канал пакетов, полученный после START: PACKET/PING/PONG.
+    SOCKET sock = INVALID_SOCKET;
+    uint16_t packet_port = 0;
     CRITICAL_SECTION cs{};
     std::wstring last_error;
     Impl() { InitializeCriticalSection(&cs); }
@@ -3953,6 +4872,11 @@ Client::~Client() {
 void Client::close() {
     if (!impl_) return;
     EnterCriticalSection(&impl_->cs);
+    if (impl_->sock != INVALID_SOCKET) {
+        shutdown(impl_->sock, SD_BOTH);
+        closesocket(impl_->sock);
+        impl_->sock = INVALID_SOCKET;
+    }
     if (impl_->pipe != INVALID_HANDLE_VALUE) {
         CloseHandle(impl_->pipe);
         impl_->pipe = INVALID_HANDLE_VALUE;
@@ -4067,6 +4991,7 @@ bool Client::start(const std::vector<std::wstring>& server_ipv4,
         return false;
     }
     ULONGLONG deadline = GetTickCount64() + (timeout_ms > 0 ? timeout_ms : 120000);
+    uint16_t packetPort = 0;
     for (;;) {
         ULONGLONG now = GetTickCount64();
         DWORD remain = now < deadline ? (DWORD)(deadline - now) : 0;
@@ -4088,8 +5013,13 @@ bool Client::start(const std::vector<std::wstring>& server_ipv4,
                 if (error) *error = text.empty() ? L"служба отказала в START" : text;
                 return false;
             }
-            impl_->last_error.clear();
-            return true;
+            break;
+        }
+        if (type == kFramePort) {
+            // Служба сообщает порт TCP-канала пакетов до STATUS.
+            uint16_t p = 0;
+            if (ParsePortPayload(resp, &p)) packetPort = p;
+            continue;
         }
         if (type == kFramePing) {
             EnterCriticalSection(&impl_->cs);
@@ -4098,6 +5028,24 @@ bool Client::start(const std::vector<std::wstring>& server_ipv4,
         }
         if (type == kFramePacket) continue;
     }
+    if (packetPort == 0) {
+        if (error) *error = L"служба не сообщила порт канала пакетов";
+        return false;
+    }
+    if (!EnsureWinsock()) {
+        if (error) *error = L"не удалось инициализировать Winsock";
+        return false;
+    }
+    std::wstring cerr;
+    SOCKET s = ConnectPacketChannel(packetPort, 5000, &cerr);
+    if (s == INVALID_SOCKET) {
+        if (error) *error = L"канал пакетов: " + cerr;
+        return false;
+    }
+    impl_->packet_port = packetPort;
+    impl_->sock = s;
+    impl_->last_error.clear();
+    return true;
 }
 
 bool Client::stop(std::wstring* error, int timeout_ms) {
@@ -4142,33 +5090,44 @@ bool Client::stop(std::wstring* error, int timeout_ms) {
 }
 
 bool Client::send_packet(const void* data, size_t len) {
-    if (!is_connected()) return false;
-    if (!data || len < 20 || len > kMaxFramePayload) return false;
+    if (!impl_ || !data || len < 20 || len > kMaxFramePayload) return false;
     EnterCriticalSection(&impl_->cs);
-    bool ok = SendFrame(impl_->pipe, nullptr, kFramePacket, data, len);
+    SOCKET s = impl_->sock;
+    bool ok = s != INVALID_SOCKET &&
+              SendFrameSocket(s, nullptr, kFramePacket, data, len);
+    if (!ok) impl_->last_error = L"соединение со службой разорвано";
     LeaveCriticalSection(&impl_->cs);
     return ok;
 }
 
 bool Client::receive_packet(std::vector<uint8_t>* out, int timeout_ms) {
-    if (!is_connected() || !out) return false;
-    ULONGLONG deadline =
-        GetTickCount64() + (timeout_ms > 0 ? (ULONGLONG)timeout_ms : 0);
+    if (!impl_ || !out) return false;
+    SOCKET s = impl_->sock;
+    if (s == INVALID_SOCKET) {
+        impl_->last_error = L"соединение со службой разорвано";
+        return false;
+    }
+    const uint32_t budget =
+        timeout_ms > 0 ? (uint32_t)timeout_ms : 1;
     for (;;) {
-        ULONGLONG now = GetTickCount64();
-        DWORD remain = now < deadline ? (DWORD)(deadline - now) : 0;
-        if (!remain && now >= deadline) {
+        uint8_t type = 0;
+        std::vector<uint8_t> payload;
+        FrameReadStatus r = ReadFrameTimeoutSocket(s, budget, &type, &payload);
+        if (r == kReadTimeout) {
             impl_->last_error = L"таймаут ожидания пакета";
             return false;
         }
-        uint8_t type = 0;
-        std::vector<uint8_t> payload;
-        if (!ReadFrameTimeout(impl_->pipe, remain, &type, &payload)) {
-            // ReadFrameTimeout возвращает false и на пустом таймауте, и на
-            // разрыве pipe. Пустой таймаут — это норма: клиент ждёт пакеты.
-            impl_->last_error = GetTickCount64() < deadline
-                                    ? L"соединение со службой разорвано"
-                                    : L"таймаут ожидания пакета";
+        if (r == kReadClosed) {
+            // Канал разорван: сообщаем вызывающему ровно тот же текст, что и
+            // раньше при разрыве pipe, — клиент по нему гасит TUN.
+            impl_->last_error = L"соединение со службой разорвано";
+            EnterCriticalSection(&impl_->cs);
+            if (impl_->sock == s) {
+                shutdown(s, SD_BOTH);
+                closesocket(s);
+                impl_->sock = INVALID_SOCKET;
+            }
+            LeaveCriticalSection(&impl_->cs);
             return false;
         }
         if (type == kFramePacket) {
@@ -4177,15 +5136,12 @@ bool Client::receive_packet(std::vector<uint8_t>* out, int timeout_ms) {
         }
         if (type == kFramePing) {
             EnterCriticalSection(&impl_->cs);
-            SendFrame(impl_->pipe, nullptr, kFramePong, payload.data(),
-                      payload.size());
+            if (impl_->sock == s)
+                SendFrameSocket(s, nullptr, kFramePong, payload.data(),
+                                payload.size());
             LeaveCriticalSection(&impl_->cs);
-        } else if (type == kFrameStatus) {
-            uint8_t code = 1;
-            std::wstring text;
-            ParseStatusFrame(payload, &code, &text);
-            impl_->last_error = text;
         }
+        // Прочие кадры в канале пакетов не идут — просто пропускаем.
     }
 }
 

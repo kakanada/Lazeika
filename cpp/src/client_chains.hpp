@@ -4,12 +4,13 @@
 // (MuxGroup/MuxRegistry с ротацией и «отставными» группами).
 #include "client_types.hpp"
 
-// Профиль провода: вид TLS-рукопожатия и размеры исходящих TLS-записей.
-// Раньше каждый write_all уходил отдельной записью — на проводе была видна
-// мозаика мелких записей; теперь байты копятся крупными записями со случайным
-// хвостом, без квантования.
+// Профиль провода: размеры исходящих TLS-записей. Вид TLS-рукопожатия больше
+// не зависит от профиля маскировки: единый браузероподобный ClientHello (TLS
+// 1.3 + 1.2) уходит во всех соединениях клиента — объявлении, общем пуле,
+// проверках и TUN. Байты копятся крупными записями 12–16 КиБ со случайным
+// хвостом, без квантования, как у браузера на bulk-потоке.
 struct WireProfile {
-    bool browser = false;  // браузероподобный ClientHello
+    bool browser = true;   // всегда браузероподобный ClientHello (оставлено для журнала)
     int rec_lo = 12288;    // нижняя граница полезной части TLS-записи
     int rec_hi = 16184;    // верхняя: 16 КиБ минус случайный хвост
     int tail_max = 200;    // случайный хвост к каждой записи, байт
@@ -19,7 +20,13 @@ WireProfile wireProfileFor(const QString& profile);
 void ensureTlsBackend();
 void applyBrowserTls(QSslConfiguration& conf);
 void logTlsProbe(const QSslConfiguration& conf, const QSslSocket& sock, const WireProfile& wp,
-                 const QString& sni);
+                 const QString& sni, bool ticketOffered);
+
+// Кэш сессионных тикетов TLS (session resumption). Ключ — SNI, адрес TCP и
+// порт: один и тот же тикет нельзя предлагать чужому имени или другому узлу.
+// Тикеты живут в памяти процесса, на диск не пишутся.
+QByteArray tlsTicketLoad(const QString& key);
+void tlsTicketSave(const QString& key, const QByteArray& ticket, int lifetimeSec);
 
 // Клиентское TLS-соединение с раздельными адресом TCP и TLS-именем:
 // TCP идёт на host, а SNI/ALPN/проверка сертификата — на tlsName.
@@ -32,26 +39,51 @@ public:
         prof_ = wp;
         ensureTlsBackend();
         QSslConfiguration conf = QSslConfiguration::defaultConfiguration();
-        conf.setProtocol(QSsl::SecureProtocols);
         conf.setAllowedNextProtocols({QByteArrayLiteral("h2")});
-        if (prof_.browser) applyBrowserTls(conf);
+        // Единый профиль для ВСЕХ соединений: и для объявления, и для пула, и
+        // для коротких проверок. Раньше профиль маскировки мог выбрать
+        // «приложение» и тогда в ClientHello предлагались TLS 1.0/1.1 — это и
+        // выдавало клиента, теперь так не бывает.
+        applyBrowserTls(conf);
         if (insecure) conf.setPeerVerifyMode(QSslSocket::VerifyNone);
+        // SNI и проверка сертификата — по домену, TCP — по host (может быть IP).
+        const QString sni = tlsName.trimmed().isEmpty() ? host : tlsName.trimmed();
+        // Тикет прошлой сессии к этому же узлу: TLS 1.3 делает shortened
+        // handshake без повторной передачи сертификата. Ключ включает адрес
+        // TCP, чтобы не предлагать тикет одного узла другому с тем же SNI.
+        ticket_key_ = sni.toLower() + "|" + host.toLower() + ":" + QString::number(port);
+        const QByteArray cached = tlsTicketLoad(ticket_key_);
+        ticket_offered_ = !cached.isEmpty();
+        if (ticket_offered_) conf.setSessionTicket(cached);
         sock_.setProxy(QNetworkProxy::NoProxy);
         sock_.setSslConfiguration(conf);
-        const QString sni = tlsName.trimmed().isEmpty() ? host : tlsName.trimmed();
+        // Как у браузера: без задержки Нейгла и с TCP keep-alive на долгих h2.
+        sock_.setSocketOption(QAbstractSocket::LowDelayOption, 1);
+        sock_.setSocketOption(QAbstractSocket::KeepAliveOption, 1);
+        if (!ticket_hookup_) {
+            ticket_hookup_ = true;
+            QObject::connect(&sock_, &QSslSocket::newSessionTicketReceived, &sock_,
+                             [this] { rememberTicket(); }, Qt::DirectConnection);
+        }
         sock_.connectToHostEncrypted(host, port, sni);
         if (!sock_.waitForEncrypted(7000)) {
             err_ = sock_.errorString();
             return false;
         }
-        logTlsProbe(conf, sock_, prof_, sni);
+        // NewSessionTicket может прийти прямо в полёте рукопожатия.
+        rememberTicket();
+        logTlsProbe(conf, sock_, prof_, sni, ticket_offered_);
         target_ = next_target();
         return true;
     }
     int read_some(uint8_t* buf, int cap, int timeout_ms) override {
         if (sock_.bytesAvailable() <= 0 && !sock_.waitForReadyRead(timeout_ms))
             return sock_.state() == QAbstractSocket::ConnectedState ? 0 : -1;
-        return (int)sock_.read(reinterpret_cast<char*>(buf), cap);
+        const int n = (int)sock_.read(reinterpret_cast<char*>(buf), cap);
+        // Тикет приходит уже после рукопожатия, отдельной записью; ловим его на
+        // первом же чтении, чтобы следующее соединение возобновилось.
+        if (n > 0 && last_ticket_.isEmpty()) rememberTicket();
+        return n;
     }
     int write_all(const uint8_t* buf, int n) override {
         if (failed_) return -1;
@@ -66,9 +98,16 @@ public:
     }
     void flush_pending(bool force) override { pump(force); }
     void close() override {
-        // Не терять уже накопленное: досылаем и только потом рвём.
+        // Не терять уже накопленное: досылаем и только потом закрываем.
         if (!failed_) pump(true);
-        sock_.disconnectFromHost();
+        if (sock_.state() == QAbstractSocket::ConnectedState) {
+            // Дочитываем хвост: закрытие с непрочитанными данными ядро делает
+            // через RST, а после close_notify собеседник вправе закрыть сам.
+            sock_.readAll();
+            sock_.disconnectFromHost();  // close_notify + FIN
+            if (sock_.state() != QAbstractSocket::UnconnectedState) sock_.waitForDisconnected(250);
+        }
+        if (sock_.state() != QAbstractSocket::UnconnectedState) sock_.abort();
     }
     QString error() const { return err_; }
     QString peer_ip() const {
@@ -85,6 +124,16 @@ private:
     // Сколько держать неполную запись, чтобы дождаться соседних кадров:
     // короткая пауза не мешает протоколу, но убирает мозаику мелких записей.
     static std::chrono::milliseconds hold_ms() { return std::chrono::milliseconds(6); }
+
+    // Запомнить тикет TLS-сессии для следующего соединения к тому же узлу.
+    // Зовётся из сигнала newSessionTicketReceived и после рукопожатия/чтения.
+    void rememberTicket() {
+        const QSslConfiguration conf = sock_.sslConfiguration();
+        const QByteArray t = conf.sessionTicket();
+        if (t.isEmpty() || t == last_ticket_) return;
+        last_ticket_ = t;
+        tlsTicketSave(ticket_key_, t, conf.sessionTicketLifeTimeHint());
+    }
 
     size_t next_target() {
         const mpx::Bytes r = mpx::random_bytes(6);
@@ -157,6 +206,10 @@ private:
     QSslSocket sock_;
     QString err_;
     WireProfile prof_;
+    QString ticket_key_;          // SNI + адрес TCP + порт, к которым относится тикет
+    QByteArray last_ticket_;      // последний сохранённый тикет этой трубы
+    bool ticket_offered_ = false; // предложили серверу возобновление
+    bool ticket_hookup_ = false;  // сигнал newSessionTicketReceived подключён
     std::vector<uint8_t> out_;
     size_t off_ = 0;
     size_t target_ = 0;

@@ -68,7 +68,8 @@ class TunnelService : VpnService() {
             // Узел забывает цепочку через 150 секунд без объявлений, поэтому
             // даже при большой «смене сервера» объявляемся не реже раза в минуту.
             // После неудачи повторяем быстро, как замороженный Windows-клиент.
-            val wait = if (Engine.consumeFastRetry()) 3 else minOf(AppState.reannounce.coerceIn(15, 600), 60)
+            // Интервал немного случайный: ровный метроном — машинный признак.
+            val wait = if (Engine.consumeFastRetry()) 3 else nextRound(AppState.reannounce.coerceIn(15, 600))
             var left = wait * 1000
             while (left > 0 && AppState.enabled && nat.running) {
                 Thread.sleep(500)
@@ -126,6 +127,17 @@ class TunnelService : VpnService() {
         const val ACTION_STOP = "stop"
         @Volatile var instance: TunnelService? = null
         fun protect(socket: java.net.Socket): Boolean = instance?.protect(socket) ?: false
+
+        /**
+         * Период до следующего объявления, секунды. Верхняя граница — 60 с:
+         * узел забывает цепочку через 150 с. Интервал слегка случайный
+         * (45–60 с), чтобы в трафике не было ровного метронома.
+         */
+        fun nextRound(setting: Int): Int {
+            val cap = minOf(setting, 60).coerceAtLeast(15)
+            val low = maxOf(45, cap * 3 / 4).coerceAtMost(cap)
+            return low + kotlin.random.Random.nextInt(cap - low + 1)
+        }
 
         @Volatile private var guarded = false
 

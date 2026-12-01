@@ -3,38 +3,31 @@ package ru.lazeyka.app
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.Socket
 import java.net.URL
 import kotlin.concurrent.thread
 
+/**
+ * Проверка серверов из списка: задержка и страна выходного адреса.
+ *
+ * Проверка идёт только по явной просьбе человека («Проверить» / «Проверить
+ * все серверы»). Регулярного опроса по таймеру больше нет: раньше клиент раз
+ * в 10 секунд открывал голое TCP-соединение к каждому серверу, и наблюдатель
+ * видел машинный ритм проб без TLS и без SNI.
+ *
+ * Задержка теперь измеряется настоящим TLS-рукопожатием с SNI домена сервера
+ * и ALPN h2 — тем же профилем, что и рабочие соединения.
+ */
 object Probe {
-    private val lock = Any()
-    @Volatile private var started = false
-    @Volatile private var busy = false
+    private val busy = java.util.concurrent.atomic.AtomicBoolean(false)
 
-    fun start() {
-        synchronized(lock) {
-            if (started) return
-            started = true
-        }
-        thread(name = "probe", isDaemon = true) {
-            while (true) {
-                round(clear = false)
-                Thread.sleep(10000)
-            }
-        }
-    }
-
-    /** Принудительная проверка всех серверов: пинг и страна заново. */
+    /** Принудительная проверка всех серверов: задержка и страна заново. */
     fun checkNow() {
-        if (busy) return
-        busy = true
+        if (!busy.compareAndSet(false, true)) return
         thread(name = "probe-now", isDaemon = true) {
             try {
                 round(clear = true)
             } finally {
-                busy = false
+                busy.set(false)
             }
         }
     }
@@ -45,7 +38,7 @@ object Probe {
             val key = key(s)
             AppState.pingMs.remove(key)
             AppState.country.remove(key)
-            AppState.pingMs[key] = tcp(s.connectHost(), s.portOr().toIntOrNull() ?: 18443)
+            AppState.pingMs[key] = latency(s)
             AppState.country[key] = country(s.ip.ifBlank { s.host() })
         }
     }
@@ -58,8 +51,7 @@ object Probe {
                 AppState.pingMs.remove(key)
                 AppState.country.remove(key)
             }
-            val ping = tcp(s.connectHost(), s.portOr().toIntOrNull() ?: 18443)
-            AppState.pingMs[key] = ping
+            AppState.pingMs[key] = latency(s)
             if (clear || AppState.country[key].isNullOrBlank()) AppState.country[key] = country(s.ip.ifBlank { s.host() })
         }
     }
@@ -74,15 +66,15 @@ object Probe {
         return String(a) + String(b)
     }
 
-    private fun tcp(host: String, port: Int): Int {
+    /**
+     * Задержка = настоящее TLS-рукопожатие до узла с SNI домена и ALPN h2.
+     * Никаких голых TCP-соединений.
+     */
+    private fun latency(s: ServerInfo): Int {
+        val host = s.host()
         if (host.isBlank()) return -1
-        val t0 = System.nanoTime()
-        return try {
-            Socket().use { s -> s.connect(InetSocketAddress(host, port), 2000) }
-            ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
-        } catch (_: Exception) {
-            -1
-        }
+        val ms = Tls.handshake(s.connectHost(), host, s.portOr().toIntOrNull() ?: 18443, Engine::protect)
+        return if (ms < 0) -1 else ms.coerceAtLeast(1).toInt()
     }
 
     private fun country(host: String): String {

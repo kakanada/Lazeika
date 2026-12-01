@@ -261,7 +261,8 @@ bool admin_web_access(HttpCtx& q) {
       << ",\"login\":" << jstr(login) << ",\"api_key\":" << jstr(G->mgmt_key)
       // То же значение под старым именем: так поле читает уже собранная
       // мобильная админка. Каноническое имя — api_key.
-      << ",\"key\":" << jstr(G->mgmt_key) << ",\"has_password\":" << has_password << '}';
+      << ",\"key\":" << jstr(G->mgmt_key) << ",\"has_password\":" << has_password
+      << ",\"password\":" << jstr(trim(G->store.get("admin_password_plain"))) << '}';
     G->log_debug("Запрошены данные входа в веб-панель: " + q.client_ip());
     q.out.extra = "Cache-Control: no-store\r\n";
     return reply_json(q.out, o.take().toStdString());

@@ -55,8 +55,18 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginStart="8dp"
+            android:tag="tour-client"
             android:text="Новый клиент" />
     </LinearLayout>
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:lineSpacingMultiplier="1.15"
+        android:text="Клиенты — это подключения пользователей. Ключ выдаётся один раз: передайте его человеку, он вставит ключ в приложение."
+        android:textColor="@color/muted"
+        android:textSize="12sp" />
 
     <androidx.recyclerview.widget.RecyclerView
         android:id="@+id/list"

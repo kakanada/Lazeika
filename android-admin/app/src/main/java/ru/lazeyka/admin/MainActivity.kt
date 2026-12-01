@@ -1,13 +1,28 @@
 package ru.lazeyka.admin
 
-import android.content.res.Configuration
+import android.animation.ValueAnimator
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
 import android.view.Menu
 import android.view.MenuItem
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.drawerlayout.widget.DrawerLayout
 import androidx.fragment.app.Fragment
+import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.navigation.NavigationView
 import ru.lazeyka.admin.databinding.ActivityMainBinding
@@ -17,6 +32,10 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var b: ActivityMainBinding
     private var currentScreen = R.id.nav_dashboard
+
+    /** Обёртка над всем экраном: на неё ложится подсветка обучения. */
+    private lateinit var rootFrame: FrameLayout
+    private val ui = Handler(Looper.getMainLooper())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         Store.init(this)
@@ -34,7 +53,17 @@ class MainActivity : AppCompatActivity() {
         applyThemeMode(Store.themeMode())
         super.onCreate(savedInstanceState)
         b = ActivityMainBinding.inflate(layoutInflater)
-        setContentView(b.root)
+        // Обучение подсвечивает элементы поверх интерфейса, поэтому весь
+        // экран (вместе с боковым меню) кладём в общую рамку.
+        rootFrame = FrameLayout(this)
+        rootFrame.addView(
+            b.root,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        setContentView(rootFrame)
         setSupportActionBar(b.toolbar)
         supportActionBar?.setDisplayHomeAsUpEnabled(false)
         // Иконку меню ставим после setSupportActionBar: иначе ActionBar
@@ -53,7 +82,13 @@ class MainActivity : AppCompatActivity() {
         })
         b.nav.setNavigationItemSelectedListener { item ->
             b.drawer.closeDrawers()
-            openScreen(item.itemId)
+            if (item.itemId == R.id.nav_tour) {
+                // Обучение можно повторить в любой момент — пункт меню и
+                // кнопка на экране «Справка» делают одно и то же.
+                b.root.postDelayed({ startTour() }, 350)
+            } else {
+                openScreen(item.itemId)
+            }
             true
         }
         handleImport()
@@ -62,6 +97,12 @@ class MainActivity : AppCompatActivity() {
         val initial = if (savedInstanceState != null) currentScreen else R.id.nav_dashboard
         openScreen(initial, force = true)
         pendingScreen?.let { openScreen(it) }
+        // Короткий тур при первом запуске. Отладочно можно попросить его
+        // заново: `adb shell am start ... --ez tour true`.
+        val forceTour = intent?.getBooleanExtra("tour", false) == true
+        if (savedInstanceState == null && (forceTour || !Store.tourDone())) {
+            b.root.postDelayed({ startTour() }, 900)
+        }
     }
 
     /**
@@ -86,6 +127,7 @@ class MainActivity : AppCompatActivity() {
             "filter" -> R.id.nav_filter
             "servers" -> R.id.nav_servers
             "webaccess" -> R.id.nav_webaccess
+            "help" -> R.id.nav_help
             else -> null
         }
     }
@@ -131,6 +173,7 @@ class MainActivity : AppCompatActivity() {
             R.id.nav_config -> ConfigFragment()
             R.id.nav_filter -> FilterFragment()
             R.id.nav_webaccess -> WebAccessFragment()
+            R.id.nav_help -> HelpFragment()
             else -> DashboardFragment()
         }
         val title = when (id) {
@@ -142,6 +185,7 @@ class MainActivity : AppCompatActivity() {
             R.id.nav_config -> getString(R.string.nav_config)
             R.id.nav_filter -> getString(R.string.nav_filter)
             R.id.nav_webaccess -> getString(R.string.nav_webaccess)
+            R.id.nav_help -> getString(R.string.nav_help)
             else -> getString(R.string.nav_dashboard)
         }
         b.toolbar.title = title
@@ -220,6 +264,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onBackPressed() {
+        if (tour != null) {
+            finishTour(markDone = false)
+            return
+        }
         if (b.drawer.isDrawerOpen(b.nav)) {
             b.drawer.closeDrawers()
             return
@@ -234,5 +282,380 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         paintSubtitle()
+    }
+
+    override fun onDestroy() {
+        tour?.close()
+        tour = null
+        ui.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+
+    // ── обучение ──────────────────────────────────────────────────────────
+
+    private data class TourStep(
+        val title: String,
+        val text: String,
+        val screen: Int,
+        val tag: String?,
+    )
+
+    private var tour: Tour? = null
+
+    private val tourSteps = listOf(
+        TourStep(
+            "Меню",
+            "Все разделы админки собраны в меню — его открывает кнопка с тремя полосками слева вверху. " +
+                "Обучение само переключает экраны: просто нажимайте «Далее».",
+            R.id.nav_dashboard, null,
+        ),
+        TourStep(
+            "Обзор",
+            "Здесь видно все добавленные серверы сразу: на связи ли они, версия программы, нагрузка, " +
+                "память и трафик. Обновляется само; кнопка «Обновить» — если нужно сейчас.",
+            R.id.nav_dashboard, "tour-refresh",
+        ),
+        TourStep(
+            "Серверы",
+            "С этого начинают: «Добавить сервер» — адрес (домен или IP), порт 18443 и ключ администратора. " +
+                "При первом подключении приложение попросит подтвердить сертификат сервера.",
+            R.id.nav_servers, "tour-add",
+        ),
+        TourStep(
+            "Клиенты и ключи",
+            "Клиенты — это подключения пользователей. Здесь создают нового клиента, выдают и копируют ключи, " +
+                "имя подключения и заметку (заметку видите только вы).",
+            R.id.nav_clients, "tour-client",
+        ),
+        TourStep(
+            "Ключи для цепочки",
+            "Цепочка — это путь трафика через несколько серверов. Отметьте по одному ключу с разных серверов " +
+                "по порядку, скопируйте цепочку и вставьте её в приложение на телефоне.",
+            R.id.nav_config, "tour-chain",
+        ),
+        TourStep(
+            "Подключения",
+            "Кто сейчас подключён: клиент, IP, место, скорость и трафик. На карте — точки подключений; " +
+                "нажмите на строку, чтобы приблизить её точку.",
+            R.id.nav_connections, "tour-map",
+        ),
+        TourStep(
+            "Журнал",
+            "События выбранного сервера. Уровни важности включаются и выключаются, есть поиск, " +
+                "а весь журнал можно скопировать и показать разработчику.",
+            R.id.nav_logs, "tour-logfilter",
+        ),
+        TourStep(
+            "Обновление",
+            "Свежая версия админки и программы сервера. Файл скачивается, проверяется по размеру и " +
+                "контрольной сумме, а установку подтверждают в системном установщике.",
+            R.id.nav_update, "tour-appcheck",
+        ),
+        TourStep(
+            "Доступ к веб-панели",
+            "Адреса панели и кабинета, логин и ключ, чтобы войти с компьютера. Здесь же меняется пароль " +
+                "веб-панели — приложению он не нужен.",
+            R.id.nav_webaccess, "tour-web",
+        ),
+        TourStep(
+            "Справка",
+            "Подробный рассказ о каждом разделе простыми словами и кнопка «Пройти обучение» — этот тур " +
+                "можно повторить в любой момент.",
+            R.id.nav_help, "tour-help",
+        ),
+        TourStep(
+            "Тема и сервер",
+            "В правом верхнем углу — смена активного сервера и тема оформления: как в системе, светлая " +
+                "или тёмная. Выбор сохраняется и применяется сразу.",
+            R.id.nav_dashboard, null,
+        ),
+    )
+
+    /** Запустить обучение (в том числе повторно — из справки или меню). */
+    fun startTour() {
+        if (tour != null || isFinishing) return
+        val t = Tour()
+        tour = t
+        t.start()
+    }
+
+    private fun finishTour(markDone: Boolean) {
+        tour?.close()
+        tour = null
+        if (markDone) {
+            Store.setTourDone(true)
+            Ui.toast(this, "Обучение пройдено. Его можно повторить в «Справке».")
+        }
+        (supportFragmentManager.findFragmentById(R.id.content) as? BaseFragment)?.refresh()
+    }
+
+    private fun dp(v: Int): Int = Ui.dp(this, v)
+
+    private fun rounded(fill: Int, stroke: Int): GradientDrawable = GradientDrawable().apply {
+        setColor(fill)
+        cornerRadius = dp(12).toFloat()
+        setStroke(dp(1), stroke)
+    }
+
+    private fun tourLabel(text: String, sizeSp: Float, colorRes: Int, bold: Boolean): TextView =
+        TextView(this).apply {
+            this.text = text
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, sizeSp)
+            setTextColor(Ui.color(this@MainActivity, colorRes))
+            if (bold) typeface = Typeface.DEFAULT_BOLD
+        }
+
+    private fun tourButton(text: String, primary: Boolean): MaterialButton =
+        MaterialButton(this).apply {
+            this.text = text
+            textSize = 13f
+            isAllCaps = false
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = dp(40)
+            minimumHeight = dp(40)
+            insetTop = 0
+            insetBottom = 0
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            if (!primary) {
+                setBackgroundColor(Color.TRANSPARENT)
+                setTextColor(Ui.color(this@MainActivity, R.color.brand))
+            }
+        }
+
+    private inner class Tour {
+        val overlay = FrameLayout(this@MainActivity)
+        private val spotlight = Spotlight(this@MainActivity)
+        private val card = LinearLayout(this@MainActivity)
+        private val counter = tourLabel("", 12f, R.color.muted, false)
+        private val title = tourLabel("", 17f, R.color.text, true)
+        private val body = tourLabel("", 14f, R.color.text, false)
+        private val backBtn = tourButton("Назад", false)
+        private val nextBtn = tourButton("Далее", true)
+        private var index = 0
+
+        fun start() {
+            overlay.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+            overlay.isClickable = true
+            overlay.addView(
+                spotlight,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                ),
+            )
+
+            card.orientation = LinearLayout.VERTICAL
+            card.setPadding(dp(16), dp(12), dp(16), dp(12))
+            card.background = rounded(
+                Ui.color(this@MainActivity, R.color.surface),
+                Color.parseColor("#ff5a5a"),
+            )
+            card.elevation = dp(8).toFloat()
+            card.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                leftMargin = dp(16)
+                rightMargin = dp(16)
+                topMargin = dp(120)
+            }
+            title.setTextColor(Ui.color(this@MainActivity, R.color.brand))
+            body.setLineSpacing(0f, 1.15f)
+            card.addView(counter)
+            card.addView(title)
+            body.setPadding(0, dp(6), 0, dp(10))
+            card.addView(body)
+
+            val tools = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val skip = tourButton("Пропустить", false)
+            skip.setOnClickListener { finishTour(markDone = true) }
+            backBtn.setOnClickListener {
+                if (index > 0) {
+                    index--
+                    drawStep()
+                }
+            }
+            nextBtn.setOnClickListener {
+                if (index + 1 >= tourSteps.size) finishTour(markDone = true)
+                else {
+                    index++
+                    drawStep()
+                }
+            }
+            tools.addView(skip)
+            tools.addView(View(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+            })
+            tools.addView(backBtn)
+            tools.addView(View(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(8), 1)
+            })
+            tools.addView(nextBtn)
+            card.addView(tools)
+
+            overlay.addView(card)
+            rootFrame.addView(overlay)
+            index = 0
+            drawStep()
+        }
+
+        fun close() {
+            try {
+                rootFrame.removeView(overlay)
+            } catch (_: Exception) {
+            }
+        }
+
+        private fun drawStep() {
+            val step = tourSteps[index]
+            locateAttempts = 0
+            counter.text = "Обучение · шаг ${index + 1} из ${tourSteps.size}"
+            title.text = step.title
+            body.text = step.text
+            backBtn.visibility = if (index == 0) View.GONE else View.VISIBLE
+            nextBtn.text = if (index + 1 >= tourSteps.size) "Готово" else "Далее"
+            spotlight.hole = RectF()
+            spotlight.invalidate()
+            // Сначала открываем нужный раздел, затем ловим уже созданную цель.
+            if (currentScreen != step.screen) openScreen(step.screen)
+            ui.postDelayed({ locateStep(step) }, if (currentScreen == step.screen) 250 else 650)
+        }
+
+        private var locateAttempts = 0
+
+        private fun locateStep(step: TourStep) {
+            val target = step.tag?.let { rootFrame.findViewWithTag<View>(it) }
+            if (target == null && locateAttempts < 2) {
+                // На медленном телефоне раздел успевает создаться не сразу.
+                locateAttempts++
+                ui.postDelayed({ locateStep(step) }, 400)
+                return
+            }
+            locateAttempts = 0
+            val r = visibleRect(target)
+            spotlight.hole = r
+            spotlight.invalidate()
+            placeCard(r)
+        }
+
+        /** Прямоугольник цели в координатах наложения, обрезанный по экрану. */
+        private fun visibleRect(target: View?): RectF {
+            if (target == null || target.width <= 0 || target.height <= 0) return toolbarRect()
+            val t = IntArray(2)
+            target.getLocationInWindow(t)
+            val o = IntArray(2)
+            overlay.getLocationInWindow(o)
+            if (overlay.width <= 0 || overlay.height <= 0) return RectF()
+            val pad = dp(4)
+            val r = RectF(
+                (t[0] - o[0] - pad).toFloat(),
+                (t[1] - o[1] - pad).toFloat(),
+                (t[0] - o[0] + target.width + pad).toFloat(),
+                (t[1] - o[1] + target.height + pad).toFloat(),
+            )
+            r.left = r.left.coerceIn(0f, overlay.width.toFloat())
+            r.right = r.right.coerceIn(0f, overlay.width.toFloat())
+            r.top = r.top.coerceIn(0f, overlay.height.toFloat())
+            r.bottom = r.bottom.coerceIn(0f, overlay.height.toFloat())
+            // Если от цели ничего не видно — подсвечиваем верхнюю панель.
+            if (r.height() < dp(28) || r.width() < dp(28)) return toolbarRect()
+            return r
+        }
+
+        private fun toolbarRect(): RectF {
+            val t = IntArray(2)
+            b.toolbar.getLocationInWindow(t)
+            val o = IntArray(2)
+            overlay.getLocationInWindow(o)
+            if (b.toolbar.width <= 0 || b.toolbar.height <= 0) return RectF()
+            return RectF(
+                (t[0] - o[0]).toFloat(),
+                (t[1] - o[1]).toFloat(),
+                (t[0] - o[0] + b.toolbar.width).toFloat(),
+                (t[1] - o[1] + b.toolbar.height).toFloat(),
+            )
+        }
+
+        /** Подпись ставится под целью, а если места нет — над ней. */
+        private fun placeCard(r: RectF) {
+            val lp = card.layoutParams as FrameLayout.LayoutParams
+            card.post {
+                val fitsBelow = !r.isEmpty &&
+                    r.bottom + dp(12) + card.height + dp(16) < overlay.height
+                lp.topMargin = when {
+                    r.isEmpty -> (overlay.height - card.height) / 2
+                    fitsBelow -> (r.bottom + dp(12)).toInt()
+                    else -> (r.top - dp(12) - card.height).coerceAtLeast(dp(8).toFloat()).toInt()
+                }.coerceIn(dp(8), (overlay.height - card.height - dp(8)).coerceAtLeast(dp(8)))
+                card.layoutParams = lp
+            }
+        }
+    }
+
+    /** Затемнение вокруг подсвеченного места и пульсирующая красная рамка. */
+    private inner class Spotlight(ctx: android.content.Context) : View(ctx) {
+        var hole = RectF()
+        private var pulse = 0f
+        private val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 850
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            addUpdateListener {
+                pulse = it.animatedValue as Float
+                invalidate()
+            }
+        }
+        private val dim = Paint().apply { color = Color.parseColor("#d0101319") }
+
+        init {
+            setWillNotDraw(false)
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            anim.start()
+        }
+
+        override fun onDetachedFromWindow() {
+            anim.cancel()
+            super.onDetachedFromWindow()
+        }
+
+        override fun onDraw(c: Canvas) {
+            if (hole.isEmpty) {
+                c.drawColor(Color.parseColor("#d0101319"))
+                return
+            }
+            c.drawRect(0f, 0f, width.toFloat(), hole.top, dim)
+            c.drawRect(0f, hole.bottom, width.toFloat(), height.toFloat(), dim)
+            c.drawRect(0f, hole.top, hole.left, hole.bottom, dim)
+            c.drawRect(hole.right, hole.top, width.toFloat(), hole.bottom, dim)
+            val radius = dp(14).toFloat()
+            val grow = dp(4).toFloat() + dp(10).toFloat() * pulse
+            val halo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = dp(2).toFloat()
+                color = Color.parseColor("#ff5a5a")
+                alpha = (60 + 80 * pulse).toInt()
+            }
+            c.drawRoundRect(
+                RectF(hole.left - grow, hole.top - grow, hole.right + grow, hole.bottom + grow),
+                radius + grow, radius + grow, halo,
+            )
+            val frame = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = dp(3).toFloat()
+                color = Color.parseColor("#ff5a5a")
+                alpha = (150 + 105 * pulse).toInt()
+            }
+            c.drawRoundRect(hole, radius, radius, frame)
+        }
     }
 }

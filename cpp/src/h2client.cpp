@@ -62,13 +62,20 @@ int H2Post::on_data(const uint8_t* data, size_t len) {
 void H2Post::on_end() { resp_closed_ = true; }
 
 bool H2Post::flush() {
+    // Кадры одного витка nghttp2 копим и отдаём ОДНОЙ записью: иначе каждый
+    // служебный кадр (SETTINGS ACK, WINDOW_UPDATE, RST_STREAM) уходит на провод
+    // отдельной крошечной TLS-записью, и по ровному ритму таких записей клиента
+    // легко отличить от браузера.
     const uint8_t* data = nullptr;
+    std::vector<uint8_t> batch;
     while (true) {
         nghttp2_ssize n = nghttp2_session_mem_send2(session_, &data);
         if (n == 0) break;
         if (n < 0) return false;
-        if (pipe_->write_all(data, (int)n) != (int)n) return false;
+        batch.insert(batch.end(), data, data + n);
     }
+    if (!batch.empty() && pipe_->write_all(batch.data(), (int)batch.size()) != (int)batch.size())
+        return false;
     // Одноразовый POST: ждать накопления записи некому, отдаём сразу.
     pipe_->flush_pending(true);
     return true;
@@ -155,6 +162,11 @@ void H2Post::close() {
     req_closed_ = true;
     if (session_ && stream_ >= 0) nghttp2_session_resume_data(session_, stream_);
     if (session_) {
+        // Корректное завершение HTTP/2: GOAWAY, затем close_notify. Так
+        // собеседник видит штатное закрытие сессии, а не молчаливый обрыв.
+        nghttp2_submit_goaway(session_, NGHTTP2_FLAG_NONE,
+                              nghttp2_session_get_last_proc_stream_id(session_), NGHTTP2_NO_ERROR,
+                              nullptr, 0);
         flush();
         nghttp2_session_del(session_);
         session_ = nullptr;
@@ -252,13 +264,20 @@ struct H2Mux::Core {
     }
 
     bool sendAll() {
+        // Все кадры, которые nghttp2 выдал за этот виток, уходят одной
+        // write_all (одной TLS-записью). Иначе мелкие служебные кадры
+        // (WINDOW_UPDATE/RST_STREAM/SETTINGS ACK) дают на проводе ровный
+        // «машинный» ряд крошечных записей — характерный отпечаток туннеля.
         const uint8_t* data = nullptr;
+        std::vector<uint8_t> batch;
         while (true) {
             nghttp2_ssize n = nghttp2_session_mem_send2(session, &data);
             if (n == 0) break;
             if (n < 0) return false;
-            if (pipe->write_all(data, (int)n) != (int)n) return false;
+            batch.insert(batch.end(), data, data + n);
         }
+        if (!batch.empty() && pipe->write_all(batch.data(), (int)batch.size()) != (int)batch.size())
+            return false;
         // Шейпер длинного соединения: если накопилась крупная запись или
         // прошло время удержания, байты уходят на провод; иначе ждём
         // следующего витка насоса, чтобы не дробить поток на мелкие записи.
@@ -517,6 +536,16 @@ struct H2Mux::Core {
             }
             if (!sendAll()) break;
             cv.notify_all();
+        }
+        // Штатное закрытие: сначала GOAWAY, потом close_notify в ClientPipe.
+        // Так сервер (и наблюдатель на проводе) видит обычное завершение
+        // HTTP/2-сессии, а не молчаливый обрыв, после которого сервер отвечает
+        // RST. При аварии (n < 0, ошибка nghttp2) GOAWAY писать уже не в кого.
+        if (session) {
+            nghttp2_submit_goaway(session, NGHTTP2_FLAG_NONE,
+                                  nghttp2_session_get_last_proc_stream_id(session), NGHTTP2_NO_ERROR,
+                                  nullptr, 0);
+            sendAll();
         }
         finish();
     }

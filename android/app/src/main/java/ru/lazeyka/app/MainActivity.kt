@@ -964,8 +964,24 @@ class MainActivity : AppCompatActivity() {
         help.addView(label("Версия ${BuildConfig.VERSION_NAME}", 15, INK, false))
         help.addView(label("Автор Mechanic", 15, INK, false))
         help.addView(muted("Телефон соединяется с вашими серверами. Если приложение закроется, интернет останется обычным. Часы телефона не меняются."))
+        // Ссылка на публичный репозиторий: вторая кнопка в стиле Lazeyka (плашка с
+        // рамкой), чтобы было видно, что по ней можно нажать.
+        val github = button("Скачать и обновления на GitHub", false)
+        github.layoutParams = fullLp(top = 12, bottom = 0)
+        github.setOnClickListener { openLink(GITHUB_URL) }
+        help.addView(github)
+        help.addView(muted("Готовые APK клиента и админки лежат в релизах репозитория: их можно скачать вручную, если обновление через сервер недоступно."))
         pageRoot.addView(card(help))
         pageRoot.addView(space(8))
+    }
+
+    /** Открывает ссылку в браузере; если браузера нет — предупреждение вместо падения. */
+    private fun openLink(url: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)))
+        } catch (_: Exception) {
+            AppState.warn("Не удалось открыть браузер — ссылка: $url")
+        }
     }
 
     private fun switchTheme(light: Boolean) {
@@ -1726,6 +1742,8 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_ACTION = "action"
+        /** Публичный репозиторий мобильных приложений «Лазейки». */
+        const val GITHUB_URL = "https://github.com/kakanada/lazeyka-mobile"
         // Цвета интерфейса: заполняются в applyTheme() под выбранную тему.
         @JvmField var BG = Color.parseColor("#12151c")
         @JvmField var CARD = Color.parseColor("#1c2230")

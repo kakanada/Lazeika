@@ -46,6 +46,7 @@ class HelpFragment : BaseFragment(R.layout.fragment_help) {
         content.addView(themeCard(ctx))
         content.addView(securityCard(ctx))
         content.addView(updateCard(ctx))
+        content.addView(githubCard(ctx))
         content.addView(problemsCard(ctx))
         content.addView(tourCard(ctx))
 
@@ -291,6 +292,43 @@ class HelpFragment : BaseFragment(R.layout.fragment_help) {
         )
     }
 
+    private fun githubCard(ctx: android.content.Context): View = cardWith(ctx, "GitHub") { box ->
+        box.addView(
+            paragraph(
+                ctx,
+                "Обе программы «Лазейки» для телефона — клиент и эта админка — лежат в одном " +
+                    "публичном репозитории. Там же выкладываются готовые APK: их можно скачать и " +
+                    "поставить вручную, если обновление через узел недоступно.",
+                10,
+            ),
+        )
+        // Вторая кнопка в стиле Lazeyka (materialButtonStyle темы): плашка с рамкой.
+        val link = com.google.android.material.button.MaterialButton(
+            ctx,
+            null,
+            com.google.android.material.R.attr.materialButtonStyle,
+        ).apply {
+            text = "Скачать и обновления на GitHub"
+            setOnClickListener { openUrl(ctx, GITHUB_URL) }
+        }
+        box.addView(
+            link,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = Ui.dp(ctx, 12) },
+        )
+    }
+
+    /** Открывает ссылку в браузере; если браузера нет — просто сообщаем об этом. */
+    private fun openUrl(ctx: android.content.Context, url: String) {
+        try {
+            ctx.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)))
+        } catch (_: Exception) {
+            Ui.toast(ctx, "Не удалось открыть браузер")
+        }
+    }
+
     private fun problemsCard(ctx: android.content.Context): View = cardWith(ctx, "Если что-то не работает") { box ->
         box.addView(
             bullet(
@@ -357,5 +395,10 @@ class HelpFragment : BaseFragment(R.layout.fragment_help) {
         )
         card.addView(box)
         return card
+    }
+
+    private companion object {
+        /** Публичный репозиторий мобильных приложений «Лазейки». */
+        const val GITHUB_URL = "https://github.com/kakanada/lazeyka-mobile"
     }
 }

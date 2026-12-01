@@ -10,8 +10,8 @@ android {
         applicationId = "ru.lazeyka.admin"
         minSdk = 29
         targetSdk = 33
-        versionCode = 12
-        versionName = "0.12"
+        versionCode = 13
+        versionName = "0.13"
     }
     // Отдельной release-подписи у проекта нет. Выпускаем release-вариант
     // (debuggable=false) тем же отладочным ключом, которым уже установлено

@@ -10,6 +10,12 @@
 #include "client_flows.hpp"
 #include "client_version.hpp"
 
+#include <QDesktopServices>
+
+// Публичный репозиторий ПК-клиента. Ссылка на него есть в справке: оттуда
+// пользователь сам берёт свежую сборку, когда автообновление недоступно.
+static const char* kUpdatesUrl = "https://github.com/kakanada/lazeyka-desktop";
+
 class Chip : public QFrame {
 public:
     std::function<void()> onDouble;
@@ -2849,7 +2855,7 @@ public:
         helpDlg = dlg;
         dress(dlg);
         dlg->setWindowTitle("Краткая справка");
-        dlg->resize(560, 340);
+        dlg->resize(560, 400);
         auto* lay = new QVBoxLayout(dlg);
         auto* title = new QLabel("Лазейка");
         title->setObjectName("brand");
@@ -2865,6 +2871,19 @@ public:
             "Текст журнала можно выделять и копировать, он не пропадает при обновлении.");
         what->setObjectName("muted");
         what->setWordWrap(true);
+        // Обновления лежат в публичном репозитории: ссылка открывает страницу
+        // в браузере. Так сборку можно взять вручную, даже если обновление
+        // через сервер недоступно.
+        const QString accent = dark ? "#e0a15a" : "#9a6230";
+        auto* updates = new QLabel(QStringLiteral("<a href=\"%1\" style=\"color:%2;\">Скачать обновления на GitHub</a>")
+                                       .arg(QString::fromLatin1(kUpdatesUrl), accent));
+        updates->setTextFormat(Qt::RichText);
+        updates->setOpenExternalLinks(false);
+        updates->setCursor(Qt::PointingHandCursor);
+        updates->setToolTip(QString("Открыть в браузере страницу с обновлениями: %1").arg(QString::fromLatin1(kUpdatesUrl)));
+        connect(updates, &QLabel::linkActivated, dlg, [](const QString& url) {
+            QDesktopServices::openUrl(QUrl(url));
+        });
         auto* ver = new QLabel(QString("Версия %1").arg(appVersion()));
         auto* built = new QLabel(QString("Собрано %1").arg(appBuildStamp()));
         auto* who = new QLabel(QString("Автор %1").arg(appAuthor()));
@@ -2872,6 +2891,7 @@ public:
         lay->addWidget(title);
         lay->addWidget(what);
         lay->addStretch(1);
+        lay->addWidget(updates);
         lay->addWidget(ver);
         lay->addWidget(built);
         lay->addWidget(who);

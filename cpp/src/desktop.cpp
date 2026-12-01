@@ -35,24 +35,40 @@ int main(int argc, char** argv) {
         if (a == "--proxy-guard" && i + 1 < argc) guardPid = QString::fromLocal8Bit(argv[++i]).toULong();
     }
 #ifdef _WIN32
-    if (guardPid) return proxyGuard(guardPid);
+    // Сторож, восстановление по снимку и тихий режим работают с Qt (QFile,
+    // QDir, QStandardPaths, QSettings), поэтому QCoreApplication создаётся до
+    // первого такого вызова. Без него applicationFilePath() пуст, а пути
+    // QStandardPaths считаются от неустановленного приложения.
+    if (guardPid) {
+        QCoreApplication::setOrganizationName("myproxy");
+        QCoreApplication::setApplicationName("myproxy");
+        QCoreApplication app(argc, argv);
+        return proxyGuard(guardPid);
+    }
     if (restoreProxy) {
         // Тихий режим для RunOnce: только вернуть прокси по снимку и выйти.
         // Ни окна, ни локального прокси, ни цепочек, ни сети не поднимаем.
+        QCoreApplication::setOrganizationName("myproxy");
+        QCoreApplication::setApplicationName("myproxy");
         QCoreApplication app(argc, argv);
         repairCaptureProxy();
         restoreSavedTime();
         return 0;
     }
-    // Если прошлый запуск оборвался и в реестре остался наш мёртвый прокси,
-    // вернуть прежнее состояние по снимку. Чужой прокси не трогаем, поэтому
-    // в обычном выключенном состоянии старт реестр не меняет.
-    repairCaptureProxy();
-    restoreSavedTime();
 #endif
     if (console) {
+        QCoreApplication::setOrganizationName("myproxy");
+        QCoreApplication::setApplicationName("myproxy");
         QCoreApplication app(argc, argv);
         QNetworkProxy::setApplicationProxy(QNetworkProxy::NoProxy);
+#ifdef _WIN32
+        // Если прошлый запуск оборвался и в реестре остался наш мёртвый прокси,
+        // вернуть прежнее состояние по снимку. Чужой прокси не трогаем, поэтому
+        // в обычном выключенном состоянии старт реестр не меняет. Проверки
+        // идут после создания приложения: они работают с Qt.
+        repairCaptureProxy();
+        restoreSavedTime();
+#endif
         static State state;
         S = &state;
         load_state();

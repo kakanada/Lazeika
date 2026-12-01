@@ -39,7 +39,14 @@
 //   * по STOP/разрыву pipe/остановке службы: EndSession, удаление своих
 //     маршрутов, восстановление DNS, удаление адаптера, снятие флага;
 //   * при падении процесса флаг остаётся, следующий старт службы (или
-//     --status с правами, или --install/--uninstall) откатывает сеть.
+//     --install/--uninstall, или --status с правами при остановленной службе)
+//     откатывает сеть.
+//
+// Грязный флаг — это маркер «изменения применены, откат ещё не сделан», а не
+// признак аварии: во время штатной работы он тоже есть. Поэтому --status
+// считает сеть «оставшейся изменённой» (dirty) только тогда, когда живого
+// туннеля за флагом нет — служба не работает или наш адаптер не найден. Иначе
+// UI по флагу предлагал аварийный --restore и гасил исправный туннель.
 //
 // Чего здесь сознательно НЕТ: TCP/IP-стека (будет отдельным этапом), полного
 // kill-switch через WFP (TODO: сейчас только маршруты + блокировка IPv6),
@@ -880,6 +887,38 @@ std::wstring ChooseFreeTunAlias() {
         if (!AdapterAliasExists(alias)) return alias;
     }
     return std::wstring();
+}
+
+// Найти наш TUN-адаптер для --status. Возвращает только «наши» адаптеры:
+// Wintun с описанием драйвера либо устройство с нашим фиксированным GUID —
+// имя «Ethernet N» само по себе ничего не доказывает (так может называться и
+// обычный адаптер). Порядок: имя из состояния (если оно наше) → наш GUID →
+// любой Wintun с нашим именем. Имени из состояния недостаточно: служба пишет
+// его уже после ответа на START, а Windows может адаптер переименовать.
+bool FindOurTunAdapter(const std::wstring& alias, AdapterInfo* out) {
+    if (!out) return false;
+    AdapterInfo byAlias;
+    const bool aliasFound = !alias.empty() && FindAdapterByAlias(alias, &byAlias);
+    if (aliasFound && (byAlias.wintun ||
+                       (byAlias.has_guid &&
+                        IsEqualGUID(byAlias.guid, kTunAdapterGuid)))) {
+        *out = byAlias;
+        return true;
+    }
+    std::vector<AdapterInfo> list;
+    if (!ListAdapters(&list)) return false;
+    for (const auto& a : list) {
+        if (a.has_guid && IsEqualGUID(a.guid, kTunAdapterGuid)) {
+            *out = a;
+            return true;
+        }
+    }
+    for (const auto& a : list) {
+        if (!a.wintun || !IsOurTunAliasName(a.alias)) continue;
+        *out = a;
+        return true;
+    }
+    return false;
 }
 
 bool IsWintunAdapterLuid(const NET_LUID& luid) {
@@ -4338,45 +4377,63 @@ bool QueryStatusInternal(Status* out) {
                                   ? L"нет прав прочитать состояние"
                                   : (q.installed ? ServiceStateText(q.state)
                                                  : L"не установлена");
-    out->dirty = DirtyFlagExists();
+    const bool flag_present = DirtyFlagExists();
     out->backup_present = FileExists(BackupPath());
     bool active = false;
     std::wstring adapter, since;
     std::vector<std::wstring> ips;
     DWORD clientPid = 0;
     ReadStateFile(&active, &adapter, &since, &ips, &clientPid);
-    out->tunnel_active = active && out->running && !out->dirty;
     out->since = since;
     if (!ips.empty()) out->server_ips = Join(ips, L", ");
-    // Имя адаптера: из состояния, иначе из снимка, иначе ищем Wintun-адаптер.
+    // Адаптер ищем не только по имени из состояния: его может не быть (служба
+    // пишет файл уже после ответа на START) или Windows его переименует.
+    // Дальше — по нашему GUID и по Wintun-описанию с нашим именем.
     std::wstring alias = adapter;
     if (alias.empty() && out->backup_present) {
         Backup b;
         if (ReadBackupFile(&b, nullptr)) alias = b.adapter_alias;
     }
     AdapterInfo ai;
-    if (!alias.empty() && FindAdapterByAlias(alias, &ai)) {
+    const bool adapter_found = FindOurTunAdapter(alias, &ai);
+    if (adapter_found) {
         out->tun_adapter_present = true;
         out->tun_adapter_name = ai.alias;
-    } else {
-        std::vector<AdapterInfo> list;
-        if (ListAdapters(&list)) {
-            for (const auto& a : list) {
-                if (!a.wintun || !IsOurTunAliasName(a.alias)) continue;
-                out->tun_adapter_present = true;
-                out->tun_adapter_name = a.alias;
-                break;
-            }
-        }
     }
+    // Туннель работает = служба держит сеанс и наш адаптер есть в системе.
+    // Сеанс опознаём по грязному флагу: служба ставит его до изменений и снимает
+    // только после откатa, то есть флаг есть всё время жизни сеанса. Без этого
+    // условия осиротевший адаптер (после сбоя) выдавался бы за работающий
+    // туннель, и восстановление сети не предлагалось бы.
+    //
+    // Достаточно присутствия адаптера, а не OperStatus=Up: Up у Wintun живёт
+    // только между StartSession и EndSession, и жёсткое требование Up делало
+    // ответ --status хрупким (один неудачный GetIfEntry2 — и живой туннель
+    // объявлялся аварийным). Маршруты и DNS снимает только откат, а он идёт
+    // вместе с флагом.
+    const bool live = out->running && !out->stop_pending;
+    out->tunnel_active = live && flag_present && adapter_found;
+    // Грязный флаг — маркер «изменения применены, откат ещё не сделан»: во
+    // время штатной работы он выставлен по делу и снимается вместе с откатом.
+    // Поэтому dirty значит «флаг есть, а живого туннеля за ним нет», то есть
+    // сеть осталась изменённой после аварии. Раньше dirty был просто «флаг
+    // есть» — из-за этого при работающем туннеле окно и `--status` требовали
+    // аварийный --restore, который гасил исправный режим.
+    out->dirty = flag_present && !out->tunnel_active;
     if (out->dirty) {
-        out->message = L"найден грязный флаг: сеть могла остаться перенаправлена";
+        // active=true в файле состояния здесь означает, что сеанс оборвался,
+        // не записав «выключено»: сеть почти наверняка осталась изменённой.
+        out->message = active
+                           ? L"прошлый сеанс TUN не завершился штатно: сеть "
+                             L"осталась перенаправлена"
+                           : L"найден грязный флаг: сеть могла остаться "
+                             L"перенаправлена";
     } else if (!out->installed) {
         out->message = L"служба не установлена";
     } else if (!out->running) {
         out->message = L"служба остановлена";
     } else if (out->tunnel_active) {
-        out->message = L"TUN-режим включён";
+        out->message = L"TUN-режим включён, сеть под управлением службы";
     } else {
         out->message = L"служба готова, TUN-режим выключен";
     }
@@ -4386,7 +4443,13 @@ bool QueryStatusInternal(Status* out) {
 int CmdStatus(bool json) {
     Status st;
     QueryStatus(&st);
-    if (st.dirty && st.admin) {
+    // Автооткат с правами — только когда сеть действительно брошена, то есть
+    // служба не работает: тогда откатывать больше некому. Пока служба жива,
+    // откатом владеет она (TeardownTunSession по STOP/обрыву pipe, RecoveryIfNeeded
+    // на старте), и второй откат из --status гонялся бы с ней за одни и те же
+    // маршруты, DNS и адаптер — в том числе посреди включения, когда флаг уже
+    // есть, а адаптер ещё создаётся. Для явного восстановления есть --restore.
+    if (st.dirty && st.admin && !st.running) {
         std::wstring report;
         bool ok = RollbackFromFile(&report);
         PrintLine(L"--- аварийное восстановление сети ---");
@@ -4394,11 +4457,15 @@ int CmdStatus(bool json) {
                      : L"восстановить не удалось: " + report);
         QueryStatus(&st);
     }
+    // Сырой флаг отдельно от dirty: при работающем туннеле файл есть, но это
+    // нормальное состояние «снимок сохранён, откат впереди», а не авария.
+    const bool flag_present = DirtyFlagExists();
     if (json) {
         mpx::J root = JObj();
         JAdd(root, "installed", JBool(st.installed));
         JAdd(root, "running", JBool(st.running));
         JAdd(root, "dirty", JBool(st.dirty));
+        JAdd(root, "flag_present", JBool(flag_present));
         JAdd(root, "backup_present", JBool(st.backup_present));
         JAdd(root, "tun_adapter_present", JBool(st.tun_adapter_present));
         JAdd(root, "tunnel_active", JBool(st.tunnel_active));
@@ -4417,7 +4484,8 @@ int CmdStatus(bool json) {
                        : std::wstring(L"не установлена")));
         PrintLine(L"TUN-адаптер:       " +
                   (st.tun_adapter_present
-                       ? st.tun_adapter_name + L" (" + std::wstring(kTunIp) + L"/32)"
+                       ? st.tun_adapter_name + L" (" + std::wstring(kTunIp) +
+                             L"/" + std::to_wstring(kTunPrefixLength) + L")"
                        : std::wstring(L"нет")));
         PrintLine(L"Режим TUN:         " +
                   (st.tunnel_active
@@ -4427,12 +4495,20 @@ int CmdStatus(bool json) {
         PrintLine(L"Снимок сети:       " +
                   (st.backup_present ? std::wstring(L"есть") : std::wstring(L"нет")));
         PrintLine(L"Грязный флаг:      " +
-                  (st.dirty ? std::wstring(L"ЕСТЬ — нужно восстановление сети")
-                            : std::wstring(L"нет")));
+                  (st.dirty
+                       ? std::wstring(L"ЕСТЬ — нужно восстановление сети")
+                       : flag_present
+                             ? std::wstring(L"есть — штатное состояние сеанса: "
+                                            L"снимок сохранён, откат сделает служба")
+                             : std::wstring(L"нет")));
         if (!st.message.empty()) PrintLine(L"Состояние:         " + st.message);
-        if (st.dirty && !st.admin) {
-            PrintLine(L"Подсказка: запустите \"myproxy-tun.exe --restore\" от "
-                      L"администратора (UAC), чтобы вернуть сеть.");
+        if (st.tunnel_active) {
+            PrintLine(L"Примечание:        туннель работает штатно, "
+                      L"восстановление сети не нужно.");
+        } else if (st.dirty) {
+            PrintLine(L"Подсказка: выключите туннель в окне клиента, затем "
+                      L"запустите \"myproxy-tun.exe --restore\" от администратора "
+                      L"(UAC), чтобы вернуть сеть.");
         }
     }
     if (!st.installed) return kExitNotInstalled;
@@ -4604,6 +4680,24 @@ int CmdRestore() {
     if (!IsElevated()) return RelaunchElevated(L"--restore", true);
     LogInit();
     LogInfo(L"restore: начало");
+    // Живой туннель намеренно НЕ блокирует откат: --restore — последняя линия
+    // обороны для зависшего режима, когда служба уже не отвечает, а сеть
+    // осталась перенаправленной. По живому туннелю его не должен звать UI —
+    // это обеспечивает честный QueryStatus (dirty = «сеть брошена», а не
+    // «режим включён»). Прямой вызов из консоли предупреждаем и всё равно
+    // выполняем: сначала штатно останавливаем службу, и она сама откатывает
+    // сеть своим откатом, без аварийной очистки.
+    bool was_active = false;
+    {
+        Status st;
+        if (QueryStatus(&st) && st.tunnel_active) {
+            was_active = true;
+            LogWarn(L"restore: TUN-режим сейчас работает — сначала остановлю "
+                    L"службу, сеть вернёт её штатный откат");
+            PrintLine(L"TUN-режим сейчас работает: сначала остановлю службу, "
+                      L"сеть вернёт её штатный откат.");
+        }
+    }
     if (ServiceExists()) {
         std::wstring serr;
         StopServiceAndWait(60000, &serr);
@@ -4611,7 +4705,10 @@ int CmdRestore() {
     bool needed = DirtyFlagExists() || FileExists(BackupPath());
     int rc = kExitOk;
     if (!needed) {
-        PrintLine(L"Восстанавливать нечего: снимок сети отсутствует.");
+        PrintLine(was_active
+                      ? L"Сеть уже возвращена штатным откатом службы — "
+                        L"восстанавливать нечего."
+                      : L"Восстанавливать нечего: снимок сети отсутствует.");
     } else {
         std::wstring report;
         if (RollbackFromFile(&report)) {

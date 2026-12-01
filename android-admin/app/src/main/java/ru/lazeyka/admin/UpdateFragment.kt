@@ -207,9 +207,13 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
         }
     }
 
-    /** Android 8+ требует отдельное разрешение «установка из этого приложения». */
+    /** Android 8+ требует отдельное разрешение «установка из этого приложения».
+     *  Если разрешение не объявлено в манифесте, canRequestPackageInstalls()
+     *  бросает SecurityException — тогда считаем, что разрешения нет, и
+     *  уводим пользователя в настройки, а не падаем. */
     private fun canInstall(): Boolean =
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.O || requireContext().packageManager.canRequestPackageInstalls()
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+            runCatching { requireContext().packageManager.canRequestPackageInstalls() }.getOrDefault(false)
 
     private fun askInstallPermission() {
         MaterialAlertDialogBuilder(requireContext())

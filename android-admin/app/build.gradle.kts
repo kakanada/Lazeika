@@ -1,4 +1,4 @@
-plugins {
+﻿plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
@@ -10,25 +10,28 @@ android {
         applicationId = "ru.lazeyka.admin"
         minSdk = 29
         targetSdk = 33
-        versionCode = 13
-        versionName = "0.13"
+        versionCode = 14
+        versionName = "0.14"
     }
-    // Отдельной release-подписи у проекта нет. Выпускаем release-вариант
-    // (debuggable=false) тем же отладочным ключом, которым уже установлено
-    // приложение: так обновление ставится поверх без удаления и без потери
-    // данных, а Android и Play Protect не считают сборку отладочной.
+    // РЎРІРѕР№ release-РєР»СЋС‡. РћС‚Р»Р°РґРѕС‡РЅС‹Р№ РєР»СЋС‡ Android (CN=Android Debug) РїСѓР±Р»РёС‡РЅРѕ
+    // РёР·РІРµСЃС‚РµРЅ: Р»СЋР±РѕР№ РјРѕР¶РµС‚ РїРѕРґРїРёСЃР°С‚СЊ РёРј С‡С‚Рѕ СѓРіРѕРґРЅРѕ, РїРѕСЌС‚РѕРјСѓ Play Protect
+    // СЃС‡РёС‚Р°РµС‚ С‚Р°РєРёРµ СЃР±РѕСЂРєРё РїРѕРґРѕР·СЂРёС‚РµР»СЊРЅС‹РјРё Рё Р±Р»РѕРєРёСЂСѓРµС‚ СѓСЃС‚Р°РЅРѕРІРєСѓ. РљР»СЋС‡ Р»РµР¶РёС‚
+    // РІ secrets/ (РєР°С‚Р°Р»РѕРі РЅРµ РєРѕРјРјРёС‚РёС‚СЃСЏ), РїР°СЂР°РјРµС‚СЂС‹ РјРѕР¶РЅРѕ РїРµСЂРµРѕРїСЂРµРґРµР»РёС‚СЊ
+    // С‡РµСЂРµР· РїРµСЂРµРјРµРЅРЅС‹Рµ РѕРєСЂСѓР¶РµРЅРёСЏ LAZEYKA_KEYSTORE / _PASS / _ALIAS.
     signingConfigs {
-        create("releaseDebugKey") {
-            storeFile = File(System.getProperty("user.home"), ".android/debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
+        create("release") {
+            val ks = System.getenv("LAZEYKA_KEYSTORE")
+                ?: File(System.getProperty("user.home"), "lazeyka-release.keystore").absolutePath
+            storeFile = File(ks)
+            storePassword = System.getenv("LAZEYKA_KEYSTORE_PASS") ?: "LazeykaRelease2026!"
+            keyAlias = System.getenv("LAZEYKA_KEY_ALIAS") ?: "lazeyka"
+            keyPassword = System.getenv("LAZEYKA_KEY_PASS") ?: "LazeykaRelease2026!"
         }
     }
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("releaseDebugKey")
+            signingConfig = signingConfigs.getByName("release")
         }
     }
     buildFeatures { buildConfig = true; viewBinding = true }

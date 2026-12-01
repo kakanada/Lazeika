@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/bg"
@@ -9,25 +8,24 @@
     android:paddingTop="12dp"
     android:paddingEnd="16dp">
 
+    <!-- Поиск и обновление: как строка действий на страницах клиента. -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:gravity="center_vertical"
         android:orientation="horizontal">
 
-        <com.google.android.material.textfield.TextInputLayout
-            style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
+        <EditText
+            android:id="@+id/search"
+            style="@style/Widget.Lazeyka.Field"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:hint="Поиск по журналу">
-
-            <com.google.android.material.textfield.TextInputEditText
-                android:id="@+id/search"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:singleLine="true" />
-        </com.google.android.material.textfield.TextInputLayout>
+            android:hint="Поиск по журналу"
+            android:importantForAutofill="no"
+            android:inputType="text"
+            android:maxLines="1"
+            android:textSize="15sp" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/refresh"
@@ -38,69 +36,70 @@
             android:text="@string/refresh" />
     </LinearLayout>
 
-    <!-- Отбор по уровням. Выбор хранится в настройках и не сбрасывается
-         автообновлением, сменой сервера или перезапуском приложения.
-         Chips переносятся на вторую строку, чтобы были видны все уровни. -->
-    <com.google.android.material.chip.ChipGroup
+    <!-- Уровни: кнопки-переключатели, как чипы уровней в клиенте.
+         Выбор хранится в настройках и не сбрасывается автообновлением. -->
+    <LinearLayout
         android:id="@+id/levels"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="2dp"
-        android:tag="tour-logfilter"
-        app:chipSpacingHorizontal="6dp"
-        app:selectionRequired="false"
-        app:singleLine="false"
-        app:singleSelection="false">
+        android:layout_marginTop="10dp"
+        android:orientation="horizontal"
+        android:tag="tour-logfilter">
 
-        <com.google.android.material.chip.Chip
+        <com.google.android.material.button.MaterialButton
             android:id="@+id/chip_debug"
-            style="@style/Widget.Material3.Chip.Filter"
-            android:layout_width="wrap_content"
+            style="@style/Widget.Lazeyka.Button.Chip"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:textSize="12sp"
+            android:layout_weight="1"
             android:tag="debug"
             android:text="debug" />
 
-        <com.google.android.material.chip.Chip
+        <com.google.android.material.button.MaterialButton
             android:id="@+id/chip_info"
-            style="@style/Widget.Material3.Chip.Filter"
-            android:layout_width="wrap_content"
+            style="@style/Widget.Lazeyka.Button.Chip"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:textSize="12sp"
+            android:layout_marginStart="4dp"
+            android:layout_weight="1"
             android:tag="info"
             android:text="info" />
 
-        <com.google.android.material.chip.Chip
+        <com.google.android.material.button.MaterialButton
             android:id="@+id/chip_warning"
-            style="@style/Widget.Material3.Chip.Filter"
-            android:layout_width="wrap_content"
+            style="@style/Widget.Lazeyka.Button.Chip"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:textSize="12sp"
+            android:layout_marginStart="4dp"
+            android:layout_weight="1"
             android:tag="warning"
-            android:text="warning" />
+            android:text="warn" />
 
-        <com.google.android.material.chip.Chip
+        <com.google.android.material.button.MaterialButton
             android:id="@+id/chip_error"
-            style="@style/Widget.Material3.Chip.Filter"
-            android:layout_width="wrap_content"
+            style="@style/Widget.Lazeyka.Button.Chip"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:textSize="12sp"
+            android:layout_marginStart="4dp"
+            android:layout_weight="1"
             android:tag="error"
             android:text="error" />
 
-        <com.google.android.material.chip.Chip
+        <com.google.android.material.button.MaterialButton
             android:id="@+id/chip_critical"
-            style="@style/Widget.Material3.Chip.Filter"
-            android:layout_width="wrap_content"
+            style="@style/Widget.Lazeyka.Button.Chip"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:textSize="12sp"
+            android:layout_marginStart="4dp"
+            android:layout_weight="1"
             android:tag="critical"
-            android:text="critical" />
-    </com.google.android.material.chip.ChipGroup>
+            android:text="crit" />
+    </LinearLayout>
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
         android:gravity="center_vertical"
         android:orientation="horizontal">
 
@@ -108,10 +107,9 @@
             android:id="@+id/status"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
             android:layout_weight="1"
-            android:textColor="@color/muted"
-            android:textSize="12sp" />
+            android:lineSpacingMultiplier="1.15"
+            android:textAppearance="@style/TextAppearance.Lazeyka.Muted" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/copy"
@@ -121,12 +119,14 @@
             android:text="Копировать" />
     </LinearLayout>
 
+    <!-- Журнал лежит на «утопленной» плашке, как в клиенте. -->
     <androidx.recyclerview.widget.RecyclerView
         android:id="@+id/list"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_marginTop="4dp"
+        android:layout_marginTop="10dp"
         android:layout_weight="1"
+        android:background="@drawable/bg_log"
         android:clipToPadding="false"
-        android:paddingBottom="24dp" />
+        android:padding="10dp" />
 </LinearLayout>

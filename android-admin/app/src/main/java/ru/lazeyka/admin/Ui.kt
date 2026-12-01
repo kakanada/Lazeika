@@ -1,4 +1,4 @@
-﻿package ru.lazeyka.admin
+package ru.lazeyka.admin
 
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -63,7 +63,7 @@ object Ui {
     fun section(ctx: Context, text: String): TextView =
         text(ctx, text, 15f, R.color.text).apply {
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, dp(ctx, 16), 0, dp(ctx, 4))
+            setPadding(0, dp(ctx, 16), 0, dp(ctx, 6))
         }
 
     fun muted(ctx: Context, text: String, sizeSp: Float = 13f): TextView =
@@ -135,16 +135,17 @@ object Ui {
         setCardBackgroundColor(color(ctx, R.color.surface))
         strokeWidth = dp(ctx, 1)
         strokeColor = color(ctx, R.color.line)
+        // Отступ снизу, как у карточек в клиенте: между панелями 12dp.
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { topMargin = dp(ctx, 10) }
+        ).apply { bottomMargin = dp(ctx, 12) }
     }
 
-    /** Содержимое карточки с одинаковыми внутренними отступами. */
+    /** Содержимое карточки: поля 16dp со всех сторон, как в клиенте. */
     fun cardBox(ctx: Context): LinearLayout = LinearLayout(ctx).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(ctx, 16), dp(ctx, 14), dp(ctx, 16), dp(ctx, 14))
+        setPadding(dp(ctx, 16), dp(ctx, 16), dp(ctx, 16), dp(ctx, 16))
     }
 
     /** Кнопка-действие в строке карточки (мелкая, текстовая). */
@@ -228,8 +229,8 @@ object Ui {
             setHintTextColor(color(ctx, R.color.muted))
             textSize = 15f
             setBackground(roundDrawable(ctx, R.color.field, R.color.line))
-            setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10))
-            minHeight = dp(ctx, 46)
+            setPadding(dp(ctx, 12), dp(ctx, 12), dp(ctx, 12), dp(ctx, 12))
+            minHeight = dp(ctx, 48)
             if (password) inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             if (multiline) {
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE

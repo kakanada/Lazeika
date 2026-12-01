@@ -25,13 +25,13 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
+                android:lineSpacingMultiplier="1.15"
                 android:text="@string/loading"
-                android:textColor="@color/muted"
-                android:textSize="12.5sp" />
+                android:textAppearance="@style/TextAppearance.Lazeyka.Muted" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/refresh"
-                style="@style/Widget.Lazeyka.Button.Tonal"
+                style="@style/Widget.Lazeyka.Button.Small"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="8dp"
@@ -46,7 +46,7 @@
             android:layout_marginTop="8dp"
             android:text="—"
             android:textColor="@color/text"
-            android:textSize="24sp"
+            android:textSize="28sp"
             android:textStyle="bold" />
 
         <TextView
@@ -54,6 +54,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
+            android:lineSpacingMultiplier="1.15"
             android:textColor="@color/muted"
             android:textSize="13sp" />
 
@@ -61,6 +62,7 @@
             android:id="@+id/cards"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
             android:orientation="vertical" />
 
         <TextView
@@ -69,6 +71,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="24dp"
             android:gravity="center"
+            android:lineSpacingMultiplier="1.15"
             android:text="@string/no_servers"
             android:textColor="@color/muted"
             android:textSize="14sp"
@@ -76,10 +79,10 @@
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/add_server"
-            android:layout_width="wrap_content"
+            style="@style/Widget.Lazeyka.Button"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_gravity="center_horizontal"
-            android:layout_marginTop="12dp"
+            android:layout_marginTop="16dp"
             android:text="Добавить сервер"
             android:visibility="gone" />
     </LinearLayout>

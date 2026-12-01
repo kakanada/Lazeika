@@ -3,8 +3,8 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="horizontal"
-    android:paddingTop="6dp"
-    android:paddingBottom="6dp">
+    android:paddingTop="5dp"
+    android:paddingBottom="5dp">
 
     <TextView
         android:id="@+id/time"
@@ -12,7 +12,7 @@
         android:layout_height="wrap_content"
         android:fontFamily="monospace"
         android:textColor="@color/muted"
-        android:textSize="11sp" />
+        android:textSize="12sp" />
 
     <!-- Маркер уровня: [DEBUG] / [INFO] / [WARN] / [ERROR] / [CRIT],
          цвет задаётся в адаптере по полю level из API. -->
@@ -23,7 +23,7 @@
         android:layout_marginStart="6dp"
         android:fontFamily="monospace"
         android:textColor="@color/muted"
-        android:textSize="11sp" />
+        android:textSize="12sp" />
 
     <TextView
         android:id="@+id/msg"
@@ -31,6 +31,7 @@
         android:layout_height="wrap_content"
         android:layout_marginStart="6dp"
         android:layout_weight="1"
+        android:lineSpacingMultiplier="1.15"
         android:textColor="@color/text"
-        android:textSize="12.5sp" />
+        android:textSize="13sp" />
 </LinearLayout>

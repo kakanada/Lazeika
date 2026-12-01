@@ -11,15 +11,16 @@
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:lineSpacingMultiplier="1.15"
         android:text="Адреса серверов и ключи доступа. Настройки хранятся на телефоне в зашифрованном виде."
-        android:textColor="@color/muted"
-        android:textSize="13sp" />
+        android:textAppearance="@style/TextAppearance.Lazeyka.Muted" />
 
     <com.google.android.material.button.MaterialButton
         android:id="@+id/add_server"
-        android:layout_width="wrap_content"
+        style="@style/Widget.Lazeyka.Button"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="10dp"
+        android:layout_marginTop="12dp"
         android:tag="tour-add"
         android:text="Добавить сервер" />
 
@@ -29,14 +30,14 @@
         android:layout_height="wrap_content"
         android:layout_marginTop="20dp"
         android:text="Серверов пока нет."
-        android:textColor="@color/muted"
+        android:textAppearance="@style/TextAppearance.Lazeyka.Muted"
         android:visibility="gone" />
 
     <androidx.recyclerview.widget.RecyclerView
         android:id="@+id/list"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_marginTop="8dp"
+        android:layout_marginTop="12dp"
         android:layout_weight="1"
         android:clipToPadding="false"
         android:paddingBottom="24dp" />

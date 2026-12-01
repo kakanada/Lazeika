@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Идентификаторы разделов админки. Раньше они приходили из menu/drawer.xml,
+     но шторка теперь строится кодом (как в клиентском приложении), поэтому
+     id объявлены отдельно: на них завязаны переключение экранов и обучение. -->
+<resources>
+    <item name="nav_dashboard" type="id" />
+    <item name="nav_servers" type="id" />
+    <item name="nav_clients" type="id" />
+    <item name="nav_config" type="id" />
+    <item name="nav_connections" type="id" />
+    <item name="nav_logs" type="id" />
+    <item name="nav_filter" type="id" />
+    <item name="nav_update" type="id" />
+    <item name="nav_webaccess" type="id" />
+    <item name="nav_help" type="id" />
+    <item name="nav_tour" type="id" />
+</resources>

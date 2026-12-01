@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/bg"
@@ -28,10 +27,8 @@
                 android:layout_weight="1"
                 android:ellipsize="end"
                 android:maxLines="1"
-                android:text="Сервер"
-                android:textColor="@color/text"
-                android:textSize="17sp"
-                android:textStyle="bold" />
+                android:text="@string/server"
+                android:textAppearance="@style/TextAppearance.Lazeyka.CardTitle" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/switch_server"
@@ -45,6 +42,7 @@
                 style="@style/Widget.Lazeyka.Button.Small"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
                 android:text="@string/refresh" />
         </LinearLayout>
 
@@ -52,127 +50,104 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
+            android:lineSpacingMultiplier="1.15"
             android:text="Проходящие адреса сервер не передаёт дальше по цепочке. Исходящие — не открывает сам."
-            android:textColor="@color/muted"
-            android:textSize="12sp" />
+            android:textAppearance="@style/TextAppearance.Lazeyka.Muted" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
             android:text="Проходящие: домены"
-            android:textColor="@color/text"
-            android:textSize="14sp"
-            android:textStyle="bold" />
+            android:textAppearance="@style/TextAppearance.Lazeyka.Section" />
 
-        <com.google.android.material.textfield.TextInputLayout
-            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+        <EditText
+            android:id="@+id/pass_domains"
+            style="@style/Widget.Lazeyka.Field"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="4dp">
-
-            <com.google.android.material.textfield.TextInputEditText
-                android:id="@+id/pass_domains"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:fontFamily="monospace"
-                android:gravity="top|start"
-                android:inputType="textMultiLine"
-                android:minLines="3"
-                android:textSize="12sp" />
-        </com.google.android.material.textfield.TextInputLayout>
+            android:layout_marginTop="6dp"
+            android:fontFamily="monospace"
+            android:gravity="top|start"
+            android:importantForAutofill="no"
+            android:inputType="textMultiLine"
+            android:minLines="3"
+            android:textSize="13sp" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
+            android:layout_marginTop="12dp"
             android:text="Проходящие: адреса и сети"
-            android:textColor="@color/text"
-            android:textSize="14sp"
-            android:textStyle="bold" />
+            android:textAppearance="@style/TextAppearance.Lazeyka.Section" />
 
-        <com.google.android.material.textfield.TextInputLayout
-            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+        <EditText
+            android:id="@+id/pass_ips"
+            style="@style/Widget.Lazeyka.Field"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="4dp">
-
-            <com.google.android.material.textfield.TextInputEditText
-                android:id="@+id/pass_ips"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:fontFamily="monospace"
-                android:gravity="top|start"
-                android:inputType="textMultiLine"
-                android:minLines="2"
-                android:textSize="12sp" />
-        </com.google.android.material.textfield.TextInputLayout>
+            android:layout_marginTop="6dp"
+            android:fontFamily="monospace"
+            android:gravity="top|start"
+            android:importantForAutofill="no"
+            android:inputType="textMultiLine"
+            android:minLines="2"
+            android:textSize="13sp" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
+            android:layout_marginTop="12dp"
             android:text="Исходящие: домены"
-            android:textColor="@color/text"
-            android:textSize="14sp"
-            android:textStyle="bold" />
+            android:textAppearance="@style/TextAppearance.Lazeyka.Section" />
 
-        <com.google.android.material.textfield.TextInputLayout
-            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+        <EditText
+            android:id="@+id/exit_domains"
+            style="@style/Widget.Lazeyka.Field"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="4dp">
-
-            <com.google.android.material.textfield.TextInputEditText
-                android:id="@+id/exit_domains"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:fontFamily="monospace"
-                android:gravity="top|start"
-                android:inputType="textMultiLine"
-                android:minLines="3"
-                android:textSize="12sp" />
-        </com.google.android.material.textfield.TextInputLayout>
+            android:layout_marginTop="6dp"
+            android:fontFamily="monospace"
+            android:gravity="top|start"
+            android:importantForAutofill="no"
+            android:inputType="textMultiLine"
+            android:minLines="3"
+            android:textSize="13sp" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
+            android:layout_marginTop="12dp"
             android:text="Исходящие: адреса и сети"
-            android:textColor="@color/text"
-            android:textSize="14sp"
-            android:textStyle="bold" />
+            android:textAppearance="@style/TextAppearance.Lazeyka.Section" />
 
-        <com.google.android.material.textfield.TextInputLayout
-            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+        <EditText
+            android:id="@+id/exit_ips"
+            style="@style/Widget.Lazeyka.Field"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="4dp">
-
-            <com.google.android.material.textfield.TextInputEditText
-                android:id="@+id/exit_ips"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:fontFamily="monospace"
-                android:gravity="top|start"
-                android:inputType="textMultiLine"
-                android:minLines="2"
-                android:textSize="12sp" />
-        </com.google.android.material.textfield.TextInputLayout>
+            android:layout_marginTop="6dp"
+            android:fontFamily="monospace"
+            android:gravity="top|start"
+            android:importantForAutofill="no"
+            android:inputType="textMultiLine"
+            android:minLines="2"
+            android:textSize="13sp" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/save"
+            style="@style/Widget.Lazeyka.Button"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
+            android:layout_marginTop="16dp"
             android:text="Применить" />
 
         <TextView
             android:id="@+id/status"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:textColor="@color/muted"
-            android:textSize="12sp" />
+            android:layout_marginTop="8dp"
+            android:lineSpacingMultiplier="1.15"
+            android:textAppearance="@style/TextAppearance.Lazeyka.Muted" />
     </LinearLayout>
 </ScrollView>

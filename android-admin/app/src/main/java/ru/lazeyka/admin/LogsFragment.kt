@@ -7,7 +7,7 @@ import android.view.View
 import android.view.ViewGroup
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
-import com.google.android.material.chip.Chip
+import com.google.android.material.button.MaterialButton
 import ru.lazeyka.admin.databinding.FragmentLogsBinding
 import ru.lazeyka.admin.databinding.ItemLogBinding
 
@@ -74,7 +74,7 @@ class LogsFragment : BaseFragment(R.layout.fragment_logs) {
         levelsReady = true
     }
 
-    private fun chips(): Map<String, Chip> = mapOf(
+    private fun chips(): Map<String, MaterialButton> = mapOf(
         "debug" to b.chipDebug,
         "info" to b.chipInfo,
         "warning" to b.chipWarning,
@@ -82,18 +82,37 @@ class LogsFragment : BaseFragment(R.layout.fragment_logs) {
         "critical" to b.chipCritical,
     )
 
+    /** Включённый уровень залит цветом уровня, выключенный — серая плашка. */
     private fun applyLevelChips() {
         for ((level, chip) in chips()) {
-            // Сначала состояние, потом слушатель: программная установка
-            // не должна считаться действием пользователя и писать настройки.
-            chip.isChecked = levels.contains(level)
-            chip.setOnCheckedChangeListener { _, checked ->
-                if (!levelsReady) return@setOnCheckedChangeListener
-                if (checked) levels.add(level) else levels.remove(level)
+            val on = levels.contains(level)
+            chip.setBackgroundColor(
+                Ui.color(requireContext(), if (on) levelFill(level) else R.color.surface_var),
+            )
+            chip.strokeWidth = if (on) 0 else Ui.dp(requireContext(), 1)
+            chip.strokeColor = android.content.res.ColorStateList.valueOf(
+                Ui.color(requireContext(), R.color.line),
+            )
+            chip.setTextColor(
+                Ui.color(requireContext(), if (on) R.color.bg else R.color.muted),
+            )
+            // Слушатель вешаем после установки состояния: программная
+            // установка не должна считаться действием пользователя.
+            chip.setOnClickListener {
+                if (!levelsReady) return@setOnClickListener
+                if (levels.contains(level)) levels.remove(level) else levels.add(level)
                 Store.setLogLevels(levels)
+                applyLevelChips()
                 applyFilter()
             }
         }
+    }
+
+    private fun levelFill(level: String): Int = when (level) {
+        "debug" -> R.color.muted
+        "warning" -> R.color.warn
+        "error", "critical" -> R.color.bad
+        else -> R.color.ok
     }
 
     override fun refresh() {

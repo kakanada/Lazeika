@@ -11,15 +11,15 @@
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:lineSpacingMultiplier="1.15"
         android:tag="tour-chain"
         android:text="Цепочка — это ключи по порядку звеньев. Отметьте по одному ключу на каждый сервер, скопируйте цепочку и вставьте её в приложение."
-        android:textColor="@color/muted"
-        android:textSize="13sp" />
+        android:textAppearance="@style/TextAppearance.Lazeyka.Muted" />
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
+        android:layout_marginTop="10dp"
         android:gravity="center_vertical"
         android:orientation="horizontal">
 
@@ -28,9 +28,9 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
+            android:lineSpacingMultiplier="1.15"
             android:text="@string/loading"
-            android:textColor="@color/muted"
-            android:textSize="12.5sp" />
+            android:textAppearance="@style/TextAppearance.Lazeyka.Muted" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/refresh"
@@ -44,7 +44,7 @@
         android:id="@+id/list"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_marginTop="6dp"
+        android:layout_marginTop="10dp"
         android:layout_weight="1"
         android:clipToPadding="false"
         android:paddingBottom="12dp" />
@@ -57,6 +57,7 @@
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/copy_chain"
+            style="@style/Widget.Lazeyka.Button"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
@@ -64,10 +65,11 @@
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/qr_chain"
-            style="@style/Widget.Lazeyka.Button.Tonal"
-            android:layout_width="wrap_content"
+            style="@style/Widget.Lazeyka.Button.Secondary"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_marginStart="10dp"
-            android:text="QR" />
+            android:layout_weight="1"
+            android:text="QR-код" />
     </LinearLayout>
 </LinearLayout>

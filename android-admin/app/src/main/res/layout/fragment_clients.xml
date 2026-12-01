@@ -21,10 +21,8 @@
             android:layout_weight="1"
             android:ellipsize="end"
             android:maxLines="1"
-            android:text="Сервер"
-            android:textColor="@color/text"
-            android:textSize="17sp"
-            android:textStyle="bold" />
+            android:text="@string/server"
+            android:textAppearance="@style/TextAppearance.Lazeyka.CardTitle" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/switch_server"
@@ -34,10 +32,18 @@
             android:text="Сменить" />
     </LinearLayout>
 
-    <LinearLayout
+    <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="4dp"
+        android:lineSpacingMultiplier="1.15"
+        android:text="Клиенты — это подключения пользователей. Ключ выдаётся один раз: передайте его человеку, он вставит ключ в приложение."
+        android:textAppearance="@style/TextAppearance.Lazeyka.Muted" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
         android:gravity="center_vertical"
         android:orientation="horizontal">
 
@@ -47,11 +53,11 @@
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:text="@string/loading"
-            android:textColor="@color/muted"
-            android:textSize="12.5sp" />
+            android:textAppearance="@style/TextAppearance.Lazeyka.Muted" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/create_client"
+            style="@style/Widget.Lazeyka.Button"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginStart="8dp"
@@ -59,20 +65,11 @@
             android:text="Новый клиент" />
     </LinearLayout>
 
-    <TextView
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="4dp"
-        android:lineSpacingMultiplier="1.15"
-        android:text="Клиенты — это подключения пользователей. Ключ выдаётся один раз: передайте его человеку, он вставит ключ в приложение."
-        android:textColor="@color/muted"
-        android:textSize="12sp" />
-
     <androidx.recyclerview.widget.RecyclerView
         android:id="@+id/list"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_marginTop="8dp"
+        android:layout_marginTop="10dp"
         android:layout_weight="1"
         android:clipToPadding="false"
         android:paddingBottom="24dp" />

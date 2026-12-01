@@ -11,8 +11,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
-import android.view.Menu
-import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -24,14 +22,32 @@ import androidx.drawerlayout.widget.DrawerLayout
 import androidx.fragment.app.Fragment
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import com.google.android.material.navigation.NavigationView
 import ru.lazeyka.admin.databinding.ActivityMainBinding
 import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
+    /** Раздел админки: пункт меню и экран, который он открывает. */
+    private data class Screen(val id: Int, val title: Int)
+
+    private val screens = listOf(
+        Screen(R.id.nav_dashboard, R.string.nav_dashboard),
+        Screen(R.id.nav_servers, R.string.nav_servers),
+        Screen(R.id.nav_clients, R.string.nav_clients),
+        Screen(R.id.nav_config, R.string.nav_config),
+        Screen(R.id.nav_connections, R.string.nav_connections),
+        Screen(R.id.nav_logs, R.string.nav_logs),
+        Screen(R.id.nav_filter, R.string.nav_filter),
+        Screen(R.id.nav_update, R.string.nav_update),
+        Screen(R.id.nav_webaccess, R.string.nav_webaccess),
+        Screen(R.id.nav_help, R.string.nav_help),
+    )
+
     private lateinit var b: ActivityMainBinding
     private var currentScreen = R.id.nav_dashboard
+
+    /** Кнопки шторки: подсвечиваем ту, чей раздел открыт. */
+    private val navButtons = LinkedHashMap<Int, MaterialButton>()
 
     /** Обёртка над всем экраном: на неё ложится подсветка обучения. */
     private lateinit var rootFrame: FrameLayout
@@ -64,33 +80,15 @@ class MainActivity : AppCompatActivity() {
             ),
         )
         setContentView(rootFrame)
-        setSupportActionBar(b.toolbar)
-        supportActionBar?.setDisplayHomeAsUpEnabled(false)
-        // Иконку меню ставим после setSupportActionBar: иначе ActionBar
-        // может затереть navigationIcon из разметки.
-        b.toolbar.setNavigationIcon(R.drawable.ic_menu)
-        androidx.appcompat.content.res.AppCompatResources.getDrawable(this, R.drawable.ic_menu)?.let { d ->
-            val tinted = androidx.core.graphics.drawable.DrawableCompat.wrap(d.mutate())
-            androidx.core.graphics.drawable.DrawableCompat.setTint(tinted, Ui.color(this, R.color.text))
-            b.toolbar.navigationIcon = tinted
-        }
-        b.toolbar.setNavigationOnClickListener { b.drawer.openDrawer(b.nav) }
+        b.menu.setOnClickListener { b.drawer.openDrawer(b.side) }
         b.drawer.addDrawerListener(object : DrawerLayout.SimpleDrawerListener() {
             override fun onDrawerOpened(drawerView: android.view.View) {
                 paintHeader()
             }
         })
-        b.nav.setNavigationItemSelectedListener { item ->
-            b.drawer.closeDrawers()
-            if (item.itemId == R.id.nav_tour) {
-                // Обучение можно повторить в любой момент — пункт меню и
-                // кнопка на экране «Справка» делают одно и то же.
-                b.root.postDelayed({ startTour() }, 350)
-            } else {
-                openScreen(item.itemId)
-            }
-            true
-        }
+        buildNav()
+        b.sideSwitchServer.setOnClickListener { showServerDialog() }
+        b.sideTheme.setOnClickListener { showThemeDialog() }
         handleImport()
         applyIntentExtras(intent)
         paintHeader()
@@ -102,6 +100,79 @@ class MainActivity : AppCompatActivity() {
         val forceTour = intent?.getBooleanExtra("tour", false) == true
         if (savedInstanceState == null && (forceTour || !Store.tourDone())) {
             b.root.postDelayed({ startTour() }, 900)
+        }
+    }
+
+    /**
+     * Пункты шторки — обычные кнопки, как в клиентском приложении: во всю
+     * ширину, высота 48dp, зазор 8dp, выбранный залит акцентом.
+     */
+    private fun buildNav() {
+        b.navItems.removeAllViews()
+        navButtons.clear()
+        for (s in screens) {
+            val item = navItem(getString(s.title))
+            item.setOnClickListener {
+                b.drawer.closeDrawer(b.side)
+                openScreen(s.id)
+            }
+            navButtons[s.id] = item
+            b.navItems.addView(item)
+        }
+        val tour = navItem(getString(R.string.nav_tour))
+        tour.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(8) }
+        tour.setOnClickListener {
+            b.drawer.closeDrawer(b.side)
+            b.root.postDelayed({ startTour() }, 350)
+        }
+        b.navItems.addView(tour)
+        paintNav()
+    }
+
+    /** Кнопка шторки в клиентском виде: 15sp, 48dp, без капса и тени. */
+    private fun navItem(text: String): MaterialButton {
+        val item = MaterialButton(
+            this,
+            null,
+            com.google.android.material.R.attr.materialButtonStyle,
+        )
+        item.text = text
+        item.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+        item.textSize = 15f
+        item.isAllCaps = false
+        item.minWidth = 0
+        item.minimumWidth = 0
+        item.minHeight = dp(48)
+        item.minimumHeight = dp(48)
+        item.insetTop = 0
+        item.insetBottom = 0
+        item.elevation = 0f
+        item.stateListAnimator = null
+        item.setPadding(dp(14), dp(10), dp(14), dp(10))
+        item.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { bottomMargin = dp(8) }
+        return item
+    }
+
+    /** Выбранный пункт залит акцентом, остальные — плашка с рамкой. */
+    private fun paintNav() {
+        for ((id, item) in navButtons) {
+            val active = id == currentScreen
+            item.setBackgroundColor(
+                Ui.color(this, if (active) R.color.brand else R.color.surface_var),
+            )
+            item.strokeWidth = if (active) 0 else dp(1)
+            item.strokeColor = android.content.res.ColorStateList.valueOf(
+                Ui.color(this, R.color.line),
+            )
+            item.setTextColor(
+                Ui.color(this, if (active) R.color.on_brand else R.color.text),
+            )
         }
     }
 
@@ -188,9 +259,9 @@ class MainActivity : AppCompatActivity() {
             R.id.nav_help -> getString(R.string.nav_help)
             else -> getString(R.string.nav_dashboard)
         }
-        b.toolbar.title = title
+        b.heading.text = title
         paintSubtitle()
-        b.nav.setCheckedItem(if (id == R.id.nav_dashboard) R.id.nav_dashboard else id)
+        paintNav()
         supportFragmentManager.beginTransaction()
             .setReorderingAllowed(true)
             .replace(R.id.content, fragment)
@@ -200,63 +271,49 @@ class MainActivity : AppCompatActivity() {
     fun paintSubtitle() {
         val servers = Store.servers()
         val active = Store.activeServer()
-        val subtitle = when {
+        b.sideServer.text = when {
             (currentScreen == R.id.nav_dashboard || currentScreen == R.id.nav_connections) && servers.size > 1 ->
                 "Все серверы · ${servers.size}"
-            active != null -> active.name
-            else -> "Серверов нет"
+            active != null -> "${active.name} · ${active.host}"
+            else -> getString(R.string.no_servers)
         }
-        b.toolbar.subtitle = subtitle
-        b.toolbar.setSubtitleTextColor(Ui.color(this, R.color.muted))
         paintHeader()
     }
 
     private fun paintHeader() {
-        b.nav.getHeaderView(0).findViewById<android.widget.TextView>(R.id.nav_sub)?.text =
-            Store.activeServer()?.let { "${it.name} · ${it.host}" } ?: getString(R.string.all_servers)
+        b.sideServer.text = Store.activeServer()?.let { "${it.name} · ${it.host}" }
+            ?: getString(R.string.all_servers)
     }
 
-    override fun onCreateOptionsMenu(menu: Menu): Boolean {
-        menuInflater.inflate(R.menu.main, menu)
-        return true
-    }
-
-    override fun onOptionsItemSelected(item: MenuItem): Boolean {
-        when (item.itemId) {
-            R.id.action_switch_server -> {
-                val servers = Store.servers()
-                if (servers.isEmpty()) {
-                Ui.toast(this, "Серверов нет — добавьте в разделе «Серверы»")
-                    return true
-                }
-                val active = Store.activeId()
-                val names = servers.map { (if (it.id == active) "● " else "○ ") + it.name + " · " + it.host }.toTypedArray()
-                MaterialAlertDialogBuilder(this)
-                    .setTitle("Активный сервер")
-                    .setItems(names) { _, which ->
-                        Store.setActiveId(servers[which].id)
-                        paintSubtitle()
-                        (supportFragmentManager.findFragmentById(R.id.content) as? BaseFragment)?.refresh()
-                    }
-                    .show()
-                return true
-            }
-            R.id.action_theme -> {
-                showThemeDialog()
-                return true
-            }
+    /** Диалог выбора активного сервера — общий для шторки и экранов. */
+    private fun showServerDialog() {
+        val servers = Store.servers()
+        if (servers.isEmpty()) {
+            Ui.toast(this, "Серверов нет — добавьте в разделе «Серверы»")
+            return
         }
-        return super.onOptionsItemSelected(item)
+        val active = Store.activeId()
+        val names = servers.map { (if (it.id == active) "● " else "○ ") + it.name + " · " + it.host }
+            .toTypedArray()
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Активный сервер")
+            .setItems(names) { _, which ->
+                Store.setActiveId(servers[which].id)
+                paintSubtitle()
+                (supportFragmentManager.findFragmentById(R.id.content) as? BaseFragment)?.refresh()
+            }
+            .show()
     }
 
     private fun showThemeDialog() {
-        val modes = arrayOf("Как в системе", "Светлая", "Тёмная")
+        val light = Store.themeMode() == 1
+        val modes = arrayOf("Тёмная", "Светлая")
         MaterialAlertDialogBuilder(this)
             .setTitle("Тема оформления")
-            .setSingleChoiceItems(modes, Store.themeMode()) { d, which ->
-                Store.setThemeMode(which)
+            .setSingleChoiceItems(modes, if (light) 1 else 0) { d, which ->
+                Store.setThemeMode(if (which == 1) 1 else 2)
                 d.dismiss()
-                applyThemeMode(which)
+                applyThemeMode(Store.themeMode())
                 recreate()
             }
             .setNegativeButton(R.string.cancel, null)
@@ -268,7 +325,7 @@ class MainActivity : AppCompatActivity() {
             finishTour(markDone = false)
             return
         }
-        if (b.drawer.isDrawerOpen(b.nav)) {
+        if (b.drawer.isDrawerOpen(b.side)) {
             b.drawer.closeDrawers()
             return
         }
@@ -408,18 +465,24 @@ class MainActivity : AppCompatActivity() {
     private fun tourButton(text: String, primary: Boolean): MaterialButton =
         MaterialButton(this).apply {
             this.text = text
-            textSize = 13f
+            textSize = 15f
             isAllCaps = false
             minWidth = 0
             minimumWidth = 0
-            minHeight = dp(40)
-            minimumHeight = dp(40)
+            minHeight = dp(48)
+            minimumHeight = dp(48)
             insetTop = 0
             insetBottom = 0
-            setPadding(dp(14), dp(6), dp(14), dp(6))
+            elevation = 0f
+            stateListAnimator = null
+            setPadding(dp(14), dp(10), dp(14), dp(10))
             if (!primary) {
-                setBackgroundColor(Color.TRANSPARENT)
-                setTextColor(Ui.color(this@MainActivity, R.color.brand))
+                setBackgroundColor(Ui.color(this@MainActivity, R.color.surface_var))
+                setTextColor(Ui.color(this@MainActivity, R.color.text))
+                strokeWidth = dp(1)
+                strokeColor = android.content.res.ColorStateList.valueOf(
+                    Ui.color(this@MainActivity, R.color.line),
+                )
             }
         }
 
@@ -571,15 +634,16 @@ class MainActivity : AppCompatActivity() {
 
         private fun toolbarRect(): RectF {
             val t = IntArray(2)
-            b.toolbar.getLocationInWindow(t)
+            b.heading.getLocationInWindow(t)
             val o = IntArray(2)
             overlay.getLocationInWindow(o)
-            if (b.toolbar.width <= 0 || b.toolbar.height <= 0) return RectF()
+            if (b.heading.width <= 0 || b.heading.height <= 0) return RectF()
+            val pad = dp(6)
             return RectF(
-                (t[0] - o[0]).toFloat(),
-                (t[1] - o[1]).toFloat(),
-                (t[0] - o[0] + b.toolbar.width).toFloat(),
-                (t[1] - o[1] + b.toolbar.height).toFloat(),
+                (t[0] - o[0] - pad).toFloat(),
+                (t[1] - o[1] - pad).toFloat(),
+                (t[0] - o[0] + b.heading.width + pad).toFloat(),
+                (t[1] - o[1] + b.heading.height + pad).toFloat(),
             )
         }
 

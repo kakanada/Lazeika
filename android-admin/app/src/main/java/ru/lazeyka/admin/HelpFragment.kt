@@ -138,8 +138,8 @@ class HelpFragment : BaseFragment(R.layout.fragment_help) {
         box.addView(
             paragraph(
                 ctx,
-                "Шаг 4. Готово. «Обзор» покажет сервер, а его имя появится в подзаголовке вверху. " +
-                    "Если серверов несколько, активный меняется кнопкой со стрелками справа вверху.",
+                "Шаг 4. Готово. «Обзор» покажет сервер. Если серверов несколько, активный меняется " +
+                    "кнопкой «Сменить сервер» в меню слева.",
             ),
         )
     }
@@ -219,9 +219,9 @@ class HelpFragment : BaseFragment(R.layout.fragment_help) {
         box.addView(
             paragraph(
                 ctx,
-                "Справа вверху — кнопка со стрелками для смены сервера и меню «⋮». В меню есть " +
-                    "«Тема»: как в системе, светлая или тёмная. Выбор запоминается и применяется сразу " +
-                    "на всех экранах.",
+                "Всё управление собрано в меню слева — его открывает кнопка «Меню» вверху. Там же " +
+                    "внизу две кнопки: «Сменить сервер» и «Тема оформления». Тема бывает тёмная и " +
+                    "светлая; выбор запоминается и применяется сразу на всех экранах.",
                 10,
             ),
         )
@@ -332,9 +332,13 @@ class HelpFragment : BaseFragment(R.layout.fragment_help) {
             text = "Пройти обучение"
             isAllCaps = false
             textSize = 15f
-            minHeight = Ui.dp(ctx, 46)
+            minHeight = Ui.dp(ctx, 48)
             minWidth = 0
             minimumWidth = 0
+            insetTop = 0
+            insetBottom = 0
+            elevation = 0f
+            stateListAnimator = null
             setOnClickListener { (activity as? MainActivity)?.startTour() }
         }
         box.addView(

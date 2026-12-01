@@ -78,7 +78,7 @@ object Ui {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(ctx, 6), 0, 0)
         }
-        box.addView(text(ctx, label, 11.5f, R.color.muted))
+        box.addView(text(ctx, label, 12f, R.color.muted))
         box.addView(text(ctx, value, 12.5f, R.color.text, mono).apply {
             setLineSpacing(0f, 1.12f)
             setTextIsSelectable(true)
@@ -106,7 +106,7 @@ object Ui {
         })
         box.addView(head)
         if (detail.isNotBlank()) {
-            box.addView(text(ctx, detail, 11.5f, R.color.muted).apply {
+            box.addView(text(ctx, detail, 12f, R.color.muted).apply {
                 setPadding(0, dp(ctx, 1), 0, 0)
             })
         }
@@ -240,7 +240,7 @@ object Ui {
             setSingleLine(!multiline)
         }
         box.addView(edit, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        val err = text(ctx, "", 11.5f, R.color.bad).apply {
+        val err = text(ctx, "", 12f, R.color.bad).apply {
             setPadding(dp(ctx, 2), dp(ctx, 4), 0, 0)
             visibility = View.GONE
         }

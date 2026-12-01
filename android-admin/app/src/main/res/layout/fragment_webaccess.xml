@@ -58,7 +58,7 @@
                 android:layout_marginTop="10dp"
                 android:text="Веб-панель администратора"
                 android:textColor="@color/muted"
-                android:textSize="11.5sp" />
+                android:textSize="12sp" />
 
             <TextView
                 android:id="@+id/web_admin_url"
@@ -76,7 +76,7 @@
                 android:layout_marginTop="8dp"
                 android:text="Кабинет для клиентов"
                 android:textColor="@color/muted"
-                android:textSize="11.5sp" />
+                android:textSize="12sp" />
 
             <TextView
                 android:id="@+id/web_portal_url"
@@ -143,7 +143,7 @@
                 android:layout_marginTop="10dp"
                 android:text="Логин"
                 android:textColor="@color/muted"
-                android:textSize="11.5sp" />
+                android:textSize="12sp" />
 
             <TextView
                 android:id="@+id/web_login"
@@ -161,7 +161,7 @@
                 android:layout_marginTop="8dp"
                 android:text="Пароль или ключ"
                 android:textColor="@color/muted"
-                android:textSize="11.5sp" />
+                android:textSize="12sp" />
 
             <TextView
                 android:id="@+id/web_secret"

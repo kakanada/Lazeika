@@ -515,7 +515,8 @@ class MainActivity : AppCompatActivity() {
             card.setPadding(dp(16), dp(12), dp(16), dp(12))
             card.background = rounded(
                 Ui.color(this@MainActivity, R.color.surface),
-                Color.parseColor("#ff5a5a"),
+                // Как в клиенте: в светлой теме рамка тура темнее, чтобы читалась на белом.
+                Color.parseColor(if (Store.themeMode() == 1) "#c23616" else "#ff5a5a"),
             )
             card.elevation = dp(8).toFloat()
             card.layoutParams = FrameLayout.LayoutParams(

@@ -303,7 +303,7 @@ class ClientsAdapter : RecyclerView.Adapter<ClientsAdapter.VH>() {
             typeface = Typeface.DEFAULT_BOLD
         })
         if (slot.label.isNotBlank() && slot.label != slot.title) {
-            box.addView(Ui.muted(ctx, "У пользователя: «${slot.label}»", 11.5f))
+            box.addView(Ui.muted(ctx, "У пользователя: «${slot.label}»", 12f))
         }
         if (slot.adminNote.isNotBlank()) {
             box.addView(
@@ -312,8 +312,8 @@ class ClientsAdapter : RecyclerView.Adapter<ClientsAdapter.VH>() {
                 },
             )
         }
-        box.addView(Ui.muted(ctx, "ID ключа: " + slot.publicId, 11f).apply { setPadding(0, Ui.dp(ctx, 2), 0, 0) })
-        val key = Ui.text(ctx, slot.key, 11f, R.color.text, mono = true)
+        box.addView(Ui.muted(ctx, "ID ключа: " + slot.publicId, 12f).apply { setPadding(0, Ui.dp(ctx, 2), 0, 0) })
+        val key = Ui.text(ctx, slot.key, 12f, R.color.text, mono = true)
         key.typeface = Typeface.MONOSPACE
         key.setTextIsSelectable(true)
         key.setPadding(0, Ui.dp(ctx, 2), 0, Ui.dp(ctx, 2))

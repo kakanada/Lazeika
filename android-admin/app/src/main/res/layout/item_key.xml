@@ -36,6 +36,6 @@
             android:layout_height="wrap_content"
             android:fontFamily="monospace"
             android:textColor="@color/muted"
-            android:textSize="11sp" />
+            android:textSize="12sp" />
     </LinearLayout>
 </LinearLayout>

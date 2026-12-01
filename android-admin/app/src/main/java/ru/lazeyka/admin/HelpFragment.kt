@@ -328,17 +328,18 @@ class HelpFragment : BaseFragment(R.layout.fragment_help) {
                 10,
             ),
         )
-        val button = com.google.android.material.button.MaterialButton(ctx).apply {
+        // Основная кнопка в стиле Lazeyka (как Widget.Lazeyka.Button): высота
+        // 48dp и 15sp берутся из базового стиля, здесь — заливка бренда.
+        val button = com.google.android.material.button.MaterialButton(
+            ctx,
+            null,
+            com.google.android.material.R.attr.materialButtonStyle,
+        ).apply {
             text = "Пройти обучение"
-            isAllCaps = false
-            textSize = 15f
-            minHeight = Ui.dp(ctx, 48)
-            minWidth = 0
-            minimumWidth = 0
-            insetTop = 0
-            insetBottom = 0
-            elevation = 0f
-            stateListAnimator = null
+            backgroundTintList = android.content.res.ColorStateList.valueOf(Ui.color(ctx, R.color.brand))
+            setTextColor(Ui.color(ctx, R.color.on_brand))
+            // Основная кнопка клиента — без рамки (у второй кнопки стиля она есть).
+            strokeWidth = 0
             setOnClickListener { (activity as? MainActivity)?.startTour() }
         }
         box.addView(

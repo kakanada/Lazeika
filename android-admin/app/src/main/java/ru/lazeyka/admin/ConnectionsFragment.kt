@@ -3,6 +3,7 @@ package ru.lazeyka.admin
 import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
+import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import ru.lazeyka.admin.databinding.FragmentConnectionsBinding
 
@@ -263,23 +264,23 @@ class ConnectionsFragment : BaseFragment(R.layout.fragment_connections) {
         sub.add(entry.server.name)
         if (entry.client.isNotBlank()) sub.add(entry.client)
         if (chain.profile.isNotBlank()) sub.add(chain.profile)
-        box.addView(Ui.muted(ctx, sub.joinToString(" · "), 11.5f))
+        box.addView(Ui.muted(ctx, sub.joinToString(" · "), 12f))
 
         val place = Fmt.place(chain.place, chain.city, chain.country)
         val where = ArrayList<String>()
         if (place.isNotBlank()) where.add(place)
         if (chain.ip.isNotBlank()) where.add(chain.ip)
-        if (where.isNotEmpty()) box.addView(Ui.muted(ctx, where.joinToString(" · "), 11.5f))
+        if (where.isNotEmpty()) box.addView(Ui.muted(ctx, where.joinToString(" · "), 12f))
 
         box.addView(
             Ui.muted(
                 ctx,
                 "↓ ${Fmt.rate(chain.downBps)} · ↑ ${Fmt.rate(chain.upBps)} · " +
                     "передано ↓ ${Fmt.bytes(chain.downBytes)} / ↑ ${Fmt.bytes(chain.upBytes)}",
-                11.5f,
+                12f,
             ),
         )
-        if (chain.slot.isNotBlank()) box.addView(Ui.muted(ctx, "Ключ: ${chain.slot}", 11f))
+        if (chain.slot.isNotBlank()) box.addView(Ui.muted(ctx, "Ключ: ${chain.slot}", 12f))
         if (entry.adminNote.isNotBlank()) {
             box.addView(
                 Ui.text(ctx, "Заметка: ${entry.adminNote}", 12f, R.color.warn).apply {
@@ -291,19 +292,27 @@ class ConnectionsFragment : BaseFragment(R.layout.fragment_connections) {
         val actions = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
-            setPadding(0, Ui.dp(ctx, 2), 0, 0)
+            setPadding(0, Ui.dp(ctx, 8), 0, 0)
         }
-        actions.addView(Ui.smallButton(ctx, "Имя и заметка").apply {
+        // Действия строки — обычные кнопки Lazeyka (48dp), как в клиенте,
+        // а не мелкие текстовые: по ним удобно попадать пальцем.
+        actions.addView(actionButton(ctx, "Имя и заметка").apply {
             setOnClickListener { askRename(entry) }
         })
         if (entry.markerIndex >= 0) {
-            actions.addView(Ui.smallButton(ctx, "На карте").apply {
-                setOnClickListener {
-                    selectedKey = entry.key
-                    b.map.focus(entry.markerIndex)
-                    renderChains()
-                }
-            })
+            actions.addView(
+                actionButton(ctx, "На карте").apply {
+                    setOnClickListener {
+                        selectedKey = entry.key
+                        b.map.focus(entry.markerIndex)
+                        renderChains()
+                    }
+                },
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { marginStart = Ui.dp(ctx, 8) },
+            )
         }
         box.addView(actions)
         card.addView(box)
@@ -315,6 +324,12 @@ class ConnectionsFragment : BaseFragment(R.layout.fragment_connections) {
         }
         return card
     }
+
+    /** Кнопка-действие в карточке: стиль Lazeyka (вторая кнопка, высота 48dp). */
+    private fun actionButton(ctx: android.content.Context, label: String): MaterialButton =
+        MaterialButton(ctx, null, com.google.android.material.R.attr.materialButtonStyle).apply {
+            text = label
+        }
 
     private fun askRename(entry: Entry) {
         val ctx = requireContext()

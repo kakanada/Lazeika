@@ -118,7 +118,7 @@ class DashboardFragment : BaseFragment(R.layout.fragment_dashboard) {
         }
         box.addView(head)
 
-        box.addView(Ui.muted(ctx, "Подключение: " + snap.server.host + ":" + snap.server.port, 11.5f))
+        box.addView(Ui.muted(ctx, "Подключение: " + snap.server.host + ":" + snap.server.port, 12f))
         val dash = snap.dash
         if (dash == null) {
             val err = Ui.text(ctx, snap.error ?: "Нет связи", 12.5f, R.color.bad)
@@ -138,7 +138,7 @@ class DashboardFragment : BaseFragment(R.layout.fragment_dashboard) {
                     12.5f,
                 ).apply { setPadding(0, Ui.dp(ctx, 8), 0, 0) },
             )
-            box.addView(Ui.muted(ctx, "Передано ↓ ${Fmt.bytes(dash.downBytes)} · ↑ ${Fmt.bytes(dash.upBytes)}", 11.5f))
+            box.addView(Ui.muted(ctx, "Передано ↓ ${Fmt.bytes(dash.downBytes)} · ↑ ${Fmt.bytes(dash.upBytes)}", 12f))
             ServerDetails.fillNetwork(ctx, box, dash)
             val v = snap.version
             if (v != null && v.updateAvailable) {
@@ -153,14 +153,12 @@ class DashboardFragment : BaseFragment(R.layout.fragment_dashboard) {
                         layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                     },
                 )
-                row.addView(com.google.android.material.button.MaterialButton(ctx, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+                row.addView(com.google.android.material.button.MaterialButton(
+                    ctx,
+                    null,
+                    com.google.android.material.R.attr.materialButtonStyle,
+                ).apply {
                     text = "Обновить"
-                    textSize = 12.5f
-                    isAllCaps = false
-                    minWidth = 0
-                    minimumWidth = 0
-                    minHeight = 0
-                    minimumHeight = 0
                     setOnClickListener {
                         Store.setActiveId(snap.server.id)
                         (activity as? MainActivity)?.paintSubtitle()

@@ -144,12 +144,20 @@ return true;
 struct TunRunState {
 std::mutex mu;
 bool starting = false;
+// Адаптер служба уже включила (on=true), но рабочий цикл ещё не пошёл:
+// идёт проверка сети, выбор цепочки, DNS-соединение и init стека. В этом
+// состоянии heartbeat отмечает поток подготовки, а не рабочий цикл, поэтому
+// сторож не должен мерить застой обычным порогом в 10 с. Чтобы «вечный»
+// heartbeat не маскировал настоящее зависание, у подготовки есть жёсткий
+// срок от prepareSinceMs.
+bool preparing = false;
 bool on = false;
 bool stopping = false;
 QString adapter;
 QString error;
 QString serviceState;   // «служба: работает» и т. п. для heartbeat
 uint64_t onSinceMs = 0;  // GetTickCount64 момента включения
+uint64_t prepareSinceMs = 0;  // GetTickCount64 начала подготовки
 uint64_t pktIn = 0;
 uint64_t pktOut = 0;
 };
@@ -160,6 +168,8 @@ TunRunView tunRunView() {
 TunRunView v;
 std::lock_guard<std::mutex> g(g_tunRun.mu);
 v.starting = g_tunRun.starting;
+v.preparing = g_tunRun.preparing;
+v.prepareSinceMs = g_tunRun.prepareSinceMs;
 v.on = g_tunRun.on;
 v.stopping = g_tunRun.stopping;
 v.adapter = g_tunRun.adapter;
@@ -174,6 +184,7 @@ return v;
 void tunStateStarting() {
 std::lock_guard<std::mutex> g(g_tunRun.mu);
 g_tunRun.starting = true;
+g_tunRun.preparing = false;
 g_tunRun.on = false;
 g_tunRun.stopping = false;
 g_tunRun.adapter.clear();
@@ -182,7 +193,14 @@ g_tunRun.error.clear();
 
 void tunStateRunning(const QString& adapter) {
 std::lock_guard<std::mutex> g(g_tunRun.mu);
+// starting снимаем (кнопку снова можно нажать), но взводим preparing:
+// адаптер уже включён, а рабочий цикл ещё не пошёл — впереди проверка сети,
+// выбор цепочки, подъём DNS-соединения и init стека. Пока флаг стоит, сторож
+// не должен мерить застой обычным порогом (10 с). Снимает его
+// tunStatePrepared() — сразу после первого heartbeat рабочего цикла.
 g_tunRun.starting = false;
+g_tunRun.preparing = true;
+g_tunRun.prepareSinceMs = GetTickCount64();
 g_tunRun.on = true;
 g_tunRun.stopping = false;
 g_tunRun.adapter = adapter;
@@ -190,15 +208,27 @@ g_tunRun.error.clear();
 g_tunRun.onSinceMs = GetTickCount64();
 }
 
+// Подготовка туннеля закончена: стек запущен, рабочий цикл отмечает heartbeat.
+// Только с этого момента действует обычный порог сторожа (kTunStallMs).
+void tunStatePrepared() {
+std::lock_guard<std::mutex> g(g_tunRun.mu);
+g_tunRun.preparing = false;
+g_tunRun.prepareSinceMs = 0;
+}
+
 void tunStateStopping() {
 std::lock_guard<std::mutex> g(g_tunRun.mu);
 if (!g_tunRun.on) g_tunRun.starting = false;
+g_tunRun.preparing = false;
+g_tunRun.prepareSinceMs = 0;
 g_tunRun.stopping = true;
 }
 
 void tunStateOff() {
 std::lock_guard<std::mutex> g(g_tunRun.mu);
 g_tunRun.starting = false;
+g_tunRun.preparing = false;
+g_tunRun.prepareSinceMs = 0;
 g_tunRun.on = false;
 g_tunRun.stopping = false;
 g_tunRun.adapter.clear();
@@ -208,6 +238,8 @@ void tunStateError(const QString& text) {
 {
     std::lock_guard<std::mutex> g(g_tunRun.mu);
     g_tunRun.starting = false;
+    g_tunRun.preparing = false;
+    g_tunRun.prepareSinceMs = 0;
     g_tunRun.on = false;
     g_tunRun.stopping = false;
     g_tunRun.adapter.clear();
@@ -290,6 +322,41 @@ void tunBeat() {
 g_tun.beat.fetch_add(1, std::memory_order_relaxed);
 g_tun.beatMs.store(GetTickCount64(), std::memory_order_relaxed);
 }
+
+// Heartbeat на время подготовки туннеля. После START служба уже включает
+// адаптер (tunStateRunning), но TUN-поток ещё занят проверкой сети, выбором
+// цепочки, подъёмом DNS-соединения и init стека — свой рабочий цикл он ещё не
+// крутит и отметиться не успевает. UI-сторож в это время считает возраст
+// heartbeat, поэтому подготовка обязана «подавать признаки жизни» не реже
+// раза в 1–2 с. Отдельный лёгкий поток держит heartbeat свежим, а
+// tunStatePrepared() снимает стартовый порог только после первого heartbeat
+// рабочего цикла. Живёт строго на участке подготовки: в рабочем цикле
+// heartbeat отмечает сам цикл, и зависание колбэка сторож должен видеть.
+class TunPrepareBeat {
+public:
+TunPrepareBeat() {
+worker_ = std::thread([this] {
+    while (!stop_.load(std::memory_order_relaxed)) {
+        tunBeat();
+        for (int i = 0; i < 5 && !stop_.load(std::memory_order_relaxed); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+});
+}
+~TunPrepareBeat() { stop(); }
+// Подготовка закончена: дальше heartbeat отмечает только рабочий цикл (и
+// колбэки стека), иначе зависание колбэка сторож бы не увидел.
+void stop() {
+if (stop_.exchange(true, std::memory_order_relaxed)) return;
+if (worker_.joinable()) worker_.join();
+}
+TunPrepareBeat(const TunPrepareBeat&) = delete;
+TunPrepareBeat& operator=(const TunPrepareBeat&) = delete;
+
+private:
+std::atomic<bool> stop_{false};
+std::thread worker_;
+};
 
 // Сброс счётчиков колбэков: самодиагностика вызывает те же колбэки, и её
 // вызовы не должны выглядеть как реальный трафик в heartbeat.
@@ -687,10 +754,22 @@ std::array<uint8_t, 16> chain{};
 QString domain;
 std::shared_ptr<mpx::H2Mux> mux;
 std::chrono::steady_clock::time_point nextTry{};
+// Фоновое поднятие соединения уже идёт: второй раз не запускаем и в
+// H2Mux::open не ждём (там блокирующее ожидание до 10 с). pendingGen —
+// поколение этого подъёма: завершившийся устаревший поток не должен снимать
+// флаг у более нового.
+bool pending = false;
+uint64_t pendingGen = 0;
+// Поколение: сброс (выключение TUN, смена цепочки) его увеличивает, и
+// незавершённый подъём видит, что его результат уже не нужен. Счётчик только
+// растёт, поэтому старый поток не может «совпасть» с новым поколением.
+uint64_t gen = 0;
 };
 TunDnsPoolState g_tunDnsPool;
 
-std::shared_ptr<mpx::H2Mux> tunDnsPoolCreateLocked(const TunChainRef& ref) {
+// Поднять отдельное H2-соединение для DNS. Блокирует до 10 с внутри
+// H2Mux::open (TLS-хендшейк), поэтому вызывать только не из TUN-потока.
+std::shared_ptr<mpx::H2Mux> tunDnsPoolCreate(const TunChainRef& ref) {
 if (!ref.ok || ref.domain.isEmpty() || ref.srv.id.isEmpty()) return {};
 auto mux = std::make_shared<mpx::H2Mux>();
 ServerInfo s = ref.srv;
@@ -712,35 +791,74 @@ if (!mux->open(dial, domain.toStdString(), "/api/v1/sync", "application/json")) 
 return mux;
 }
 
-// Живое DNS-соединение для этой цепочки; при смене цепочки или смерти
-// соединения — новое (не чаще раза в 5 с, чтобы недоступный узел не дёргать
-// TLS-хендшейком каждый круг TUN-потока).
+// Живое DNS-соединение для этой цепочки. Никогда не блокирует: подъём идёт
+// отдельным потоком (tunDnsPoolKick), здесь только выдаётся уже готовое. Так
+// старт туннеля не ждёт TLS-хендшейк: внутри H2Mux::open стоит wait_for(10 с),
+// и недоступный узел держал TUN-поток всё окно UI-сторожа (10 с) — живой
+// туннель гасился как «зависший» ещё до запуска рабочего цикла.
 std::shared_ptr<mpx::H2Mux> tunDnsPoolFor(const TunChainRef& ref) {
 if (!ref.ok) return {};
+std::lock_guard<std::mutex> g(g_tunDnsMu);
+if (g_tunDnsPool.mux && g_tunDnsPool.uid == ref.uid &&
+    g_tunDnsPool.chain == ref.chain && g_tunDnsPool.mux->alive())
+    return g_tunDnsPool.mux;
+return {};
+}
+
+// Запустить подъём DNS-соединения в фоне, не блокируя вызывающего. Возвращает
+// true, если подъём запущен этим вызовом (повторно, пока идёт, не запускаем —
+// и после неудачи выдерживаем паузу 5 с, чтобы недоступный узел не дёргать
+// TLS-хендшейком каждый круг TUN-потока).
+bool tunDnsPoolKick(const TunChainRef& ref) {
+if (!ref.ok || ref.domain.isEmpty() || ref.srv.id.isEmpty()) return false;
+uint64_t gen = 0;
 {
     std::lock_guard<std::mutex> g(g_tunDnsMu);
+    if (g_tunDnsPool.pending) return false;
     if (g_tunDnsPool.mux && g_tunDnsPool.uid == ref.uid &&
         g_tunDnsPool.chain == ref.chain && g_tunDnsPool.mux->alive())
-        return g_tunDnsPool.mux;
-}
-std::shared_ptr<mpx::H2Mux> fresh;
-{
-    std::lock_guard<std::mutex> g(g_tunDnsMu);
-    auto now = tunNow();
+        return false;
+    const auto now = tunNow();
     if (g_tunDnsPool.nextTry.time_since_epoch().count() != 0 &&
         now < g_tunDnsPool.nextTry)
-        return {};
-    fresh = tunDnsPoolCreateLocked(ref);
-    std::shared_ptr<mpx::H2Mux> old = std::move(g_tunDnsPool.mux);
-    g_tunDnsPool.mux = fresh;
-    g_tunDnsPool.uid = fresh ? ref.uid : -1;
-    g_tunDnsPool.chain = ref.chain;
-    g_tunDnsPool.domain = fresh ? ref.domain : QString();
-    g_tunDnsPool.nextTry = fresh ? std::chrono::steady_clock::time_point{}
-                                 : now + std::chrono::seconds(5);
-    if (old && old != fresh) old->close();
+        return false;
+    g_tunDnsPool.pending = true;
+    g_tunDnsPool.pendingGen = g_tunDnsPool.gen;
+    gen = g_tunDnsPool.gen;
 }
-return fresh;
+// H2Mux::open внутри ждёт TLS-рукопожатие до 10 с — это единственный блокирующий
+// участок, и он должен идти вне TUN-потока. Этот поток ничего не делает с Qt:
+// QSslSocket создаётся в потоке-насосе самого H2Mux (см. h2client.cpp: worker ->
+// dial), как и у общих соединений цепочки, а здесь только ждём готовности и
+// кладём результат под мьютекс. Detached: при сбросе (tunDnsPoolReset) он
+// увидит смену поколения и выбросит результат, ничего не трогая.
+std::thread([ref, gen] {
+    std::shared_ptr<mpx::H2Mux> mux = tunDnsPoolCreate(ref);
+    std::shared_ptr<mpx::H2Mux> old;
+    {
+        std::lock_guard<std::mutex> g(g_tunDnsMu);
+        if (g_tunDnsPool.gen != gen) {
+            // Пока поднимали, туннель выключили или сменилась цепочка:
+            // результат уже никому не нужен. Флаг pending снимаем только если
+            // он наш — у более нового подъёма он свой (pendingGen).
+            if (g_tunDnsPool.pending && g_tunDnsPool.pendingGen == gen)
+                g_tunDnsPool.pending = false;
+            mux.reset();
+            return;
+        }
+        g_tunDnsPool.pending = false;
+        old = std::move(g_tunDnsPool.mux);
+        g_tunDnsPool.mux = mux;
+        g_tunDnsPool.uid = mux ? ref.uid : -1;
+        g_tunDnsPool.chain = ref.chain;
+        g_tunDnsPool.domain = mux ? ref.domain : QString();
+        g_tunDnsPool.nextTry = mux ? std::chrono::steady_clock::time_point{}
+                                   : tunNow() + std::chrono::seconds(5);
+    }
+    if (mux) logm("Туннель: отдельное соединение для DNS поднято в фоне.");
+    if (old && old != mux) old->close();
+}).detach();
+return true;
 }
 
 // Закрыть DNS-соединение (выключение TUN, ошибка самодиагностики).
@@ -749,7 +867,12 @@ std::shared_ptr<mpx::H2Mux> old;
 {
     std::lock_guard<std::mutex> g(g_tunDnsMu);
     old = std::move(g_tunDnsPool.mux);
+    const uint64_t gen = g_tunDnsPool.gen + 1;
     g_tunDnsPool = TunDnsPoolState{};
+    // Новое поколение: подъём, начатый до сброса, свой результат выбросит и
+    // pending не тронет (см. tunDnsPoolKick). pending здесь сбрасывается:
+    // следующий подъём должен стартовать свободно.
+    g_tunDnsPool.gen = gen;
 }
 if (old) old->close();
 }
@@ -1743,7 +1866,13 @@ QThread* t = QThread::create([] {
             logm("Проверка DNS: маршрут перестал работать.");
             break;
         }
-        cur.dnsPool = tunDnsPoolFor(cur);
+        // Подъём идёт в фоне: подождём его здесь (это отдельный поток
+        // диагностики, TUN-поток он не задерживает).
+        tunDnsPoolKick(cur);
+        for (int wait = 0; wait < 120 && !cur.dnsPool; ++wait) {
+            QThread::msleep(100);
+            cur.dnsPool = tunDnsPoolFor(cur);
+        }
         if (k == 0)
             logm(cur.dnsPool ? "Проверка DNS: идёт через отдельное соединение."
                              : "Проверка DNS: отдельное соединение не поднялось — проверяю через общее.");
@@ -1950,13 +2079,24 @@ TunAttemptOutcome runAttempt(const std::vector<std::wstring>& ips,
                             : ", адаптер «" + adapter + "»") +
          ".");
 
+    // С этого места и до первого heartbeat рабочего цикла идёт подготовка:
+    // проверка сети, выбор цепочки, DNS-соединение, init стека, самодиагностика.
+    // В состоянии preparing (см. tunStateRunning) сторож не меряет застой
+    // обычным порогом, а heartbeat подготовки держит отдельный поток — иначе
+    // UI-сторож видел бы застой и гасил живой туннель. Жёсткий срок подготовки
+    // (kTunPrepareMaxMs в client_ui.cpp) при этом остаётся: «вечный» heartbeat
+    // не должен маскировать настоящее зависание.
+    TunPrepareBeat prepareBeat;
+
     // Проверяем фактическую сеть до самодиагностики: адаптер должен быть
     // Up, а 0/1+128/1 — реально на нём. Если нет — сразу гасим режим
     // (одна повторная попытка будет в run()).
+    tunBeat();
     {
         QString netFail;
         QString netSummary;
         const bool netOk = tunVerifyNetwork(adapter, &netFail, &netSummary);
+        tunBeat();
         if (!netSummary.isEmpty()) logm(netSummary);
         if (!netOk) {
             stopService(&cli);
@@ -1966,17 +2106,33 @@ TunAttemptOutcome runAttempt(const std::vector<std::wstring>& ips,
 
     // Цепочка должна быть живой до самодиагностики: она проверяет
     // колбэки стека через общее соединение.
+    tunBeat();
     TunChainRef ref;
     if (!tunPickChain(&ref)) {
         stopService(&cli);
         return fail("Нет готового соединения по маршруту — туннель не включаю.");
     }
+    tunBeat();
     // DNS — отдельным соединением к тому же узлу, чтобы первый же запрос
     // не стоял в очереди за всплеском пользовательского трафика общего
     // пула (иначе UDP-бюджет не выдерживается и самодиагностика падает).
-    ref.dnsPool = tunDnsPoolFor(ref);
+    // Подъём идёт в фоне: H2Mux::open внутри ждёт TLS-рукопожатие до 10 с, и
+    // раньше этот блокирующий вызов съедал всё окно сторожа ещё до init
+    // стека — живой туннель гасился как «зависший». Пока соединения нет,
+    // DNS идёт по общему пулу, как и раньше.
+    tunDnsPoolKick(ref);
+    // Короткое окно (не больше 2 с) на уже начатый подъём: если узел
+    // отвечает быстро, первый же проверочный DNS-запрос пойдёт отдельным
+    // соединением. Дольше ждать нельзя — старт туннеля не должен упираться в
+    // хендшейк недоступного узла.
+    for (int i = 0; i < 20 && !stopFlag_.load(); ++i) {
+        ref.dnsPool = tunDnsPoolFor(ref);
+        if (ref.dnsPool) break;
+        Sleep(100);
+    }
     if (!ref.dnsPool)
-        logm("Туннель: отдельное соединение для DNS не поднялось — DNS пойдёт по общему соединению.");
+        logm("Туннель: отдельное соединение для DNS поднимается в фоне — "
+             "пока DNS идёт по общему соединению.");
     TunCallbacks cb;
     cb.setRef(ref);
     g_tun.pool.store(1, std::memory_order_relaxed);
@@ -2092,6 +2248,15 @@ TunAttemptOutcome runAttempt(const std::vector<std::wstring>& ips,
     QString lastSvcLogged;
     uint64_t lastSlowLogged = 0;
 
+    // Подготовка закончена, начинается рабочий цикл: heartbeat теперь
+    // отмечает только он сам (и колбэки стека). Фоновый поток подготовки
+    // останавливаем до первого витка — иначе он маскировал бы зависание
+    // колбэка, ради которого сторож и нужен. Стартовый порог снимаем только
+    // здесь, после живого heartbeat, — не в tunStateRunning.
+    prepareBeat.stop();
+    tunBeat();
+    tunStatePrepared();
+
     while (!stopFlag_.load()) {
         tunBeat();
         auto now = tunNow();
@@ -2104,7 +2269,12 @@ TunAttemptOutcome runAttempt(const std::vector<std::wstring>& ips,
             bool ok = tunPickChain(&poolRef);
             havePool = ok;
             g_tun.pool.store(ok ? 1 : 0, std::memory_order_relaxed);
-            if (ok) poolRef.dnsPool = tunDnsPoolFor(poolRef);
+            if (ok) {
+                poolRef.dnsPool = tunDnsPoolFor(poolRef);
+                // Соединения ещё нет — запускаем подъём в фоне и не ждём его:
+                // DNS до появления пойдёт по общему пулу.
+                if (!poolRef.dnsPool) tunDnsPoolKick(poolRef);
+            }
             cb.setRef(ok ? poolRef : TunChainRef{});
             if (ok) {
                 hadPool = true;

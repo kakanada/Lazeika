@@ -1107,6 +1107,14 @@ public:
     // Включение и выключение законно молчат дольше: поток ждёт службу (старт —
     // до 45 с на попытку, остановка — до 15 с), поэтому порог для них больше.
     static constexpr uint64_t kTunStartStallMs = 120000;
+    // Жёсткий срок подготовки после включения адаптера: проверка сети, выбор
+    // цепочки, подъём DNS-соединения, init стека и самодиагностика. На этом
+    // участке heartbeat отмечает отдельный поток (TunPrepareBeat), поэтому
+    // порог застоя его не ловит; если подготовка не уложилась в срок — это
+    // настоящий отказ, и режим надо гасить, а не держать ПК без сети.
+    // Самодиагностика сама по себе занимает до ~12 с (две попытки по 4 с
+    // DNS-бюджета + пауза 1,5 с), поэтому срок с запасом.
+    static constexpr uint64_t kTunPrepareMaxMs = 45000;
     static constexpr uint64_t kTunStopStallMs = 30000;
     // Счётчики пакетов обновляются раз в 5 с. Если менялись не дольше этого
     // окна, реальный трафик идёт и гасить режим нельзя.
@@ -1139,7 +1147,7 @@ public:
     // — только если поток на это не отреагировал.
     void checkTunWatchdog() {
         TunRunView run = tunRunView();
-        const bool active = run.on || run.starting || run.stopping;
+        const bool active = run.on || run.starting || run.preparing || run.stopping;
         if (!active) {
             resetTunWatch();
             return;
@@ -1191,17 +1199,30 @@ public:
             tunWatchBeatSeenMs_ = now;
         }
         if (tunWatchBeatSeenMs_ == 0) tunWatchBeatSeenMs_ = now;
-        // Пока режим включается или выключается, поток занят вызовами службы —
-        // heartbeat законно молчит, порог для этих состояний свой.
-        const uint64_t stallLimit = run.starting ? kTunStartStallMs
+        // Пока режим включается (в том числе подготовка после включения
+        // адаптера) или выключается, поток занят вызовами службы и работой с
+        // цепочкой — heartbeat законно молчит, порог для этих состояний свой.
+        // Обычный порог в 10 с применяется только к рабочему циклу: иначе
+        // подготовка (проверка сети, DNS-соединение, init стека) съедала всё
+        // окно и живой туннель гасился сразу после включения.
+        const uint64_t stallLimit = (run.starting || run.preparing) ? kTunStartStallMs
                                    : run.stopping ? kTunStopStallMs
                                                   : kTunStallMs;
         const uint64_t beatAgeMs = now - tunWatchBeatSeenMs_;
+        // Подготовка не может длиться вечно: heartbeat на этом участке
+        // отмечает отдельный поток (см. TunPrepareBeat в client_tun.cpp),
+        // поэтому сам по себе он застой не покажет. Жёсткий срок держит
+        // «вечный» heartbeat от маскировки настоящего зависания: если
+        // подготовка не уложилась — это отказ, режим гасим как обычно.
+        const bool prepareOverdue =
+            run.preparing && run.prepareSinceMs != 0 &&
+            now - run.prepareSinceMs > kTunPrepareMaxMs;
         if (!tunWatchActive_) {
             // Простой без трафика — не зависание: heartbeat растёт, а пакетов
             // в покое и не должно быть. Ждём застоя дольше порога и отсутствия
             // свежего трафика.
-            if (beatAgeMs < stallLimit || trafficFresh) return;
+            if (!prepareOverdue && (beatAgeMs < stallLimit || trafficFresh))
+                return;
             // Потока уже нет: он завершился сам, состояние режима обновится в
             // onFinished. Это не зависание — UAC поднимать не за что.
             if (!diag.threadRunning) {
@@ -1210,13 +1231,20 @@ public:
             }
             tunWatchActive_ = true;
             tunWatchSince_ = std::chrono::steady_clock::now();
-            logm(QString("Туннель: поток не подаёт признаков жизни %1 с "
-                         "(heartbeat не растёт, новых пакетов нет: принято %2, "
-                         "отправлено %3) — выключаю туннель и возвращаю "
-                         "обычные настройки сети.")
-                     .arg(beatAgeMs / 1000)
-                     .arg(run.pktIn)
-                     .arg(run.pktOut));
+            if (prepareOverdue) {
+                logm(QString("Туннель: подготовка идёт дольше %1 с "
+                             "(адаптер включён, рабочий цикл не начался) — "
+                             "выключаю туннель и возвращаю обычные настройки сети.")
+                         .arg(kTunPrepareMaxMs / 1000));
+            } else {
+                logm(QString("Туннель: поток не подаёт признаков жизни %1 с "
+                             "(heartbeat не растёт, новых пакетов нет: принято %2, "
+                             "отправлено %3) — выключаю туннель и возвращаю "
+                             "обычные настройки сети.")
+                         .arg(beatAgeMs / 1000)
+                         .arg(run.pktIn)
+                         .arg(run.pktOut));
+            }
             tunCancelThreadIo();
             tunStopAsync();
             return;
@@ -1273,12 +1301,14 @@ public:
                            (svcActive || !valid ||
                             (run.onSinceMs != 0 && GetTickCount64() - run.onSinceMs < 8000));
         QString text, hint;
-        if (run.on && onConfirmed) {
+        if (run.on && onConfirmed && !run.preparing) {
             text = "Включён";
             hint = run.adapter.isEmpty()
                        ? QString("Весь трафик компьютера идёт через маршрут.")
                        : QString("Сетевой адаптер «%1». Весь трафик компьютера идёт через маршрут.").arg(run.adapter);
-        } else if (run.starting) {
+        } else if (run.starting || run.preparing) {
+            // Адаптер уже включён, но рабочий цикл ещё не пошёл: проверяю
+            // сеть, маршрут и DNS. Врать «Включён» в этот момент нельзя.
             text = "Включается…";
             hint = "Включаю сетевой адаптер и настройки сети.";
         } else if (run.stopping) {
@@ -1317,10 +1347,11 @@ public:
         if (tunToggle->isEnabled() != canToggle) tunToggle->setEnabled(canToggle);
         {
             QSignalBlocker block(tunToggle);
-            tunToggle->setChecked((run.on && onConfirmed) || run.starting || run.stopping);
+            tunToggle->setChecked((run.on && onConfirmed) || run.starting ||
+                                  run.preparing || run.stopping);
         }
         QString tip = "Весь трафик компьютера пойдёт через выбранный маршрут. При выключении сеть вернётся в обычное состояние.";
-        if (run.on && onConfirmed && run.pktIn + run.pktOut > 0)
+        if (run.on && onConfirmed && !run.preparing && run.pktIn + run.pktOut > 0)
             tip += QString("\nПакетов принято: %1, отправлено: %2.").arg(run.pktIn).arg(run.pktOut);
         if (!run.error.isEmpty()) tip += "\n" + run.error;
         if (tunCard) tunCard->setToolTip(tip);

@@ -12,6 +12,11 @@
 // Состояние режима для UI: та же структура, что g_tunRun, но снимком.
 struct TunRunView {
     bool starting = false;
+    // Адаптер уже включён, но рабочий цикл ещё не пошёл (подготовка: проверка
+    // сети, выбор цепочки, DNS-соединение, init стека). Сторож в этом
+    // состоянии не меряет застой обычным порогом в 10 с.
+    bool preparing = false;
+    quint64 prepareSinceMs = 0;  // GetTickCount64 начала подготовки
     bool on = false;
     bool stopping = false;
     QString adapter;
@@ -78,6 +83,9 @@ bool tunServiceStatus(lazeyka_tun::Status* out, bool force);
 TunRunView tunRunView();
 void tunStateStarting();
 void tunStateRunning(const QString& adapter);
+// Подготовка закончена (стек запущен, рабочий цикл отмечает heartbeat):
+// только с этого момента сторож меряет застой обычным порогом.
+void tunStatePrepared();
 void tunStateStopping();
 void tunStateOff();
 void tunStateError(const QString& text);

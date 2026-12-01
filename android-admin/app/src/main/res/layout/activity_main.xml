@@ -71,16 +71,23 @@
             android:textSize="22sp"
             android:textStyle="bold" />
 
-        <LinearLayout
-            android:id="@+id/nav_items"
+        <!-- Пункты меню прокручиваются: на невысоких экранах их больше, чем
+             помещается, и «Справка» с «Обучением» раньше были недостижимы.
+             Низ шторки (сервер и тема) остаётся закреплённым. -->
+        <ScrollView
+            android:id="@+id/nav_scroll"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical" />
-
-        <View
-            android:layout_width="1dp"
             android:layout_height="0dp"
-            android:layout_weight="1" />
+            android:layout_weight="1"
+            android:fillViewport="true"
+            android:scrollbars="none">
+
+            <LinearLayout
+                android:id="@+id/nav_items"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
+        </ScrollView>
 
         <TextView
             android:id="@+id/side_server"

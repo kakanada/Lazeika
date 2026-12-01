@@ -1,22 +1,34 @@
 package ru.lazeyka.admin
 
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.view.View
-import androidx.core.content.FileProvider
+import androidx.core.content.IntentCompat
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import ru.lazeyka.admin.databinding.FragmentUpdateBinding
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Обновление: самой админки (APK с узла, прогресс, проверка sha256/размера,
- * системный установщик через FileProvider) и программы узла (как раньше —
- * узел скачивает обновление и перезапускает службу).
+ * «Обновления»: две независимые вещи в одном разделе — сама админка (APK с
+ * узла, прогресс, проверка sha256/размера, установка через штатный
+ * PackageInstaller Session API) и программа узла (узел скачивает обновление и
+ * перезапускает службу). Кнопки подписаны явно: «…админки» и «…программу
+ * узла», чтобы их нельзя было перепутать.
+ *
+ * Установка идёт сессией установщика: приложение пишет APK прямо в сессию
+ * PackageInstaller и не отдаёт файл наружу — ни FileProvider, ни
+ * ACTION_VIEW на «пакет APK» не нужны, поэтому в манифесте нет ни <queries>,
+ * ни провайдера.
  */
 class UpdateFragment : BaseFragment(R.layout.fragment_update) {
 
@@ -26,21 +38,27 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
     private var adminVersion: AdminAppVersion? = null
     private var downloading = false
 
+    /** Приёмник итога сессии PackageInstaller; живёт, пока живёт экран. */
+    private var installReceiver: BroadcastReceiver? = null
+
+    /** Номер текущей сессии установки; -1 — сессии нет. Пишется из фона. */
+    @Volatile
+    private var installSessionId = -1
+
     override fun onReady(view: View) {
         b = FragmentUpdateBinding.bind(view)
-        b.switchServer.setOnClickListener { pickServer { refresh() } }
         b.check.setOnClickListener { refresh() }
         b.update.setOnClickListener { askUpdate() }
         b.appCheck.setOnClickListener { checkApp() }
         b.appUpdate.setOnClickListener { askAppUpdate() }
         b.appCurrent.text = installedText()
+        registerInstallReceiver()
     }
 
     override fun onResume() {
         super.onResume()
         refresh()
     }
-
     override fun refresh() {
         if (!isAdded || !::b.isInitialized) return
         b.appCurrent.text = installedText()
@@ -99,9 +117,9 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
         val s = server ?: return
         Ui.confirm(
             requireContext(),
-            "Обновить программу?",
+            "Обновить программу узла?",
             "Сервер скачает обновление, проверит его и ненадолго перезапустит службу. База, ключи и доступы сохранятся.",
-            "Обновить",
+            "Обновить программу узла",
         ) {
             b.msg.text = "Запускаю обновление…"
             load({ Api.update(s); Unit }, {
@@ -191,6 +209,9 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
             b.appUpdate.visibility = View.GONE
         }
         setAppMsg("Проверено " + fileTimeNow(), R.color.ok)
+        // Метка о только что установленном обновлении важнее строки «проверено»:
+        // после перезапуска приложения человек должен увидеть, что всё встало.
+        checkInstalledAfterUpdate()
     }
 
     private fun askAppUpdate() {
@@ -198,9 +219,9 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
         val v = adminVersion ?: return
         Ui.confirm(
             requireContext(),
-            "Обновить приложение?",
-            "Скачать версию ${v.version.ifBlank { "код ${v.versionCode}" }} с узла и открыть установщик? " +
-                "Файл проверится по размеру и контрольной сумме.",
+            "Обновить админку?",
+            "Скачать версию ${v.version.ifBlank { "код ${v.versionCode}" }} с узла и установить? " +
+                "Файл проверится по размеру и контрольной сумме, установку вы подтвердите сами.",
             "Скачать",
         ) {
             if (canInstall()) downloadAndInstall(s, v) else askInstallPermission()
@@ -274,10 +295,18 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
                 }
                 Bg.ui {
                     if (!isAdded) return@ui
-                    finishDownload()
-                    setAppMsg("Файл проверен. Открываю установщик…", R.color.ok)
-                    openInstaller(got.file)
+                    setAppMsg("Файл проверен. Передаю установщику…", R.color.ok)
+                    b.appAvailable.text = "Установка…"
+                    b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.muted))
                 }
+                // Пишем APK в сессию установщика; дальше итог придёт в
+                // приёмник (подтверждение установки, успех или ошибка).
+                installApk(ctx, got.file, v.versionCode)
+                got.file.delete()
+                // Сессия передана установщику — шкалу убираем. Кнопки вернём
+                // здесь же, чтобы экран не остался заблокированным, если итог
+                // от установщика не придёт (например, процесс обновят).
+                Bg.ui { if (isAdded) finishDownload() }
             } catch (e: Throwable) {
                 Bg.ui {
                     if (!isAdded) return@ui
@@ -307,59 +336,209 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
         b.appUpdate.isEnabled = true
     }
 
+    // ── установка через PackageInstaller ──────────────────────────────────
+
     /**
-     * Намерение установки APK. Обычный ACTION_VIEW на части телефонов
-     * открывает не установщик, а выбор программы: на ACTION_VIEW отвечают
-     * ещё магазин приложений и файловый менеджер (на realme это было именно
-     * так — вместо установки появлялся «чем открыть»). Поэтому, если
-     * системный установщик виден среди обработчиков, адресуем запрос ему.
+     * Приёмник итога сессии установки. Регистрируется динамически и не
+     * экспортируется: рассылку шлёт наш же PendingIntent, поэтому наружу
+     * приёмник открывать незачем.
      */
-    private fun installerIntent(uri: Uri): Intent {
-        val base = Intent(Intent.ACTION_VIEW)
-            .setDataAndType(uri, "application/vnd.android.package-archive")
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        val candidates = try {
-            requireContext().packageManager.queryIntentActivities(base, 0)
-        } catch (_: Exception) {
-            emptyList()
+    private fun registerInstallReceiver() {
+        if (installReceiver != null) return
+        val ctx = requireContext().applicationContext
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action == ACTION_INSTALL_RESULT) handleInstallStatus(intent)
+            }
         }
-        val installer = candidates.firstOrNull { ri ->
-            val pkg = ri.activityInfo.packageName.lowercase()
-            val cls = ri.activityInfo.name.lowercase()
-            pkg.contains("packageinstaller") || cls.contains("installstart") ||
-                cls.contains("packageinstaller")
+        val filter = IntentFilter(ACTION_INSTALL_RESULT)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ctx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            ctx.registerReceiver(receiver, filter)
         }
-        if (installer != null) base.setPackage(installer.activityInfo.packageName)
-        return base
+        installReceiver = receiver
     }
 
-    private fun openInstaller(file: File) {
-        try {
-            val ctx = requireContext()
-            val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", file)
-            val intent = installerIntent(uri)
-            // Явно отдаём право чтения тому, кому запускаем установку.
-            intent.`package`?.let { pkg ->
-                try {
-                    ctx.grantUriPermission(pkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                } catch (_: Exception) {
-                }
-            }
-            startActivity(intent)
-            setAppMsg("Установщик открыт. Подтвердите установку.", R.color.ok)
-        } catch (e: Throwable) {
-            b.appAvailable.text = "Не удалось открыть установщик"
-            b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.bad))
-            setAppMsg(
-                "Разрешите установку из этого приложения в настройках телефона и повторите. " +
-                    (e.message ?: ""),
-                R.color.bad,
-            )
+    private fun unregisterInstallReceiver() {
+        val receiver = installReceiver ?: return
+        installReceiver = null
+        runCatching { requireContext().applicationContext.unregisterReceiver(receiver) }
+    }
+
+    /**
+     * Итог сессии установки: подтверждение пользователя, успех или ошибка.
+     * Приходит от системного установщика через наш PendingIntent.
+     */
+    private fun handleInstallStatus(intent: Intent) {
+        val sessionId = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)
+        // Итог чужой сессии (если он когда-нибудь придёт) экрану не интересен.
+        if (installSessionId >= 0 && sessionId >= 0 && sessionId != installSessionId) return
+        val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+        val message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
+        when (status) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> showInstallConfirm(intent)
+            PackageInstaller.STATUS_SUCCESS -> showInstallSuccess()
+            else -> showInstallFailure(status, message)
         }
+    }
+
+    /**
+     * Установка скачанного APK штатной сессией PackageInstaller: приложение
+     * пишет файл прямо в сессию установщика и не отдаёт его наружу. Поэтому
+     * не нужны ни FileProvider, ни ACTION_VIEW на «пакет APK», ни <queries> —
+     * именно эта связка и давала системе профиль «загрузчика APK».
+     *
+     * Метод выполняется в фоновом потоке (Bg.io): пишет файл в сессию, поэтому
+     * контекст приходит параметром, а не через requireContext().
+     */
+    private fun installApk(ctx: Context, file: File, versionCode: Int) {
+        val installer = ctx.packageManager.packageInstaller
+        var sessionId = -1
+        try {
+            val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+            params.setAppPackageName(ctx.packageName)
+            params.setSize(file.length())
+            sessionId = installer.createSession(params)
+            installSessionId = sessionId
+            val session = installer.openSession(sessionId)
+            try {
+                session.openWrite("admin-update.apk", 0, file.length()).use { out ->
+                    file.inputStream().use { input -> input.copyTo(out, 64 * 1024) }
+                    session.fsync(out)
+                }
+                // При обновлении самой себя система убивает процесс, поэтому
+                // сообщение об успехе покажем при следующем запуске. Метку
+                // пишем синхронно: процесс может умереть сразу после commit.
+                installPrefs(ctx).edit().putInt(KEY_INSTALLING_CODE, versionCode).commit()
+                session.commit(resultIntent(ctx, sessionId).intentSender)
+            } finally {
+                runCatching { session.close() }
+            }
+        } catch (e: Throwable) {
+            installSessionId = -1
+            if (sessionId >= 0) runCatching { installer.abandonSession(sessionId) }
+            throw e
+        }
+    }
+
+    /** PendingIntent на итог сессии; mutable нужен установщику для extras. */
+    private fun resultIntent(ctx: Context, sessionId: Int): PendingIntent {
+        val intent = Intent(ACTION_INSTALL_RESULT).setPackage(ctx.packageName)
+        var flags = PendingIntent.FLAG_UPDATE_CURRENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            flags = flags or PendingIntent.FLAG_MUTABLE
+        }
+        return PendingIntent.getBroadcast(ctx, sessionId, intent, flags)
+    }
+
+    /** Система просит показать окно подтверждения установки. */
+    private fun showInstallConfirm(intent: Intent) {
+        val confirm = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_INTENT, Intent::class.java)
+        if (confirm == null) {
+            showInstallFailure(PackageInstaller.STATUS_FAILURE, "установщик не прислал окно подтверждения")
+            return
+        }
+        try {
+            confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(confirm)
+            if (isAdded && ::b.isInitialized) {
+                setAppMsg("Подтвердите установку в открывшемся окне.", R.color.ok)
+            }
+        } catch (e: Throwable) {
+            showInstallFailure(PackageInstaller.STATUS_FAILURE, e.message ?: "не удалось открыть подтверждение")
+        }
+    }
+
+    private fun showInstallSuccess() {
+        installSessionId = -1
+        clearInstallMarker()
+        if (!isAdded || !::b.isInitialized) return
+        finishDownload()
+        b.appAvailable.text = "Обновление установлено"
+        b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.ok))
+        setAppMsg("Обновление установлено. Откройте админку заново.", R.color.ok)
+    }
+
+    private fun showInstallFailure(status: Int, message: String?) {
+        installSessionId = -1
+        clearInstallMarker()
+        if (!isAdded || !::b.isInitialized) return
+        finishDownload()
+        b.appAvailable.text = "Установка не удалась"
+        b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.bad))
+        setAppMsg(installErrorText(status, message), R.color.bad)
+    }
+
+    /** Понятный текст вместо кода статуса PackageInstaller. */
+    private fun installErrorText(status: Int, message: String?): String {
+        val reason = when (status) {
+            PackageInstaller.STATUS_FAILURE_BLOCKED ->
+                "система заблокировала установку — разрешите установку из этого приложения"
+            PackageInstaller.STATUS_FAILURE_ABORTED -> "установка отменена"
+            PackageInstaller.STATUS_FAILURE_CONFLICT ->
+                "конфликт версий — установленная версия новее или подписана другим ключом"
+            PackageInstaller.STATUS_FAILURE_STORAGE -> "на телефоне не хватило места"
+            PackageInstaller.STATUS_FAILURE_INCOMPATIBLE -> "файл не подходит этому телефону"
+            PackageInstaller.STATUS_FAILURE_INVALID -> "файл обновления повреждён"
+            else -> "установщик вернул ошибку $status"
+        }
+        val detail = message?.trim().orEmpty()
+        return "Установка не удалась: $reason." + if (detail.isEmpty()) "" else " ($detail)"
+    }
+
+    /**
+     * После обновления самой себя процесс убивается, и сообщение об успехе
+     * из приёмника увидеть нельзя. Поэтому метка «ставили версию N» хранится
+     * в настройках: при следующем запуске экран сам скажет, что обновление
+     * установилось.
+     */
+    private fun checkInstalledAfterUpdate() {
+        if (!isAdded || !::b.isInitialized) return
+        val prefs = installPrefs(requireContext())
+        val wanted = prefs.getInt(KEY_INSTALLING_CODE, 0)
+        if (wanted <= 0) return
+        val installed = try {
+            @Suppress("DEPRECATION")
+            requireContext().packageManager
+                .getPackageInfo(requireContext().packageName, 0).versionCode
+        } catch (_: Throwable) {
+            return
+        }
+        if (installed >= wanted) {
+            clearInstallMarker()
+            setAppMsg(
+                "Обновление установлено: версия ${BuildConfig.VERSION_NAME} (код $installed).",
+                R.color.ok,
+            )
+            // Подпись переживает перезагрузку экрана, а сообщение ниже может
+            // смениться результатом проверки версии — поэтому ещё и тост.
+            if (isAdded) Ui.toast(requireContext(), "Админка обновлена до $installed")
+        }
+    }
+
+    private fun installPrefs(ctx: Context) =
+        ctx.getSharedPreferences(PREFS_INSTALL, Context.MODE_PRIVATE)
+
+    private fun clearInstallMarker() {
+        if (!isAdded) return
+        runCatching { installPrefs(requireContext()).edit().remove(KEY_INSTALLING_CODE).apply() }
     }
 
     override fun onPause() {
         super.onPause()
         handler.removeCallbacksAndMessages(null)
+    }
+
+    override fun onDestroyView() {
+        unregisterInstallReceiver()
+        super.onDestroyView()
+    }
+
+    private companion object {
+        const val ACTION_INSTALL_RESULT = "ru.lazeyka.admin.INSTALL_RESULT"
+        const val PREFS_INSTALL = "admin_install"
+        const val KEY_INSTALLING_CODE = "installing_version_code"
     }
 }

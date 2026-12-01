@@ -3,17 +3,10 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Обновление админки ставится самой админкой: без этого разрешения
-         canRequestPackageInstalls() всегда false и установка невозможна. -->
+         canRequestPackageInstalls() всегда false и установка невозможна.
+         Установка идёт штатной сессией PackageInstaller, поэтому <queries>
+         и FileProvider здесь не нужны. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
-
-    <!-- Android 11+ не видит сторонние установщики без явного <queries>,
-         иначе queryIntentActivities в UpdateFragment вернёт пустой список. -->
-    <queries>
-        <intent>
-            <action android:name="android.intent.action.VIEW" />
-            <data android:mimeType="application/vnd.android.package-archive" />
-        </intent>
-    </queries>
 
     <application
         android:allowBackup="false"
@@ -33,17 +26,5 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-
-        <!-- Обновление админки: системному установщику отдаём скачанный APK
-             из кеша через FileProvider, наружу каталог не открыт. -->
-        <provider
-            android:name="androidx.core.content.FileProvider"
-            android:authorities="${applicationId}.files"
-            android:exported="false"
-            android:grantUriPermissions="true">
-            <meta-data
-                android:name="android.support.FILE_PROVIDER_PATHS"
-                android:resource="@xml/file_paths" />
-        </provider>
     </application>
 </manifest>

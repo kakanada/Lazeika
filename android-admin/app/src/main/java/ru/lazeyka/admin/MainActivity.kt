@@ -87,7 +87,7 @@ class MainActivity : AppCompatActivity() {
             }
         })
         buildNav()
-        b.sideSwitchServer.setOnClickListener { showServerDialog() }
+        b.sideSwitchServer.setOnClickListener { pickServer() }
         b.sideTheme.setOnClickListener { showThemeDialog() }
         handleImport()
         applyIntentExtras(intent)
@@ -285,8 +285,12 @@ class MainActivity : AppCompatActivity() {
             ?: getString(R.string.all_servers)
     }
 
-    /** Диалог выбора активного сервера — общий для шторки и экранов. */
-    private fun showServerDialog() {
+    /**
+     * Единственный диалог выбора активного сервера — для шторки и для экранов.
+     * Раньше их было два («Активный сервер» из шторки и «Сервер» из
+     * Base.pickServer); второй удалён, все экраны зовут этот.
+     */
+    fun pickServer(onPicked: (() -> Unit)? = null) {
         val servers = Store.servers()
         if (servers.isEmpty()) {
             Ui.toast(this, "Серверов нет — добавьте в разделе «Серверы»")
@@ -296,11 +300,15 @@ class MainActivity : AppCompatActivity() {
         val names = servers.map { (if (it.id == active) "● " else "○ ") + it.name + " · " + it.host }
             .toTypedArray()
         MaterialAlertDialogBuilder(this)
-            .setTitle("Активный сервер")
+            .setTitle(R.string.switch_server)
             .setItems(names) { _, which ->
                 Store.setActiveId(servers[which].id)
                 paintSubtitle()
-                (supportFragmentManager.findFragmentById(R.id.content) as? BaseFragment)?.refresh()
+                if (onPicked != null) {
+                    onPicked()
+                } else {
+                    (supportFragmentManager.findFragmentById(R.id.content) as? BaseFragment)?.refresh()
+                }
             }
             .show()
     }
@@ -379,15 +387,15 @@ class MainActivity : AppCompatActivity() {
             R.id.nav_servers, "tour-add",
         ),
         TourStep(
-            "Клиенты и ключи",
-            "Клиенты — это подключения пользователей. Здесь создают нового клиента, выдают и копируют ключи, " +
-                "имя подключения и заметку (заметку видите только вы).",
+            "Клиенты",
+            "Это доступы пользователей на выбранном сервере. Здесь создают нового клиента, выдают ему ключи, " +
+                "отзывают лишние и дают понятное имя с заметкой (заметку видите только вы).",
             R.id.nav_clients, "tour-client",
         ),
         TourStep(
-            "Ключи для цепочки",
-            "Цепочка — это путь трафика через несколько серверов. Отметьте по одному ключу с разных серверов " +
-                "по порядку, скопируйте цепочку и вставьте её в приложение на телефоне.",
+            "Собрать цепочку",
+            "Здесь ничего не создаётся. Экран только читает ключи со всех ваших серверов: отметьте по одному " +
+                "ключу с разных серверов, скопируйте текст — и вставьте эти ключи в приложение как отдельные серверы.",
             R.id.nav_config, "tour-chain",
         ),
         TourStep(
@@ -403,15 +411,15 @@ class MainActivity : AppCompatActivity() {
             R.id.nav_logs, "tour-logfilter",
         ),
         TourStep(
-            "Обновление",
-            "Свежая версия админки и программы сервера. Файл скачивается, проверяется по размеру и " +
+            "Обновления",
+            "Свежая версия админки и программа узла. Файл админки скачивается, проверяется по размеру и " +
                 "контрольной сумме, а установку подтверждают в системном установщике.",
             R.id.nav_update, "tour-appcheck",
         ),
         TourStep(
-            "Доступ к веб-панели",
-            "Адреса панели и кабинета, логин и ключ, чтобы войти с компьютера. Здесь же меняется пароль " +
-                "веб-панели — приложению он не нужен.",
+            "Веб-панель",
+            "Адреса панели и кабинета, логин и пароль или ключ, чтобы войти с компьютера. Пароль меняется " +
+                "в самой веб-панели, в приложении его не задать.",
             R.id.nav_webaccess, "tour-web",
         ),
         TourStep(
@@ -422,8 +430,8 @@ class MainActivity : AppCompatActivity() {
         ),
         TourStep(
             "Тема и сервер",
-            "В правом верхнем углу — смена активного сервера и тема оформления: как в системе, светлая " +
-                "или тёмная. Выбор сохраняется и применяется сразу.",
+            "Внизу меню — активный сервер и две кнопки: «Сменить сервер» и «Тема оформления»: как в системе, " +
+                "светлая или тёмная. Выбор сохраняется и применяется сразу.",
             R.id.nav_dashboard, null,
         ),
     )

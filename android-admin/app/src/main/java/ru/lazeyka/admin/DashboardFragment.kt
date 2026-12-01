@@ -49,7 +49,6 @@ class DashboardFragment : BaseFragment(R.layout.fragment_dashboard) {
             showEmpty()
             return
         }
-        b.empty.visibility = View.GONE
         b.addServer.visibility = View.GONE
         mapServers(servers, { s ->
             try {
@@ -69,11 +68,15 @@ class DashboardFragment : BaseFragment(R.layout.fragment_dashboard) {
         }
     }
 
+    /**
+     * Пустое состояние: одно сообщение и одна кнопка. Раньше здесь были
+     * сразу три подсказки об одном и том же — заголовок «Серверов нет»,
+     * подпись «Добавьте адрес и ключ доступа» и текст @string/no_servers.
+     */
     private fun showEmpty() {
         b.cards.removeAllViews()
         b.summary.text = "Серверов нет"
-        b.summarySub.text = "Добавьте адрес и ключ доступа"
-        b.empty.visibility = View.VISIBLE
+        b.summarySub.text = "Добавьте сервер в разделе «Серверы» — адрес и ключ доступа."
         b.addServer.visibility = View.VISIBLE
         b.status.text = ""
     }
@@ -81,15 +84,13 @@ class DashboardFragment : BaseFragment(R.layout.fragment_dashboard) {
     private fun render(snaps: List<Snapshot>) {
         val online = snaps.count { it.dash != null }
         val chains = snaps.sumOf { (it.dash?.chainCount ?: 0).toLong() }
-        val down = snaps.sumOf { it.dash?.downBps ?: 0L }
-        val up = snaps.sumOf { it.dash?.upBps ?: 0L }
         val downAll = snaps.sumOf { it.dash?.downBytes ?: 0L }
         val upAll = snaps.sumOf { it.dash?.upBytes ?: 0L }
         b.summary.text = "На связи: $online из ${snaps.size}"
-        b.summarySub.text = "Цепочек: $chains · ↓ ${Fmt.rate(down)} · ↑ ${Fmt.rate(up)}\n" +
-            "Всего передано: ↓ ${Fmt.bytes(downAll)} / ↑ ${Fmt.bytes(upAll)}"
+        // В шапке — только общие итоги. Скорости и трафик по каждому серверу
+        // уже есть в его карточке, второй раз их не повторяем.
+        b.summarySub.text = "Цепочек: $chains · всего передано ↓ ${Fmt.bytes(downAll)} / ↑ ${Fmt.bytes(upAll)}"
         b.status.text = "Обновлено " + fileTimeNow()
-        b.empty.visibility = View.GONE
         b.addServer.visibility = if (snaps.isEmpty()) View.VISIBLE else View.GONE
 
         b.cards.removeAllViews()

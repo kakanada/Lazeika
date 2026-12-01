@@ -1,6 +1,5 @@
 package ru.lazeyka.admin
 
-import android.content.Context
 import android.os.Bundle
 import android.view.View
 import androidx.fragment.app.Fragment
@@ -9,9 +8,9 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
- * Общая основа экранов: фоновые запросы, выбор сервера и подтверждение
- * сертификата (TOFU-pinning). Всё, что нужно сделать в UI-потоке, выполняется
- * через Bg.ui; фрагмент проверяет isAdded перед обращением к view.
+ * Общая основа экранов: фоновые запросы и подтверждение сертификата
+ * (TOFU-pinning). Всё, что нужно сделать в UI-потоке, выполняется через
+ * Bg.ui; фрагмент проверяет isAdded перед обращением к view.
  */
 abstract class BaseFragment(layout: Int) : Fragment(layout) {
 
@@ -105,26 +104,6 @@ abstract class BaseFragment(layout: Int) : Fragment(layout) {
             .setPositiveButton("Довериться") { _, _ ->
                 Store.updatePin(server.id, fingerprint)
                 onTrust()
-            }
-            .show()
-    }
-
-    /** Диалог выбора активного сервера (общий для всех экранов). */
-    protected fun pickServer(onPicked: () -> Unit = { refresh() }) {
-        val ctx = context ?: return
-        val servers = Store.servers()
-        if (servers.isEmpty()) {
-            Ui.toast(ctx, "Серверов нет — добавьте в разделе «Серверы»")
-            return
-        }
-        val active = Store.activeId()
-        val names = servers.map { (if (it.id == active) "● " else "○ ") + it.name + " · " + it.host }.toTypedArray()
-        MaterialAlertDialogBuilder(ctx)
-            .setTitle("Сервер")
-            .setItems(names) { _, which ->
-                Store.setActiveId(servers[which].id)
-                (activity as? MainActivity)?.paintSubtitle()
-                onPicked()
             }
             .show()
     }

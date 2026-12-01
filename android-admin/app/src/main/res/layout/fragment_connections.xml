@@ -64,7 +64,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="4dp"
-                    android:text="Обзор" />
+                    android:text="Сброс" />
             </LinearLayout>
 
             <ru.lazeyka.admin.WorldMapView
@@ -80,7 +80,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
                 android:lineSpacingMultiplier="1.15"
-                android:text="Тяните и масштабируйте карту. Нажмите на подключение внизу — карта приблизится к нему."
+                android:text="Тяните и масштабируйте карту. Нажмите на подключение внизу — карта приблизится к нему; «Сброс» возвращает общий вид."
                 android:textColor="@color/muted"
                 android:textSize="12sp" />
         </LinearLayout>

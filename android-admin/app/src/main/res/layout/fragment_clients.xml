@@ -8,36 +8,21 @@
     android:paddingTop="12dp"
     android:paddingEnd="16dp">
 
-    <LinearLayout
+    <TextView
+        android:id="@+id/server_label"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:gravity="center_vertical"
-        android:orientation="horizontal">
-
-        <TextView
-            android:id="@+id/server_label"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:ellipsize="end"
-            android:maxLines="1"
-            android:text="@string/server"
-            android:textAppearance="@style/TextAppearance.Lazeyka.CardTitle" />
-
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/switch_server"
-            style="@style/Widget.Lazeyka.Button.Small"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="Сменить" />
-    </LinearLayout>
+        android:ellipsize="end"
+        android:maxLines="1"
+        android:text="@string/server"
+        android:textAppearance="@style/TextAppearance.Lazeyka.CardTitle" />
 
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="4dp"
         android:lineSpacingMultiplier="1.15"
-        android:text="Клиенты — это подключения пользователей. Ключ выдаётся один раз: передайте его человеку, он вставит ключ в приложение."
+        android:text="Клиенты — это доступы пользователей на выбранном сервере. Здесь вы создаёте клиента, выдаёте и отзываете его ключи. Сервер меняется кнопкой «Сменить сервер» в меню слева."
         android:textAppearance="@style/TextAppearance.Lazeyka.Muted" />
 
     <LinearLayout

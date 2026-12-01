@@ -8,6 +8,16 @@
     android:orientation="horizontal"
     android:padding="10dp">
 
+    <!-- Номер в цепочке: порядок отметки, 1, 2, 3… У невыбранного ключа пусто. -->
+    <TextView
+        android:id="@+id/number"
+        android:layout_width="22dp"
+        android:layout_height="wrap_content"
+        android:gravity="center"
+        android:textColor="@color/brand"
+        android:textSize="14sp"
+        android:textStyle="bold" />
+
     <CheckBox
         android:id="@+id/check"
         android:layout_width="wrap_content"

@@ -3,7 +3,7 @@ package ru.lazeyka.admin
 import android.view.View
 import ru.lazeyka.admin.databinding.FragmentFilterBinding
 
-/** Фильтр адресов на узле: проходящий и выходящий трафик. */
+/** Фильтр на узле: какие адреса проходят через цепочку, а какие нет. */
 class FilterFragment : BaseFragment(R.layout.fragment_filter) {
 
     private lateinit var b: FragmentFilterBinding
@@ -11,8 +11,6 @@ class FilterFragment : BaseFragment(R.layout.fragment_filter) {
 
     override fun onReady(view: View) {
         b = FragmentFilterBinding.bind(view)
-        b.switchServer.setOnClickListener { pickServer { refresh() } }
-        b.reload.setOnClickListener { refresh() }
         b.save.setOnClickListener { save() }
     }
 

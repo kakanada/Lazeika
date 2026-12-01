@@ -296,24 +296,10 @@ class ConnectionsFragment : BaseFragment(R.layout.fragment_connections) {
         }
         // Действия строки — обычные кнопки Lazeyka (48dp), как в клиенте,
         // а не мелкие текстовые: по ним удобно попадать пальцем.
+        // Кнопки «На карте» нет: карточка сама приближает карту по нажатию.
         actions.addView(actionButton(ctx, "Имя и заметка").apply {
             setOnClickListener { askRename(entry) }
         })
-        if (entry.markerIndex >= 0) {
-            actions.addView(
-                actionButton(ctx, "На карте").apply {
-                    setOnClickListener {
-                        selectedKey = entry.key
-                        b.map.focus(entry.markerIndex)
-                        renderChains()
-                    }
-                },
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { marginStart = Ui.dp(ctx, 8) },
-            )
-        }
         box.addView(actions)
         card.addView(box)
         card.setOnClickListener {

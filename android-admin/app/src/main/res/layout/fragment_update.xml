@@ -20,7 +20,6 @@
             android:layout_marginBottom="6dp"
             android:text="Приложение админки"
             android:textAppearance="@style/TextAppearance.Lazeyka.Section" />
-
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -89,7 +88,7 @@
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
                     android:tag="tour-appcheck"
-                    android:text="Проверить обновление" />
+                    android:text="Проверить обновление админки" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/app_update"
@@ -98,7 +97,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginStart="8dp"
                     android:layout_weight="1"
-                    android:text="Обновить"
+                    android:text="Обновить админку"
                     android:visibility="gone" />
             </LinearLayout>
 
@@ -117,7 +116,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
             android:lineSpacingMultiplier="1.15"
-            android:text="Обновление скачивается с выбранного сервера и ставится поверх приложения — установку вы подтверждаете сами. Файл проверяется по размеру и контрольной сумме, поэтому повреждённый не установится."
+            android:text="Обновление админки скачивается с выбранного сервера и ставится поверх приложения — установку вы подтверждаете сами. Файл проверяется по размеру и контрольной сумме, поэтому повреждённый не установится."
             android:textColor="@color/muted"
             android:textSize="12sp" />
 
@@ -129,29 +128,14 @@
             android:text="Программа узла"
             android:textAppearance="@style/TextAppearance.Lazeyka.Section" />
 
-        <LinearLayout
+        <TextView
+            android:id="@+id/server_label"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
-
-            <TextView
-                android:id="@+id/server_label"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:ellipsize="end"
-                android:maxLines="1"
-                android:text="@string/server"
-                android:textAppearance="@style/TextAppearance.Lazeyka.CardTitle" />
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/switch_server"
-                style="@style/Widget.Lazeyka.Button.Small"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="Сменить" />
-        </LinearLayout>
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="@string/server"
+            android:textAppearance="@style/TextAppearance.Lazeyka.CardTitle" />
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -217,7 +201,7 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="Проверить" />
+                    android:text="Проверить программу узла" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/update"
@@ -226,7 +210,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginStart="8dp"
                     android:layout_weight="1"
-                    android:text="Обновить"
+                    android:text="Обновить программу узла"
                     android:visibility="gone" />
             </LinearLayout>
 

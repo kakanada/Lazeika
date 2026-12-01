@@ -1,4 +1,4 @@
-﻿package ru.lazeyka.admin
+package ru.lazeyka.admin
 
 import android.graphics.Typeface
 import android.view.Gravity
@@ -35,7 +35,6 @@ class ClientsFragment : BaseFragment(R.layout.fragment_clients) {
         adapter.onQr = { slot -> Ui.showQr(requireContext(), slot.title, slot.key) }
         adapter.onRenameSlot = { slot -> askRenameSlot(slot) }
         b.createClient.setOnClickListener { showCreateDialog() }
-        b.switchServer.setOnClickListener { pickServer { refresh() } }
     }
 
     override fun onResume() {

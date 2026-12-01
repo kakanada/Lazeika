@@ -11,6 +11,12 @@ bool cover_kind_ok(const std::string& k);
 std::string cover_name();
 bool redirect_on();
 
+// Говорить ли с маскировочным сервисом по TLS. Настройка redirect_scheme
+// («http»/«https»); пусто — угадываем по порту (443 и подобные — TLS).
+// Без этого nginx на 443 отвечает на обычный HTTP 400 «plain HTTP request
+// was sent to HTTPS port», и вместо сайта посетитель видит эту ошибку.
+bool redirect_tls();
+
 // Пути, которые узел обслуживает сам и никогда не отдаёт в redirect:
 // админка, портал, панель, версия и релиз. Цепочки на POST /api/v1/*
 // разбираются в HTTP/2-потоке до этой развилки.

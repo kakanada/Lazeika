@@ -1,6 +1,11 @@
 #include "net.hpp"
 
+#include "cover.hpp"
 #include "profiles.hpp"
+#include "util.hpp"
+
+#include <openssl/err.h>
+#include <openssl/ssl.h>
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -99,6 +104,17 @@ UpstreamStream::~UpstreamStream() {
 }
 
 void UpstreamStream::close_fd() {
+    if (ssl_) {
+        // close_notify отправляем один раз и не ждём ответа: соединение
+        // всё равно закрывается, а ждать второго close_notify незачем.
+        SSL_shutdown(ssl_);
+        SSL_free(ssl_);
+        ssl_ = nullptr;
+    }
+    if (ssl_ctx_) {
+        SSL_CTX_free(ssl_ctx_);
+        ssl_ctx_ = nullptr;
+    }
     if (fd >= 0) {
         ::close(fd);
         fd = -1;
@@ -110,6 +126,95 @@ void UpstreamStream::fail(const std::string& why) {
     error = why;
     close_fd();
 }
+
+namespace {
+
+// Похоже ли имя на IP-литерал: для IP поле SNI по стандарту не отправляют.
+bool is_ip_literal(const std::string& host) {
+    in_addr v4{};
+    in6_addr v6{};
+    return ::inet_pton(AF_INET, host.c_str(), &v4) == 1 ||
+           ::inet_pton(AF_INET6, host.c_str(), &v6) == 1;
+}
+
+// Имя для SNI: маскировочный сервис за nginx выбирает виртуальный хост по
+// имени, поэтому берём домен из Host. Если там IP (или Host пустой), SNI не
+// шлём — по стандарту IP в SNI недопустим.
+std::string sni_for(const std::string& authority, const std::string& host) {
+    std::string name = authority;
+    const auto colon = name.rfind(':');
+    if (colon != std::string::npos && name.find(']') == std::string::npos)
+        name = name.substr(0, colon);  // «имя:порт» — оставляем имя
+    if (name.size() > 2 && name.front() == '[') name = name.substr(1, name.size() - 2);  // [::1]
+    if (name.empty() || is_ip_literal(name)) name = host;
+    if (is_ip_literal(name)) name.clear();
+    return name;
+}
+
+// Дождаться готовности сокета под SSL. false — время вышло или опрос сломан.
+bool wait_ssl(int fd, int err, std::chrono::steady_clock::time_point deadline) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          deadline - std::chrono::steady_clock::now()).count();
+    if (left <= 0) return false;
+    pollfd pf{fd, (short)(err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT), 0};
+    if (::poll(&pf, 1, (int)left) < 0 && errno != EINTR) return false;
+    return true;
+}
+
+// TLS-рукопожатие с маскировочным сервисом. Сертификат не проверяем: сервис
+// свой (обычно 127.0.0.1 с самоподписанным), а нужен только внешний вид
+// сайта. ALPN — http/1.1: дальше идёт обычный HTTP-обмен.
+bool tls_handshake(SSL* ssl, int fd, const std::string& sni, int timeout_ms) {
+    if (!sni.empty()) SSL_set_tlsext_host_name(ssl, sni.c_str());
+    SSL_set_fd(ssl, fd);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        const int rc = SSL_connect(ssl);
+        if (rc == 1) return true;
+        const int err = SSL_get_error(ssl, rc);
+        if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+            ERR_clear_error();
+            return false;
+        }
+        if (!wait_ssl(fd, err, deadline)) {
+            ERR_clear_error();
+            return false;
+        }
+    }
+}
+
+// Записать всё в маскировочный сервис: по TLS или открытым текстом. Сокет
+// под TLS неблокирующий (иначе SSL_read ждал бы целую запись после poll),
+// поэтому SSL_write может вернуть WANT_* — ждём готовности и повторяем.
+bool upstream_send(SSL* ssl, int fd, const char* p, size_t n) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    size_t off = 0;
+    while (off < n) {
+        if (!ssl) {
+            const ssize_t w = ::send(fd, p + off, n - off, MSG_NOSIGNAL);
+            if (w <= 0) return false;
+            off += (size_t)w;
+            continue;
+        }
+        const int w = SSL_write(ssl, p + off, (int)(n - off));
+        if (w > 0) {
+            off += (size_t)w;
+            continue;
+        }
+        const int err = SSL_get_error(ssl, w);
+        if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+            ERR_clear_error();
+            return false;
+        }
+        if (!wait_ssl(fd, err, deadline)) {
+            ERR_clear_error();
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
 
 // Подключиться к маскировочному сервису и отправить запрос. Метод, путь,
 // тело и заголовки берём у клиента; Host оставляем оригинальный.
@@ -136,8 +241,39 @@ bool UpstreamStream::begin(const std::string& method, const std::string& path,
         fail("connect");
         return false;
     }
+    // Маскировочный сервис бывает на TLS-порту (обычно локальный nginx на
+    // 443). Открытым HTTP туда идти нельзя: nginx отвечает 400 «The plain
+    // HTTP request was sent to HTTPS port», и посетитель видит эту ошибку
+    // вместо сайта. Сертификат не проверяем: сервис свой или локальный.
+    if (redirect_tls()) {
+        ssl_ctx_ = SSL_CTX_new(TLS_client_method());
+        if (!ssl_ctx_) {
+            fail("tls ctx");
+            return false;
+        }
+        SSL_CTX_set_min_proto_version(ssl_ctx_, TLS1_2_VERSION);
+        SSL_CTX_set_verify(ssl_ctx_, SSL_VERIFY_NONE, nullptr);
+        const unsigned char alpn[] = "\x08http/1.1";
+        SSL_CTX_set_alpn_protos(ssl_ctx_, alpn, sizeof(alpn) - 1);
+        ssl_ = SSL_new(ssl_ctx_);
+        if (!ssl_) {
+            fail("tls");
+            return false;
+        }
+        // Сокет переводим в неблокирующий режим до рукопожатия: тогда и
+        // рукопожатие, и обмен идут по опросу сокета с общим сроком, и
+        // молчащий сервис не держит поток обработки запроса.
+        const int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+        if (!tls_handshake(ssl_, fd, sni_for(authority, host), 5000)) {
+            fail("tls handshake");
+            return false;
+        }
+        ERR_clear_error();
+    }
     const std::string host_hdr =
-        authority.empty() ? (host + (port == 80 ? "" : ":" + std::to_string(port))) : authority;
+        authority.empty() ? (host + ((port == 80 || port == 443) ? "" : ":" + std::to_string(port)))
+                          : authority;
     std::string req = method + " " + path + " HTTP/1.1\r\nHost: " + host_hdr + "\r\n";
     std::istringstream hs(headers_in);
     std::string line;
@@ -158,14 +294,9 @@ bool UpstreamStream::begin(const std::string& method, const std::string& path,
     if (!body.empty()) req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
     req += "Connection: close\r\n\r\n";
     req += body;
-    size_t off = 0;
-    while (off < req.size()) {
-        const ssize_t w = ::send(fd, req.data() + off, req.size() - off, MSG_NOSIGNAL);
-        if (w <= 0) {
-            fail("send");
-            return false;
-        }
-        off += (size_t)w;
+    if (!upstream_send(ssl_, fd, req.data(), req.size())) {
+        fail("send");
+        return false;
     }
     no_body = method == "HEAD";
     return true;
@@ -236,6 +367,25 @@ bool UpstreamStream::parse_head() {
 void UpstreamStream::read_more() {
     if (fd < 0) return;
     char buf[16384];
+    if (ssl_) {
+        // Под TLS сокет неблокирующий: WANT_READ значит «запись ещё не вся
+        // пришла», это не ошибка — вернёмся после следующего poll.
+        const int n = SSL_read(ssl_, buf, (int)sizeof(buf));
+        if (n > 0) {
+            raw.append(buf, (size_t)n);
+            return;
+        }
+        const int err = SSL_get_error(ssl_, n);
+        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) return;
+        if (err == SSL_ERROR_ZERO_RETURN) {
+            eof = true;
+            close_fd();
+            return;
+        }
+        ERR_clear_error();
+        fail("tls recv");
+        return;
+    }
     const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
     if (n > 0) raw.append(buf, (size_t)n);
     else if (n == 0) {
@@ -254,13 +404,19 @@ void UpstreamStream::check_deadline() {
 void UpstreamStream::pump(int wait_ms, std::vector<std::string>& chunks) {
     if (finished || failed) return;
     if (fd >= 0) {
-        pollfd pf{fd, POLLIN, 0};
-        const int rc = poll(&pf, 1, wait_ms < 0 ? 0 : wait_ms);
-        if (rc < 0) {
-            fail("poll");
-            return;
+        // У TLS данные могут уже лежать в OpenSSL, хотя в сокете их нет:
+        // тогда poll молчал бы, а ответ бы висел.
+        if (!ssl_ || SSL_pending(ssl_) == 0) {
+            pollfd pf{fd, POLLIN, 0};
+            const int rc = poll(&pf, 1, wait_ms < 0 ? 0 : wait_ms);
+            if (rc < 0) {
+                fail("poll");
+                return;
+            }
+            if (rc > 0) read_more();
+        } else {
+            read_more();
         }
-        if (rc > 0) read_more();
     }
     if (failed) return;
     if (!head_done) {

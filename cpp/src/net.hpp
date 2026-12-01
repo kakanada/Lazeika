@@ -32,10 +32,18 @@ bool dial_hop(const std::string& addr, const std::string& sni, const std::string
 // настроенный в админке адрес (redirect_host/redirect_port), если он задан.
 // Один ответ читаем потоково, чтобы большие страницы и стриминг не копились
 // в памяти целиком.
+// Схему выбирает redirect_scheme (по умолчанию — по номеру порта): к
+// маскировочному сервису на 443 идём по TLS, иначе nginx отвечает на
+// открытый HTTP ошибкой 400 «plain HTTP request was sent to HTTPS port».
 // WebSocket/Upgrade намеренно не поддерживаем: для маскировки хватает
 // обычного HTTP, а туннель потребовал бы отдельной раскрутки кадров.
 struct UpstreamStream {
     int fd = -1;
+    // TLS к маскировочному сервису: ssl_ctx — свой контекст на один запрос,
+    // сертификат не проверяем (сервис свой или локальный, как proxy_ssl_verify
+    // off у nginx).
+    SSL* ssl_ = nullptr;
+    SSL_CTX* ssl_ctx_ = nullptr;
     std::string raw;
     bool head_done = false;
     bool chunked = false;

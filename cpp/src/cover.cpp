@@ -2,6 +2,7 @@
 
 #include "util.hpp"
 
+#include <cstdlib>
 #include <string>
 
 namespace mpx {
@@ -25,6 +26,20 @@ bool redirect_on() {
     return !trim(G->store.get("redirect_host")).empty();
 }
 
+// Маскировочный сервис бывает и на TLS-порту: обычная картина — локальный
+// nginx на 443 с сертификатом. Если идти туда открытым HTTP, nginx отвечает
+// 400 «The plain HTTP request was sent to HTTPS port», и это единственное,
+// что видит случайный посетитель. Схему задаёт redirect_scheme («http» или
+// «https»); пустое значение угадываем по порту, чтобы старые настройки
+// (redirect_host=127.0.0.1, redirect_port=443) заработали без правки.
+bool redirect_tls() {
+    const std::string s = lower_copy(trim(G->store.get("redirect_scheme")));
+    if (s == "https") return true;
+    if (s == "http") return false;
+    const int port = std::atoi(G->store.get("redirect_port", "80").c_str());
+    return port == 443 || port == 8443 || port == 9443;
+}
+
 // Пути, которые узел обслуживает сам и никогда не отдаёт в redirect:
 // админка, портал, панель, версия и релиз (клиента и админ-приложения).
 // Цепочки на POST /api/v1/* разбираются в HTTP/2-потоке до этой развилки.
@@ -41,8 +56,11 @@ bool served_locally(const std::string& path) {
 void log_cover_config() {
     const std::string host = trim(G->store.get("redirect_host"));
     std::string line = "Маскировка: cover=" + cover_kind();
-    if (!host.empty()) line += ", редирект " + host + ":" + G->store.get("redirect_port", "80");
-    else line += ", локальные ответы";
+    if (!host.empty())
+        line += ", редирект " + std::string(redirect_tls() ? "https://" : "http://") + host + ":" +
+                G->store.get("redirect_port", "80");
+    else
+        line += ", локальные ответы";
     G->add_log("info", line);
 }
 

@@ -302,15 +302,36 @@ bool admin_login(HttpCtx& q) {
     return reply_json(q.out, "{\"ok\":\"1\"}");
 }
 
+// Ключ управления узлом — по нему мобильная админка подключается к серверу.
+// В памяти он уже есть (server.cpp кладёт его в App::mgmt_key); файл
+// data/management.key читаем только как запасной путь, чтобы значение не
+// разошлось с тем, что записано на диске.
+std::string management_key() {
+    if (!G->mgmt_key.empty()) return G->mgmt_key;
+    return trim(read_file(G->data_dir + "/management.key"));
+}
+
 bool admin_settings(HttpCtx& q) {
     if (!q.admin()) return reply_unauthorized(q.out);
     const std::string old_cover = cover_kind(), old_name = cover_name();
     const std::string old_host = trim(G->store.get("redirect_host"));
     const std::string old_port = G->store.get("redirect_port", "80");
+    const std::string old_scheme = trim(G->store.get("redirect_scheme"));
     if (q.method == "POST") {
         const J in = q.json();
         // Сначала проверяем новые поля, чтобы не применить половину настроек.
         for (const auto& kv : in.o) {
+            if (kv.first == "redirect_scheme") {
+                const std::string v =
+                    kv.second.type == J::STR ? lower_copy(trim(kv.second.s)) : std::string("-");
+                if (v != "" && v != "http" && v != "https") {
+                    q.out.status = 400;
+                    q.out.type = "application/json";
+                    q.out.body = "{\"error\":\"bad redirect_scheme\"}";
+                    return true;
+                }
+                continue;
+            }
             if (kv.first != "cover_kind" && kv.first != "cover_name") continue;
             if (kv.second.type != J::STR ||
                 (kv.first == "cover_kind" && !cover_kind_ok(kv.second.s))) {
@@ -324,6 +345,7 @@ bool admin_settings(HttpCtx& q) {
             // Служебные поля только для чтения: клиент может прислать их
             // обратно, но в настройки они не попадают.
             if (kv.first == "version" || kv.first == "os" || kv.first == "uptime_seconds" ||
+                kv.first == "management_key" ||
                 kv.first == "swap_total_kb" || kv.first == "swap_used_kb" ||
                 kv.first == "ips_list" || kv.first == "domains_list" ||
                 kv.first == "cpu_cores" || kv.first == "load_avg" ||
@@ -334,6 +356,8 @@ bool admin_settings(HttpCtx& q) {
                 G->store.set(kv.first, utf8_truncate(one_line(kv.second.s), 64));
             else if (kv.first == "cover_kind")
                 G->store.set(kv.first, kv.second.s);
+            else if (kv.first == "redirect_scheme")
+                G->store.set(kv.first, lower_copy(trim(kv.second.type == J::STR ? kv.second.s : "")));
             else if (kv.second.type == J::BOOL)
                 G->store.set(kv.first, kv.second.b ? "1" : "0");
             else if (kv.second.type == J::NUM)
@@ -343,7 +367,8 @@ bool admin_settings(HttpCtx& q) {
         }
         if (old_cover != cover_kind() || old_name != cover_name() ||
             old_host != trim(G->store.get("redirect_host")) ||
-            old_port != G->store.get("redirect_port", "80"))
+            old_port != G->store.get("redirect_port", "80") ||
+            old_scheme != trim(G->store.get("redirect_scheme")))
             log_cover_config();
         G->log_debug("Настройки узла изменены: " + q.client_ip());
     }
@@ -367,12 +392,18 @@ bool admin_settings(HttpCtx& q) {
       << ",\"connect_ip\":" << jstr(connect_ip)
       << ",\"redirect_host\":" << jstr(G->store.get("redirect_host"))
       << ",\"redirect_port\":" << jstr(G->store.get("redirect_port", "80"))
+      << ",\"redirect_scheme\":" << jstr(trim(G->store.get("redirect_scheme")))
       << ",\"cover_kind\":" << jstr(cover_kind())
       << ",\"cover_name\":" << jstr(cover_name())
       << ",\"update_url\":" << jstr(G->store.get("update_url", "https://llight3d.ru:18443"))
       << ",\"version\":" << jstr(std::string(kServerVersion))
+      // Ключ подключения мобильной админки. Отдаём только здесь: обработчик
+      // уже проверил права админа (q.admin() — X-API-Key или кука панели).
+      << ",\"management_key\":" << jstr(management_key())
       << ",\"os\":" << jstr(os_name()) << ",\"uptime_seconds\":" << uptime_seconds()
       << ",\"swap_total_kb\":" << swap_total << ",\"swap_used_kb\":" << swap_used << '}';
+    // В ответе есть ключ управления — браузеру и прокси кэшировать нельзя.
+    q.out.extra = "Cache-Control: no-store\r\n";
     return reply_json(q.out, o.take().toStdString());
 }
 

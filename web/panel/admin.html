@@ -39,6 +39,14 @@
     .card-head h3 { margin:0; }
     .row { display:flex; gap:12px; align-items:end; }
     .row > * { flex:1; min-width:0; }
+    /* Поле с секретом: значение скрыто точками, рядом глазик и «Копировать». */
+    .secret-field { display:flex; gap:8px; align-items:center; }
+    .secret-field input { flex:1 1 auto; min-width:0; font-family:Consolas, "Cascadia Mono", monospace; letter-spacing:.04em; }
+    .secret-field button.icon { flex:0 0 auto; padding:7px 9px; display:inline-flex; align-items:center; justify-content:center; }
+    .secret-field button.icon svg { width:18px; height:18px; display:block; }
+    #mgmt-key-eye .eye-off { display:none; }
+    #mgmt-key-eye.revealed .eye-open { display:none; }
+    #mgmt-key-eye.revealed .eye-off { display:block; }
     .actions { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin:16px 0 0; }
     .status { display:inline-block; min-height:1.45em; font-size:13px; color:var(--muted); vertical-align:middle; }
     table { width:100%; border-collapse:collapse; }
@@ -339,9 +347,17 @@
             <div><label for="cover_name">Название сервиса</label><input id="cover_name" maxlength="64" placeholder="Необязательно"/></div>
             <div><label for="redirect_host">Переадресация: адрес</label><input id="redirect_host" placeholder="Например 127.0.0.1"/></div>
             <div><label for="redirect_port">Переадресация: порт</label><input id="redirect_port" placeholder="80" inputmode="numeric"/></div>
+            <div>
+              <label for="redirect_scheme">Переадресация: схема</label>
+              <select id="redirect_scheme">
+                <option value="">Определить по порту</option>
+                <option value="http">http (открытый)</option>
+                <option value="https">https (TLS)</option>
+              </select>
+            </div>
           </div>
           <p class="hint" id="cover-hint">Пусто — показывается встроенная заглушка выбранного вида.</p>
-          <p class="hint">Если заполнить адрес и порт, весь посторонний трафик уходит на этот сервис, а заглушка не показывается. Проверить сервис из панели нельзя.</p>
+          <p class="hint">Если заполнить адрес и порт, весь посторонний трафик уходит на этот сервис, а заглушка не показывается. Проверить сервис из панели нельзя. Схема: на 443 и 8443 узел сам выбирает https; если сервис на нестандартном TLS-порту, выберите «https» вручную.</p>
 
           <h3 class="sub">Профили трафика</h3>
           <div class="checks" id="profile-checks"></div>
@@ -361,6 +377,21 @@
             <div><label for="newp">Новый пароль</label><input id="newp" type="password" autocomplete="new-password"/></div>
           </div>
           <div class="actions"><button id="change-pass" type="button" onclick="changePass(this)">Сменить пароль</button><span id="passmsg" class="status"></span></div>
+        </div>
+
+        <div class="card">
+          <h3>Ключ для приложения админки</h3>
+          <p class="muted">Этим ключом мобильная админка подключается к узлу. Никому не передавайте: ключ открывает управление сервером.</p>
+          <label for="mgmt-key">Ключ доступа к серверу</label>
+          <div class="secret-field">
+            <input id="mgmt-key" type="password" readonly autocomplete="off" spellcheck="false" placeholder="Ключ ещё не получен"/>
+            <button id="mgmt-key-eye" class="ghost icon" type="button" title="Показать ключ" aria-label="Показать ключ" onclick="toggleMgmtKey()">
+              <svg class="eye-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.8 12S5.4 5.5 12 5.5 22.2 12 22.2 12 18.6 18.5 12 18.5 1.8 12 1.8 12Z"/><circle cx="12" cy="12" r="3.2"/></svg>
+              <svg class="eye-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12Z"/><circle cx="12" cy="12" r="3.2"/><path d="M3.5 3.5 20.5 20.5"/></svg>
+            </button>
+            <button id="mgmt-key-copy" class="ghost" type="button" onclick="copyMgmtKey()">Копировать</button>
+          </div>
+          <p class="hint">Ключ тот же, что лежит в data/management.key на узле. Если мобильная админка его не принимает — скопируйте заново.</p>
         </div>
 
         <div class="card">
@@ -1757,13 +1788,17 @@ function updateCoverHint() {
   if (!el) return;
   const hostInput = $("redirect_host");
   const portInput = $("redirect_port");
+  const schemeInput = $("redirect_scheme");
   const host = ((hostInput && hostInput.value) || "").trim();
   const port = ((portInput && portInput.value) || "").trim() || "80";
+  const scheme = ((schemeInput && schemeInput.value) || "").trim();
+  const schemeText = scheme || (port === "443" || port === "8443" || port === "9443" ? "https" : "http");
   const select = $("cover_kind");
   const option = select && select.options[select.selectedIndex];
   const label = option ? option.textContent : "Сайт-заглушка";
   setText(el, host
-    ? "Посторонний трафик уходит на " + host + ":" + port + ". Встроенная заглушка при этом не показывается."
+    ? "Посторонний трафик уходит на " + schemeText + "://" + host + ":" + port +
+      ". Встроенная заглушка при этом не показывается."
     : "Пусто — показывается встроенная заглушка выбранного вида: «" + label + "».");
 }
 
@@ -1777,6 +1812,7 @@ function fillNodeForm(s) {
   setVal($("connect_ip"), s.connect_ip || "");
   setVal($("redirect_host"), s.redirect_host || "");
   setVal($("redirect_port"), s.redirect_port || "80");
+  setVal($("redirect_scheme"), s.redirect_scheme || "");
   if (COVER_KINDS.has(s.cover_kind)) setVal($("cover_kind"), s.cover_kind);
   if (typeof s.cover_name === "string") setVal($("cover_name"), s.cover_name);
   setChecked($("allow_relay"), !!s.allow_relay);
@@ -1786,10 +1822,46 @@ function fillNodeForm(s) {
   updateCoverHint();
 }
 
+/* Ключ подключения мобильной админки. Держим только в поле на экране: в
+   localStorage и в тостах он не появляется, показ — по кнопке-глазику. */
+function paintMgmtKey(s) {
+  const input = $("mgmt-key");
+  if (!input) return;
+  const key = s && typeof s.management_key === "string" ? s.management_key : "";
+  setVal(input, key);
+  setTitle(input, key ? "Скрыто — нажмите глазик, чтобы показать" : "");
+  if (!key) setClass($("mgmt-key-eye"), "revealed", false);
+}
+
+function toggleMgmtKey() {
+  const input = $("mgmt-key");
+  const eye = $("mgmt-key-eye");
+  if (!input) return;
+  const reveal = input.type === "password";
+  input.type = reveal ? "text" : "password";
+  if (eye) {
+    eye.classList.toggle("revealed", reveal);
+    const title = reveal ? "Скрыть ключ" : "Показать ключ";
+    eye.title = title;
+    eye.setAttribute("aria-label", title);
+  }
+}
+
+function copyMgmtKey() {
+  const input = $("mgmt-key");
+  const key = input ? input.value : "";
+  if (!key) {
+    toast("Ключ ещё не получен", "bad");
+    return;
+  }
+  copyText(key, "Ключ скопирован");
+}
+
 function paintNodeMeta(s) {
   if (!s) return;
   setText($("server_id"), s.server_id || "—");
   setText($("node-version"), s.version ? "Версия " + s.version : "");
+  paintMgmtKey(s);
 }
 
 function initNodeForm() {
@@ -1811,6 +1883,8 @@ function initNodeForm() {
   if (host) host.addEventListener("input", updateCoverHint);
   const port = $("redirect_port");
   if (port) port.addEventListener("input", updateCoverHint);
+  const scheme = $("redirect_scheme");
+  if (scheme) scheme.addEventListener("change", updateCoverHint);
 }
 
 async function loadSettings() {
@@ -1848,6 +1922,7 @@ async function saveSettings(btn) {
         connect_ip: $("connect_ip").value.trim(),
         redirect_host: $("redirect_host").value.trim(),
         redirect_port: $("redirect_port").value.trim() || "80",
+        redirect_scheme: $("redirect_scheme").value,
         cover_kind: $("cover_kind").value,
         cover_name: $("cover_name").value.trim(),
         profiles: selected.join(","),

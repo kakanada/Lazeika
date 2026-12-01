@@ -29,10 +29,12 @@ UAC, тесты TUN, жёсткие договорённости с пользо
 | Часть | Где | Состояние |
 |---|---|---|
 | Сервер | `cpp/src/server.cpp` + модули `cpp/src/*.cpp` | Рабочий, развёрнут на трёх узлах |
-| Windows-клиент | `cpp/src/desktop.cpp`, `cpp/build-win/myproxy.exe` | Правится по просьбе пользователя |
+| Windows-клиент | `cpp/src/desktop.cpp` + модули `cpp/src/client_*.cpp`, `cpp/build-win/myproxy.exe` | Правится по просьбе пользователя |
 | Android-клиент | `android/` | Основная работа, есть незакоммиченный WIP |
 
 Go-код (`cmd/`, `internal/`) — ранний legacy. Рабочий сервер — C++.
+Отдельно от клиента собирается Android-админка узлов (`android-admin/`,
+пакет `ru.lazeyka.admin`) — свой APK и свой цикл выпуска.
 
 ---
 
@@ -56,9 +58,11 @@ Go-код (`cmd/`, `internal/`) — ранний legacy. Рабочий серв
 
 ## 3. Жёсткие запреты
 
-- `cpp/src/desktop.cpp` и `cpp/build-win/**` менять только по прямой просьбе
-  пользователя и пересобирать после правки (`cmake --build cpp/build-win`),
-  проверяя, что системный прокси возвращается к прежнему состоянию.
+- Windows-клиент — `cpp/src/desktop.cpp` (точка входа) и модули
+  `cpp/src/client_*.cpp` — вместе с `cpp/build-win/**` менять только по
+  прямой просьбе пользователя; после правки пересобрать
+  (`cmake --build cpp/build-win`) и проверить, что системный прокси
+  возвращается к прежнему состоянию.
 - Не менять протокол MPX1 молча. Любое изменение кадров, полей объявления,
   вывода сессии или `auth` требует правки `docs/протокол-общения.txt` и
   совместимости сервера, Windows-клиента и телефона.
@@ -87,17 +91,22 @@ android/                 Android-клиент (Kotlin, Gradle)
     Tun.kt               userspace IPv4: TCP, UDP, DNS
     TunnelService.kt     VpnService и жизненный цикл
     Probe.kt             пинг и страна сервера
+    Diag.kt              диагностика скорости по Intent extra `diag`
+android-admin/           Android-админка узлов (Kotlin, пакет ru.lazeyka.admin)
 cpp/                     C++: сервер и Windows-клиент
   src/server.cpp         точка входа узла (остальное — в модулях src/*.cpp)
   src/app.cpp, net.cpp,  модули сервера: состояние, сеть, цепочки, HTTP/2,
   chains.cpp, proxy_h2.cpp, admin_api.cpp, portal.cpp, update.cpp и др.
-  src/desktop.cpp        замороженное окно Windows
+  src/desktop.cpp        точка входа Windows-клиента: только разбор argv
+  src/client_*.cpp       Windows-клиент: окно (client_ui), TUN (client_tun),
+                         цепочки, маскировка, системный прокси, настройки,
+                         потоки, журнал, API, версия
   src/wire.cpp           MPX1
   src/crypto.cpp         AEAD/HKDF
   Makefile               сборка сервера на узле (нужен Qt6 Core)
 server-kit/              установка узла с нуля для GitHub (без секретов)
 docs/                    авторитетная документация
-web/                     страницы кабинета и портала
+web/                     страницы: panel/ (кабинет), decoy/ (портал), desktop/
 scripts/                 служебные скрипты (часть — с паролями)
 cmd/, internal/          legacy Go, не развивать
 ```
@@ -116,7 +125,7 @@ $env:JAVA_HOME = 'F:\my_proxy\tools\jdk-17.0.21.1+2'
 Результат: `android/app/build/outputs/apk/debug/app-debug.apk`.
 `android/local.properties` содержит `sdk.dir=C:\\asdk`.
 
-Установка и запуск:
+Установка и запуск (по умолчанию — эмулятор, см. `android/AGENTS.md` §3):
 
 ```powershell
 $adb = 'F:\my_proxy\tools\platform-tools\adb.exe'
@@ -127,7 +136,8 @@ $adb = 'F:\my_proxy\tools\platform-tools\adb.exe'
 После правок Android обязательно:
 
 1. Собрать `assembleDebug`.
-2. Поставить на подключённый телефон.
+2. Поставить на эмулятор (`C:\asdk`, AVD `lazeyka33`). На реальный телефон —
+   только по прямой просьбе пользователя.
 3. Проверить вручную: VPN выключен — обычный интернет; включён — трафик
    подходящей цепочки идёт через неё; «Отключить» возвращает обычную сеть.
 
@@ -155,7 +165,8 @@ make -j1
 После правки проверить, что при выключенном прокси реестр возвращается к
 прежнему состоянию (на этом ПК Throne на 127.0.0.1:2080, сейчас выключен),
 а маскировка языка/браузеров/переменных среды снимается байт-в-байт.
-Подробности — docs/МАСКИРОВКА-WINDOWS.md.
+Подробности — docs/МАСКИРОВКА-WINDOWS.md, устройство модулей —
+docs/КЛИЕНТ-WINDOWS.md.
 
 ---
 
@@ -215,5 +226,6 @@ make -j1
 | Архитектура сервера, модули, тесты | `docs/РАЗРАБОТКА.md`, `cpp/src/*.cpp` |
 | Установка узла, обновление, бэкап | `docs/РАЗВЁРТЫВАНИЕ.md`, `server-kit/` |
 | Правила для агентов по серверу | `docs/АГЕНТЫ.md` |
+| Windows-клиент, модули `client_*.cpp` | `docs/КЛИЕНТ-WINDOWS.md`, `docs/МАСКИРОВКА-WINDOWS.md` |
 | Сборка и выкладка | `cpp/AGENTS.md`, `docs/как-продолжить.txt` |
 | Известные баги телефона | `docs/ТЕЛЕФОН.md` §10 |

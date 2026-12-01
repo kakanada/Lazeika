@@ -13,7 +13,7 @@
 `VpnService`, поднимает tun `10.77.0.2/32`, MTU 1280, DNS `10.77.0.1`,
 исключает само себя из VPN.
 
-Текущая версия: `versionName 0.4`, `versionCode 3`, minSdk 29, targetSdk 33,
+Текущая версия: `versionName 0.6`, `versionCode 5`, minSdk 29, targetSdk 33,
 compileSdk 34. Release-подписи нет.
 
 ---
@@ -56,21 +56,28 @@ $env:JAVA_HOME = 'F:\my_proxy\tools\jdk-17.0.21.1+2'
 
 APK: `android/app/build/outputs/apk/debug/app-debug.apk`.
 
-Установка и запуск:
+Установка и запуск — по умолчанию на эмуляторе:
 
 ```powershell
 $adb = 'F:\my_proxy\tools\platform-tools\adb.exe'
 & $adb devices -l
-& $adb install -r F:\my_proxy\android\app\build\outputs\apk\debug\app-debug.apk
-& $adb shell am start -n ru.lazeyka.app/.MainActivity
+& $adb -s emulator-5554 install -r F:\my_proxy\android\app\build\outputs\apk\debug\app-debug.apk
+& $adb -s emulator-5554 shell am start -n ru.lazeyka.app/.MainActivity
 ```
 
-Телефон для проверки: realme RMX3151, Android 13 (API 33), серийный
-`RWH6NFNBXK45AQSK`. Debug-сборка позволяет `run-as`:
+Тесты по умолчанию идут на эмуляторе: `C:\asdk`, AVD `lazeyka33`
+(`emulator-5554`). Запуск эмулятора:
+`& C:\asdk\emulator\emulator.exe -avd lazeyka33`. Телефон пользователя не
+трогать: установка на реальный телефон — только по прямой просьбе
+пользователя, настройки устройства не менять.
+
+Реальный телефон для проверки, когда о нём попросят: realme RMX3151,
+Android 13 (API 33), серийный `RWH6NFNBXK45AQSK`. Debug-сборка позволяет
+`run-as`:
 
 ```powershell
-& $adb shell run-as ru.lazeyka.app ls -la files
-& $adb shell run-as ru.lazeyka.app cat files/state.json
+& $adb -s emulator-5554 shell run-as ru.lazeyka.app ls -la files
+& $adb -s emulator-5554 shell run-as ru.lazeyka.app cat files/state.json
 ```
 
 Вывод `state.json` содержит настоящие ключи. Не публиковать.
@@ -78,7 +85,7 @@ $adb = 'F:\my_proxy\tools\platform-tools\adb.exe'
 Логи падений:
 
 ```powershell
-& $adb logcat -d -t 300 | Select-String 'AndroidRuntime|ru.lazeyka'
+& $adb -s emulator-5554 logcat -d -t 300 | Select-String 'AndroidRuntime|ru.lazeyka'
 ```
 
 ---
@@ -109,7 +116,8 @@ TunNat (userspace IPv4)
 сессия, проба, `reconnect`, `linkState`), `H2.kt` (ручной HTTP/2 + HPACK),
 `Wire.kt` (кадры), `Crypto.kt` (ChaCha20-Poly1305, HKDF-SHA3), `Model.kt`
 (модель, `state.json`, разбор ключей, правила), `Tun.kt` (TCP/UDP/DNS),
-`TunnelService.kt`, `Probe.kt`.
+`TunnelService.kt`, `Probe.kt`, `Diag.kt` (диагностика скорости по Intent
+extra `diag`, в интерфейсе её не видно).
 
 ---
 
@@ -148,8 +156,10 @@ TunNat (userspace IPv4)
   безопасны.
 - У сервера может быть поле `ip`: тогда TCP идёт по нему, а домен остаётся
   для TLS (SNI и сертификат). Смотри `ServerInfo.connectHost()`.
-- Один слот — одно живое подключение. Не добавляйте один и тот же слот в две
-  активные цепочки.
+- Один слот может держать несколько живых цепочек одновременно: так один ключ
+  работает и на телефоне, и на компьютере. Старые цепочки того же слота не
+  удаляются при появлении новой — их убирает общая чистка по 150 секундам без
+  объявлений, `kControl` и `kData`.
 
 ---
 
@@ -176,7 +186,7 @@ TunNat (userspace IPv4)
 - `stopWithTask="false"`: свайп из недавних не выключает VPN.
 - `POST_NOTIFICATIONS` объявлен, но не запрашивается.
 
-Не «исправляйте» это вслепую: сначала проверьте на телефоне и опишите
+Не «исправляйте» это вслепую: сначала проверьте на эмуляторе и опишите
 поведение до/после.
 
 ---
@@ -184,7 +194,7 @@ TunNat (userspace IPv4)
 ## 8. Минимальная проверка после правок
 
 1. `assembleDebug` проходит.
-2. APK ставится поверх старой версии, приложение открывается.
+2. APK ставится поверх старой версии на эмуляторе, приложение открывается.
 3. VPN выключен — телефон в сети, обычные сайты открываются.
 4. VPN включён, цепочка готова — подходящий трафик идёт через неё.
 5. «Отключить» — VPN снят, обычная сеть вернулась.

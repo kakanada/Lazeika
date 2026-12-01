@@ -2,7 +2,7 @@
 
 Два независимых API. Сервер не управляет цепочками. Клиент объявляет их сам.
 
-Документ соответствует серверу 0.5.10 (`kServerVersion` в `cpp/src/update.cpp`).
+Документ соответствует серверу 0.5.11 (`kServerVersion` в `cpp/src/update.cpp`).
 
 ## Панель сервера
 
@@ -22,9 +22,16 @@
 | GET, POST | `/admin/api/settings` | поля `display_name`, `domains`, `ips`, `public_port`, `connect_ip`, `profiles`, `allow_relay`, `allow_exit`, `cover_kind`, `cover_name`, `redirect_host`, `redirect_port`, `update_url` | текущие настройки узла. Только для чтения добавлены `version`, `os`, `uptime_seconds`, `swap_total_kb`, `swap_used_kb`, `domains_list`, `ips_list` |
 | GET, POST | `/admin/api/clients` | `{"username","password","note","slots"}` | список или новый клиент. У клиента есть `state` (`подключено`, `переподключается`, `ожидает`, `не подключено`), `ip`, `last_seen`, общий `up_bytes`/`down_bytes` и текущие `up_bps`/`down_bps`, гео `lat`/`lon`/`place`/`city`/`country`. У каждого слота — `public_id`, `key`, `label`, `admin_label`, `admin_note`, `name` (эффективное имя) |
 | POST | `/admin/api/clients/label` | `{"public_id":"slt_...","admin_label":"...","admin_note":"..."}` или `{"id":N,"admin_label":"...","admin_note":"..."}` | принудительное имя админа и/или локальная заметка. Пустая строка снимает значение. `admin_note` отдаётся только в админских ответах |
-| GET | `/admin/api/dashboard` | — | загрузка узла, скорости и ряд `series` из 300 точек (5 минут, раз в секунду): `[выгрузка, загрузка]` в байтах/с, новее справа. Ещё отдаёт `display_name`, `domains`/`domains_list`, `ips`/`ips_list`, `connect_ip`, `public_port`, `version`, `os`, `uptime_seconds`, `cpu_cores`, `load_avg`, `swap_total_kb`, `swap_used_kb`, `time_unix`, `time_utc` и `tz` (`UTC`) |
+| POST | `/admin/api/clients/delete` | `{"id":N}` | удалить клиента вместе с его слотами и цепочками, `{"ok":"1"}`; нет такого — `404` |
+| POST | `/admin/api/slots` | `{"client_id":N,"slots":N}` | выдать клиенту ещё слоты (по умолчанию один), `{"keys":["mpx-slot-v1…", …]}` |
+| POST | `/admin/api/slots/delete` | `{"public_id":"slt_..."}` | удалить слот и его цепочки, `{"ok":"1"}`; нет такого — `404` |
+| GET, POST | `/admin/api/filter` | `POST {"pass_domains","pass_ips","exit_domains","exit_ips"}` | списки фильтра адресов: что пропускать в цепочку (`pass_*`) и что выпускать наружу (`exit_*`). Пустая строка очищает список. Ответ — те же четыре поля плюс `pass_blocked`/`exit_blocked` (сколько запросов заблокировано) и `pass_rules`/`exit_rules` (сколько правил загружено). Список длиннее 200 000 символов — `400` |
+| GET | `/admin/api/qr?slot=<public_id>` | — | SVG с ключом слота (`image/svg+xml`, `Cache-Control: no-cache`); нет такого слота — `404` |
+| GET | `/admin/api/version` | — | версия узла и источника обновлений: `current`, `source`, `source_ok`, `update_available`, `source_url` и `update_log` — последние 6 строк журнала обновления |
+| GET | `/admin/api/dashboard` | — | загрузка узла, скорости и ряд `series` из 300 точек (5 минут, раз в секунду): `[выгрузка, загрузка]` в байтах/с, новее справа. Ещё отдаёт `display_name`, `domains`/`domains_list`, `ips`/`ips_list`, `connect_ip`, `public_port`, `version`, `os`, `uptime_seconds`, `cpu_cores`, `load_avg`, `swap_total_kb`, `swap_used_kb`, `time_unix`, `time_utc`, `tz` (`UTC`), `chains`, `chain_count`, `up_bytes`/`down_bytes`, `up_bps`/`down_bps` и последние 40 записей `log` в той же форме, что `/admin/api/log` |
 | GET | `/admin/api/chains` | — | цепочки на узле: `up_bytes`/`down_bytes` сколько прошло, `up_bps`/`down_bps` скорость выгрузки и загрузки, а для карты — `label`/`admin_label`/`name` подключения, `client` (логин), `ip` (публичный IP клиента), `lat`/`lon`/`place`/`city`/`country` |
-| GET | `/admin/api/log` | — | кольцевой журнал узла: у каждой записи `t` (ISO-8601 UTC, например `2026-11-29T00:21:08Z`), `ts` (то же в unix time), `level`, `msg` |
+| GET | `/admin/api/log?level=&limit=` | — | кольцевой журнал узла: у каждой записи `t` (ISO-8601 UTC, например `2026-11-29T00:21:08Z`), `ts` (то же в unix time), `level`, `msg`. Фильтры: `level=warn,error` — только эти уровни (можно повторять параметр, короткие имена `dbg`/`warn`/`err`/`crit` и `all` тоже работают), `limit=N` — последние N записей уже после отбора (не больше 2000). Неизвестный уровень или нечисловой `limit` — `400` |
+| POST | `/admin/api/update` | — | запустить обновление узла из `update_url` отдельной службой `myproxy-update` (`update-self.sh`); ответ приходит сразу, сам процесс идёт в фоне. Источник не `https`, недопустимые символы в адресе или нет `update-self.sh` — `400`/`500` |
 
 `ips_list` — все IPv4-адреса интерфейсов узла, `domains_list` — домены из
 настройки `domains` по одному. Строки `ips` и `domains` оставлены для старых
@@ -44,7 +51,8 @@ unauthorized`:
   "login": "admin",
   "api_key": "<ключ управления этого узла>",
   "key": "<то же значение, старое имя поля>",
-  "has_password": true
+  "has_password": true,
+  "password": "<пароль администратора открытым текстом>"
 }
 ```
 
@@ -52,10 +60,19 @@ unauthorized`:
 `:authority` в HTTP/2; если хост не пришёл, берётся `connect_ip`, затем
 первый IP из `ips`, затем первый домен. Схема всегда `https`, порт — из
 `Host` либо `public_port`. `login` — `admin_login` из настроек, по умолчанию
-`admin`. Сам пароль сервер не отдаёт: в базе только его хеш, поэтому в ответе
-`has_password`. `api_key` — содержимое `data/management.key`, его можно
-скопировать в телефон. Ответ идёт с `Cache-Control: no-store`. Ключ и пароль
-в журнал не пишутся.
+`admin`. `api_key` — содержимое `data/management.key`, его можно скопировать
+в телефон. Ответ идёт с `Cache-Control: no-store`. Ключ и пароль в журнал не
+пишутся.
+
+`password` — пароль администратора **открытым текстом**: сервер держит его в
+базе не только хешем, но и в `admin_password_plain` (`cpp/src/store.cpp`,
+`set_admin_password`), иначе мобильная админка не смогла бы его показать.
+Отдаётся он только по ключу управления, но это значит, что `management.key`
+и бэкап `data/` равносильны паролю панели: кто получил ключ, получил и
+пароль. Если пароль на узле задавали до появления этого поля (старая
+сборка), `admin_password_plain` пуст: `password` приходит пустым, а
+`has_password` по-прежнему `true` — тогда пароль задают заново этим же путём
+через `POST`.
 
 `POST /admin/api/web-access` с `{"password":"..."}` (та же авторизация)
 задаёт или меняет пароль администратора без старого пароля: он не короче
@@ -99,6 +116,23 @@ unauthorized`:
 
 Ключ слота — текст `mpx-slot-v1` с полями `server_id`, `domain`, `slot_public`, `slot_key`.
 
+## Версия сервера, раздача бинарника и служебная проверка
+
+`/api/v1/version`, `/api/v1/release` и `/api/v1/release.sha256` отдаются без
+авторизации: узел 3 раздаёт свой бинарник как актуальный, узлы 1 и 2
+забирают его через `update-self.sh` (запуск — `POST /admin/api/update`).
+
+| Метод | Путь | Результат |
+|---|---|---|
+| GET | `/api/v1/version` | `{"version":"0.5.11","name":"myproxy-server"}` |
+| GET | `/api/v1/release` | бинарник сервера: `data/release/myproxy-server`, а если его там нет — сам запущенный файл (`/proc/self/exe`); `application/octet-stream`, `Cache-Control: no-store`; нет файла — 404 |
+| GET | `/api/v1/release.sha256` | `text/plain`, строка `<sha256>  myproxy-server` по тому же файлу |
+| GET | `/v1/health` | только с `X-API-Key` (ключ управления): `{"ok":"1","server_id":"..."}`; без ключа или с чужим — `401` |
+
+`/v1/health` — служебная проверка узла: отвечает и на TLS-порту, и на порту
+управления `127.0.0.1:19090`, но только с ключом управления. Все четыре пути
+входят в `served_locally()`, поэтому маскировка и редирект их не забирают.
+
 ## Обновление Android-клиента
 
 Без авторизации. Отдаётся любым узлом из его `data/release/`; источник —
@@ -140,8 +174,10 @@ unauthorized`:
 
 | Метод | Путь | Тело | Результат |
 |---|---|---|---|
+| GET | `/` или `/index.html` | — | локальная страница приложения (`text/html`), ключ уже подставлен в неё; ключ не требуется — страница отдаётся только на `127.0.0.1` |
 | GET | `/v1/state` | — | серверы, цепочки, включено ли подключение |
 | POST | `/v1/servers` | текст ключа `mpx-slot-v1` | добавить сервер в список. В цепочку он сам не попадает |
+| POST | `/v1/servers/delete` | `{"server_id":"...","slot":"..."}` | убрать сервер из списка; `slot` необязателен, без него удаляются все записи с этим `server_id`. Нет `server_id` — `400` |
 | POST | `/v1/connect` | `{"enabled":true}` или `{"enabled":false}` | объявлять цепочки или остановиться |
 
 Цепочка собирается в окне: серверы слева, звенья слева направо, двойной щелчок по звену. Галка «Каждые 3 минуты…» меняет, с какого сервера цепочка начинается.

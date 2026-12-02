@@ -11,7 +11,7 @@
 У админки другой набор прав (API-ключ сервера), другой пакет и другой
 цикл выпуска; смешивать их в одном APK неудобно и рискованно — клиент
 не должен уметь администрировать узлы. Поэтому здесь отдельный Gradle-
-проект и отдельный пакет `ru.lazeyka.admin`. Он не трогает телефонный
+проект и отдельный пакет `ru.lazeyka.panel`. Он не трогает телефонный
 клиент и собирается независимо:
 
 Сборка debug:
@@ -42,7 +42,7 @@ $env:JAVA_HOME = 'F:\my_proxy\tools\jdk-17.0.21.1+2'
 ```powershell
 $adb = 'F:\my_proxy\tools\platform-tools\adb.exe'
 & $adb install -r F:\my_proxy\android-admin\app\build\outputs\apk\release\app-release.apk
-& $adb shell am start -n ru.lazeyka.admin/.MainActivity
+& $adb shell am start -n ru.lazeyka.panel/.MainActivity
 ```
 
 Технически это View-приложение на Material Components 1.12 с темой
@@ -111,9 +111,9 @@ JSON-файл `import.json` в каталог приложения и запус
 ```
 
 ```powershell
-& $adb push import.json /sdcard/Android/data/ru.lazeyka.admin/files/import.json
-& $adb shell am force-stop ru.lazeyka.admin
-& $adb shell am start -n ru.lazeyka.admin/.MainActivity
+& $adb push import.json /sdcard/Android/data/ru.lazeyka.panel/files/import.json
+& $adb shell am force-stop ru.lazeyka.panel
+& $adb shell am start -n ru.lazeyka.panel/.MainActivity
 ```
 
 Файл читается один раз и удаляется. `pin` можно не указывать — тогда

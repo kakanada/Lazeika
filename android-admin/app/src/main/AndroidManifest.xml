@@ -2,9 +2,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- Разрешения на установку приложений здесь нет намеренно: админка не
-         ставит APK сама. Обновление скачивается в «Загрузки», установку
-         запускает человек — штатным установщиком из файлового менеджера. -->
+    <!-- Установка скачанного обновления через системный установщик — та же
+         схема, что у клиентского приложения ru.lazeyka.app (FileProvider +
+         ACTION_VIEW на application/vnd.android.package-archive). -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:allowBackup="false"
@@ -25,5 +26,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Отдаёт скачанный APK системному установщику. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>

@@ -54,7 +54,7 @@
             android:layout_weight="1"
             android:minHeight="48dp"
             android:tag="debug"
-            android:text="debug" />
+            android:text="ОТЛ" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/chip_info"
@@ -65,7 +65,7 @@
             android:layout_weight="1"
             android:minHeight="48dp"
             android:tag="info"
-            android:text="info" />
+            android:text="ИНФ" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/chip_warning"
@@ -76,7 +76,7 @@
             android:layout_weight="1"
             android:minHeight="48dp"
             android:tag="warning"
-            android:text="warn" />
+            android:text="ВНИМ" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/chip_error"
@@ -87,7 +87,7 @@
             android:layout_weight="1"
             android:minHeight="48dp"
             android:tag="error"
-            android:text="error" />
+            android:text="ОШИБ" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/chip_critical"
@@ -98,7 +98,7 @@
             android:layout_weight="1"
             android:minHeight="48dp"
             android:tag="critical"
-            android:text="crit" />
+            android:text="КРИТ" />
     </LinearLayout>
 
     <LinearLayout

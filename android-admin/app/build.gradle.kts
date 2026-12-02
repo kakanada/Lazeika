@@ -11,8 +11,8 @@ android {
         applicationId = "ru.lazeyka.panel"
         minSdk = 29
         targetSdk = 33
-        versionCode = 17
-        versionName = "0.17"
+        versionCode = 18
+        versionName = "0.18"
     }
 
     // Подпись — тот же публичный отладочный ключ (CN=Android Debug), что у

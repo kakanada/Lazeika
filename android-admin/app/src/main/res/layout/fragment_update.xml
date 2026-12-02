@@ -81,23 +81,26 @@
                 android:layout_marginTop="12dp"
                 android:orientation="horizontal">
 
+                <!-- Главное действие раздела — как кнопка «Обновить» в клиенте:
+                     янтарная заливка. «Установить» появляется рядом, когда
+                     на узле есть новая версия. -->
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/app_check"
-                    style="@style/Widget.Lazeyka.Button.Secondary"
+                    style="@style/Widget.Lazeyka.Button"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
                     android:tag="tour-appcheck"
-                    android:text="Проверить обновление админки" />
+                    android:text="Обновить" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/app_update"
-                    style="@style/Widget.Lazeyka.Button"
+                    style="@style/Widget.Lazeyka.Button.Secondary"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="8dp"
                     android:layout_weight="1"
-                    android:text="Скачать обновление"
+                    android:text="Установить"
                     android:visibility="gone" />
             </LinearLayout>
 
@@ -125,7 +128,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
             android:lineSpacingMultiplier="1.15"
-            android:text="Обновление админки скачивается с выбранного сервера и сохраняется в папку «Загрузки». Устанавливаете его вы сами — откройте «Загрузки» и нажмите на файл. Файл проверяется по контрольной сумме, поэтому повреждённый не сохранится."
+            android:text="Обновление скачивается с узла и ставится поверх приложения. Настройки и ключи сохраняются. Файл проверяется по контрольной сумме; если системный установщик не открылся, он сохранится в папку «Загрузки»."
             android:textColor="@color/muted"
             android:textSize="12sp" />
 
@@ -210,7 +213,7 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="Проверить программу узла" />
+                    android:text="Проверить обновление" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/update"

@@ -16,27 +16,39 @@ class HelpFragment : BaseFragment(R.layout.fragment_help) {
         val content = view.findViewById<LinearLayout>(R.id.content) ?: return
         val ctx = requireContext()
 
-        val title = Ui.text(ctx, "Лазейка · админ", 22f, R.color.brand).apply {
+        // Шапка как в клиенте: название, версия и автор тремя строками
+        // одного размера — «Лазейка» крупно, остальное обычным текстом.
+        val title = Ui.text(ctx, "Лазейка", 20f, R.color.text).apply {
             typeface = Typeface.DEFAULT_BOLD
             // Цель обучения: заголовок справки.
             tag = "tour-help"
         }
         content.addView(title)
         content.addView(
+            Ui.text(
+                ctx,
+                "Версия ${BuildConfig.VERSION_NAME}",
+                15f,
+                R.color.text,
+            ),
+        )
+        content.addView(Ui.text(ctx, "Автор Mechanic", 15f, R.color.text))
+        content.addView(
             Ui.muted(
                 ctx,
-                "Версия ${BuildConfig.VERSION_NAME} (код ${BuildConfig.VERSION_CODE}) · Автор Mechanic",
-                12.5f,
-            ).apply { setPadding(0, Ui.dp(ctx, 2), 0, Ui.dp(ctx, 6)) },
+                "Приложение управляет вашими серверами. Настройки и ключи хранятся на телефоне " +
+                    "в зашифрованном виде; часы телефона приложение не меняет.",
+                13f,
+            ).apply { setPadding(0, Ui.dp(ctx, 8), 0, Ui.dp(ctx, 6)) },
         )
 
         content.addView(
             card(
                 ctx,
                 "Как этим пользоваться",
-                "Приложение управляет вашими серверами: показывает, что с ними происходит, выдаёт ключи " +
-                    "клиентам, собирает ключи с разных серверов в текст для приложения и обновляет " +
-                    "программу узлов. Всё хранится на телефоне, ключи — в зашифрованном виде.",
+                "Здесь видно, что происходит с серверами, ключи выдаются клиентам, ключи с разных " +
+                    "серверов собираются в текст для приложения, а программа узлов обновляется. " +
+                    "Всё хранится на телефоне, ключи — в зашифрованном виде.",
                 "Начните с раздела «Серверы»: без добавленного сервера остальные разделы будут пустыми.",
             ),
         )
@@ -53,7 +65,7 @@ class HelpFragment : BaseFragment(R.layout.fragment_help) {
         content.addView(
             Ui.muted(
                 ctx,
-                "Лазейка · админ · версия ${BuildConfig.VERSION_NAME} (код ${BuildConfig.VERSION_CODE}). " +
+                "Лазейка · админ · версия ${BuildConfig.VERSION_NAME} (сборка ${BuildConfig.VERSION_CODE}). " +
                     "Оформление повторяет приложение-клиент: тёмная или светлая тема, карточки, " +
                     "один и тот же оранжевый акцент.",
                 12f,
@@ -199,7 +211,7 @@ class HelpFragment : BaseFragment(R.layout.fragment_help) {
         )
         box.addView(
             bullet(
-                ctx, "Обновления",
+                ctx, "Обновление",
                 "две независимые вещи: скачать новую версию самой админки (APK с узла) и " +
                     "обновить программу узла. И то и другое проверяется по контрольной сумме.",
             ),
@@ -271,14 +283,15 @@ class HelpFragment : BaseFragment(R.layout.fragment_help) {
         )
     }
 
-    private fun updateCard(ctx: android.content.Context): View = cardWith(ctx, "Обновления") { box ->
+    private fun updateCard(ctx: android.content.Context): View = cardWith(ctx, "Обновление") { box ->
         box.addView(
             paragraph(
                 ctx,
-                "В разделе «Обновления» две независимые вещи. «Проверить обновление админки» — про " +
+                "В разделе «Обновление» две независимые вещи. «Обновить» в карточке админки — про " +
                     "это приложение: оно сравнивает свою версию с той, что раздаёт узел, скачивает APK, " +
-                    "сверяет контрольную сумму и сохраняет файл в папку «Загрузки». Установку " +
-                    "запускаете вы сами: откройте «Загрузки» и нажмите на файл.",
+                    "сверяет контрольную сумму и сразу передаёт файл системному установщику — останется " +
+                    "подтвердить установку в системном окне. Обновление ставится поверх текущей версии, " +
+                    "настройки и ключи сохраняются.",
                 10,
             ),
         )
@@ -317,6 +330,15 @@ class HelpFragment : BaseFragment(R.layout.fragment_help) {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = Ui.dp(ctx, 12) },
+        )
+        // Подпись под кнопкой — слово в слово как в клиенте.
+        box.addView(
+            Ui.muted(
+                ctx,
+                "Готовые APK клиента и админки лежат в релизах репозитория: их можно скачать " +
+                    "вручную, если обновление через сервер недоступно.",
+                13f,
+            ).apply { setPadding(0, Ui.dp(ctx, 10), 0, 0) },
         )
     }
 
@@ -379,7 +401,7 @@ class HelpFragment : BaseFragment(R.layout.fragment_help) {
             null,
             com.google.android.material.R.attr.materialButtonStyle,
         ).apply {
-            text = "Пройти обучение"
+            text = "Обучение"
             backgroundTintList = android.content.res.ColorStateList.valueOf(Ui.color(ctx, R.color.brand))
             setTextColor(Ui.color(ctx, R.color.on_brand))
             // Основная кнопка клиента — без рамки (у второй кнопки стиля она есть).

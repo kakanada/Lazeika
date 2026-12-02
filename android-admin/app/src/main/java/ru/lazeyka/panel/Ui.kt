@@ -24,10 +24,10 @@ object Ui {
         Toast.makeText(ctx, message, Toast.LENGTH_SHORT).show()
     }
 
-    fun copy(ctx: Context, label: String, text: String) {
+    fun copy(ctx: Context, label: String, text: String, done: String? = null) {
         val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText(label, text))
-        toast(ctx, ctx.getString(R.string.copied))
+        toast(ctx, done ?: ctx.getString(R.string.copied))
     }
 
     fun errorText(e: Throwable): String = when (e) {

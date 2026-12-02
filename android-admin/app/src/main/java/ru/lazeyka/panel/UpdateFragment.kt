@@ -10,22 +10,25 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.view.View
+import androidx.core.content.FileProvider
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import ru.lazeyka.panel.databinding.FragmentUpdateBinding
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * «Обновления»: две независимые вещи в одном разделе — сама админка (APK с
- * узла, прогресс, проверка sha256/размера, сохранение файла в «Загрузки») и
+ * «Обновление»: две независимые вещи в одном разделе — сама админка (APK с
+ * узла, прогресс, проверка sha256/размера, передача системному установщику) и
  * программа узла (узел скачивает обновление и перезапускает службу). Кнопки
- * подписаны явно: «…админки» и «…программу узла», чтобы их нельзя было
+ * подписаны явно: «…админку» и «…программу узла», чтобы их нельзя было
  * перепутать.
  *
- * Админка НЕ устанавливает APK сама: у неё нет ни REQUEST_INSTALL_PACKAGES,
- * ни сессий PackageInstaller. Скачанный файл кладётся в общую папку «Загрузки»,
- * а установку человек запускает штатным установщиком. Так приложение не
- * выглядит как загрузчик APK, и его не блокирует Play Protect.
+ * Админка ставит обновление сама — той же схемой, что клиентское приложение
+ * ru.lazeyka.app: APK качается в cacheDir/update, отдаётся через FileProvider
+ * и открывается ACTION_VIEW на application/vnd.android.package-archive. Для
+ * этого в манифесте есть REQUEST_INSTALL_PACKAGES. Если системный установщик
+ * почему-то не открылся, файл кладётся в «Загрузки» — прежнее поведение
+ * остаётся запасным путём.
  */
 class UpdateFragment : BaseFragment(R.layout.fragment_update) {
 
@@ -42,6 +45,7 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
         b.appCheck.setOnClickListener { checkApp() }
         b.appUpdate.setOnClickListener { askAppUpdate() }
         b.appOpenDownloads.setOnClickListener { openDownloads() }
+        b.appUpdate.text = "Установить"
         b.appCurrent.text = installedText()
     }
 
@@ -127,7 +131,7 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
 
     // ── приложение админки ────────────────────────────────────────────────
 
-    private fun installedText(): String = "Версия ${BuildConfig.VERSION_NAME} (код ${BuildConfig.VERSION_CODE})"
+    private fun installedText(): String = "Версия ${BuildConfig.VERSION_NAME} (сборка ${BuildConfig.VERSION_CODE})"
 
     /** Строка состояния под кнопками: цвет зависит от того, что произошло. */
     private fun setAppMsg(text: String, tone: Int = R.color.muted) {
@@ -185,12 +189,12 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
         val newer = v.versionCode > BuildConfig.VERSION_CODE
         val size = if (v.size > 0) " · ${Fmt.bytes(v.size)}" else ""
         b.appServer.text = if (v.version.isNotBlank()) {
-            "На сервере: ${v.version} (код ${v.versionCode})$size"
+            "На сервере: ${v.version} (сборка ${v.versionCode})$size"
         } else {
-            "На сервере: код ${v.versionCode}$size"
+            "На сервере: сборка ${v.versionCode}$size"
         }
         if (newer) {
-            b.appAvailable.text = "Есть новая версия ${v.version.ifBlank { "код ${v.versionCode}" }}"
+            b.appAvailable.text = "Есть новая версия ${v.version.ifBlank { "сборка ${v.versionCode}" }}"
             b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.warn))
             b.appUpdate.visibility = View.VISIBLE
         } else {
@@ -206,17 +210,17 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
         val v = adminVersion ?: return
         Ui.confirm(
             requireContext(),
-            "Скачать обновление?",
-            "Скачать версию ${v.version.ifBlank { "код ${v.versionCode}" }} с узла? " +
-                "Файл проверится по контрольной сумме и сохранится в «Загрузки». " +
-                "Установить его вы сможете сами — откройте «Загрузки» и нажмите на файл.",
-            "Скачать",
+            "Обновить админку?",
+            "Скачать версию ${v.version.ifBlank { "сборка ${v.versionCode}" }} с узла и установить её? " +
+                "Файл проверится по контрольной сумме, после чего откроется системный установщик — " +
+                "останется подтвердить установку.",
+            "Обновить",
         ) {
-            downloadAndSave(s, v)
+            downloadAndInstall(s, v)
         }
     }
 
-    private fun downloadAndSave(s: Server, v: AdminAppVersion) {
+    private fun downloadAndInstall(s: Server, v: AdminAppVersion) {
         if (downloading) return
         downloading = true
         val ctx = requireContext().applicationContext
@@ -254,31 +258,69 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
                         "Скачалось не всё: ${Fmt.bytes(got.size)} из ${Fmt.bytes(v.size)}. Повторите попытку.",
                     )
                 }
-                val name = savedFileName(v)
-                saveToDownloads(ctx, got.file, name)
-                got.file.delete()
+                // Дальше — установка. startActivity из фонового потока можно,
+                // но флаг NEW_TASK в интенте обязателен (он там есть).
+                val opened = try {
+                    openInstaller(ctx, got.file)
+                    true
+                } catch (_: Throwable) {
+                    false
+                }
+                if (!opened) {
+                    // Запасной путь: кладём файл в «Загрузки», как раньше.
+                    val name = savedFileName(v)
+                    saveToDownloads(ctx, got.file, name)
+                    got.file.delete()
+                    Bg.ui {
+                        if (!isAdded) return@ui
+                        finishDownload()
+                        b.appAvailable.text = "Файл сохранён в «Загрузки»"
+                        b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.ok))
+                        b.appOpenDownloads.visibility = View.VISIBLE
+                        setAppMsg(
+                            "Установщик не открылся. Файл сохранён в «Загрузки»: $name\n" +
+                                "Разрешите установку из этой программы в настройках телефона и откройте файл.",
+                            R.color.warn,
+                        )
+                        Ui.toast(requireContext(), "Файл сохранён в «Загрузки»")
+                    }
+                    return@io
+                }
                 Bg.ui {
                     if (!isAdded) return@ui
                     finishDownload()
-                    b.appAvailable.text = "Файл сохранён в «Загрузки»"
+                    b.appAvailable.text = "Открыт системный установщик"
                     b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.ok))
-                    b.appOpenDownloads.visibility = View.VISIBLE
                     setAppMsg(
-                        "Файл сохранён в «Загрузки»: $name\nОткройте его и установите.",
+                        "Подтвердите установку в системном окне. Если система просит разрешение " +
+                            "«Установка неизвестных приложений», включите его для этой программы и повторите.",
                         R.color.ok,
                     )
-                    Ui.toast(requireContext(), "Файл сохранён в «Загрузки»")
                 }
             } catch (e: Throwable) {
                 Bg.ui {
                     if (!isAdded) return@ui
                     finishDownload()
-                    b.appAvailable.text = "Скачать не удалось"
+                    b.appAvailable.text = "Обновить не удалось"
                     b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.bad))
                     setAppMsg(Ui.errorText(e), R.color.bad)
                 }
             }
         }
+    }
+
+    /**
+     * Отдать скачанный APK системному установщику: FileProvider + ACTION_VIEW
+     * на application/vnd.android.package-archive. Ровно так же это делает
+     * клиентское приложение (Updater.install). Бросит исключение, если
+     * открыть установщик не удалось, — вызывающий сохранит файл в «Загрузки».
+     */
+    private fun openInstaller(ctx: Context, file: File) {
+        val uri: Uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", file)
+        val intent = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, "application/vnd.android.package-archive")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        ctx.startActivity(intent)
     }
 
     private fun showProgress(pct: Int, done: Long) {

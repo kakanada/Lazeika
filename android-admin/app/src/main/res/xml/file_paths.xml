@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Куда админка скачивает APK перед передачей системному установщику. -->
+    <cache-path name="update" path="update/" />
+</paths>

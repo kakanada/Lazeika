@@ -169,7 +169,8 @@ class LogsFragment : BaseFragment(R.layout.fragment_logs) {
 
     private fun copyLog() {
         val text = shown.joinToString("\n") { entryText(it) }.ifBlank { "Записей пока нет." }
-        Ui.copy(requireContext(), "Журнал", text)
+        // Тот же текст подтверждения, что и в клиенте.
+        Ui.copy(requireContext(), "Журнал", text, "Журнал скопирован.")
     }
 }
 
@@ -187,18 +188,19 @@ fun normalizeLevel(level: String?): String {
     }
 }
 
+/** Уровень так, как его подписывает клиент: «ОТЛ», «ИНФ», «ВНИМ», «ОШИБ», «КРИТ». */
 fun levelMarker(level: String?): String = when (normalizeLevel(level)) {
-    "debug" -> "DEBUG"
-    "warning" -> "WARN"
-    "error" -> "ERROR"
-    "critical" -> "CRIT"
-    else -> "INFO"
+    "debug" -> "ОТЛ"
+    "warning" -> "ВНИМ"
+    "error" -> "ОШИБ"
+    "critical" -> "КРИТ"
+    else -> "ИНФ"
 }
 
 /** Время в журнале: местное время телефона с часовым поясом, уровень и текст. */
 fun entryText(e: LogEntry): String {
     val time = if (e.at > 0) Fmt.localClock(e.at) else e.time.ifBlank { "—" }
-    return "$time [${levelMarker(e.level)}] ${e.msg}".trim()
+    return "$time ${levelMarker(e.level)} ${e.msg}".trim()
 }
 
 class LogsAdapter : RecyclerView.Adapter<LogsAdapter.VH>() {
@@ -229,7 +231,7 @@ class LogsAdapter : RecyclerView.Adapter<LogsAdapter.VH>() {
         val level = normalizeLevel(e.level)
         val ctx = holder.b.root.context
         holder.b.time.text = if (e.at > 0) Fmt.localClock(e.at) else e.time.ifBlank { "    " }
-        holder.b.level.text = "[" + levelMarker(level) + "]"
+        holder.b.level.text = levelMarker(level)
         holder.b.level.setTextColor(Ui.color(ctx, levelColor(level)))
         holder.b.msg.text = e.msg
         holder.b.msg.setTextColor(Ui.color(ctx, levelColor(level)))

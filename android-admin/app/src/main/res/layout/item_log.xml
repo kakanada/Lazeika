@@ -14,7 +14,7 @@
         android:textColor="@color/muted"
         android:textSize="12sp" />
 
-    <!-- Маркер уровня: [DEBUG] / [INFO] / [WARN] / [ERROR] / [CRIT],
+    <!-- Маркер уровня как в клиенте: ОТЛ / ИНФ / ВНИМ / ОШИБ / КРИТ,
          цвет задаётся в адаптере по полю level из API. -->
     <TextView
         android:id="@+id/level"

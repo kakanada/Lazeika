@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -38,6 +39,7 @@ import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SwitchCompat
 import androidx.core.view.WindowCompat
 import androidx.drawerlayout.widget.DrawerLayout
 import com.journeyapps.barcodescanner.ScanContract
@@ -65,6 +67,9 @@ class MainActivity : AppCompatActivity() {
     private var drawn = -1
     private val openChains = HashSet<Int>()
 
+    /** Тёмная ли тема прямо сейчас: считается в applyTheme() до отрисовки. */
+    private var darkTheme = true
+
     private val scanCode = registerForActivityResult(ScanContract()) { result ->
         val text = result.contents ?: return@registerForActivityResult
         if (!addServers(text)) askServer(text)
@@ -91,7 +96,7 @@ class MainActivity : AppCompatActivity() {
         // Скрытая диагностика скорости/задержек: adb shell am start ...
         // --ez diag true. В интерфейсе её нет.
         if (intent?.getBooleanExtra("diag", false) == true) Diag.run()
-        if (!Crypto.ready) AppState.error("Проверка шифрования не прошла. Подключение отключено.")
+        if (!Crypto.ready) AppState.error("Проверка шифрования не прошла — подключение недоступно.")
         if (AppState.crashedBefore) AppState.warn("Прошлое подключение оборвалось. Телефон уже в обычной сети.")
         paintSystemBars()
 
@@ -165,6 +170,15 @@ class MainActivity : AppCompatActivity() {
         super.onSaveInstanceState(outState)
     }
 
+    /**
+     * В режиме «Системная» тему мог сменить сам телефон (расписание, шторка).
+     * Если это так — пересобираем экран под новые цвета.
+     */
+    override fun onResume() {
+        super.onResume()
+        if (AppState.theme == "system" && AppState.isDark(this) != darkTheme) recreate()
+    }
+
     override fun onDestroy() {
         ui.removeCallbacks(tick)
         tour?.close()
@@ -173,9 +187,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyTheme() {
-        val light = AppState.theme == "light"
-        setTheme(if (light) R.style.AppThemeLight else R.style.AppTheme)
-        val dark = !light
+        darkTheme = AppState.isDark(this)
+        val dark = darkTheme
+        setTheme(if (dark) R.style.AppTheme else R.style.AppThemeLight)
         BG = Color.parseColor(if (dark) "#12151c" else "#eef1f6")
         CARD = Color.parseColor(if (dark) "#1c2230" else "#ffffff")
         CARD2 = Color.parseColor(if (dark) "#2a3345" else "#e2e8f1")
@@ -193,7 +207,7 @@ class MainActivity : AppCompatActivity() {
     private fun paintSystemBars() {
         window.statusBarColor = BG
         window.navigationBarColor = BG
-        val light = AppState.theme == "light"
+        val light = !darkTheme
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             @Suppress("DEPRECATION")
             window.decorView.systemUiVisibility =
@@ -259,6 +273,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun phaseColor(phase: String) = when {
         phase == "работает" -> OK
+        phase == "выключена" -> MUTED
         phase.contains("ошибка") -> BAD
         else -> AMBER
     }
@@ -266,6 +281,7 @@ class MainActivity : AppCompatActivity() {
     /** Понятное название состояния цепочки вместо внутреннего. */
     private fun phaseText(phase: String) = when (phase) {
         "не подключена" -> "Не подключена"
+        "выключена" -> "Выключена"
         "ожидает инициализации" -> "Готовится"
         "меняет цепочку" -> "Меняет сервер"
         "ошибка подключения" -> "Ошибка подключения"
@@ -326,9 +342,11 @@ class MainActivity : AppCompatActivity() {
             refreshLive()
             return
         }
-        val chains = synchronized(AppState) { AppState.chains.toList() }.filter { it.hops.isNotEmpty() }
+        val chains = AppState.activeChains()
         if (chains.isEmpty()) {
-            checkReport = "Нет ни одной цепочки. Добавьте цепочку и звено."
+            checkReport = if (AppState.chains.any { it.hops.isNotEmpty() })
+                "Все цепочки выключены. Включите хотя бы одну в меню «Цепочки»."
+            else "Цепочек пока нет. Добавьте цепочку и звено в меню «Цепочки»."
             refreshLive()
             return
         }
@@ -386,6 +404,12 @@ class MainActivity : AppCompatActivity() {
             val names = plainCol()
             names.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             names.addView(label(s.title(), 16, INK, true))
+            // Доменное имя узла: по нему строится TLS-соединение, оно же видно
+            // в кабинете на сайте.
+            val domain = s.domains.filter { it.isNotBlank() }.joinToString(", ")
+            if (domain.isNotBlank() && domain != s.title()) {
+                names.addView(label(domain, 13, MUTED, false))
+            }
             val ping = AppState.pingMs[key]
             val line = label(serverLine(ping), 13, MUTED, false)
             line.tag = "ping-$key"
@@ -399,13 +423,27 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(10) }
-            val checkOne = button("Проверить", false)
+            val checkOne = button("Пинг", false)
             checkOne.textSize = 14f
             val del = button("Удалить", false)
             del.textSize = 14f
             addWeighted(actions, checkOne, 0)
             addWeighted(actions, del, 8)
-            checkOne.setOnClickListener { Probe.check(s) }
+            // Результат приходит сразу после ответа, без ожидания общего опроса.
+            checkOne.setOnClickListener {
+                checkOne.isEnabled = false
+                checkOne.text = "Пингую…"
+                pageRoot.findViewWithTag<TextView>("ping-$key")?.text = "Проверяю задержку…"
+                Probe.check(s) {
+                    ui.post {
+                        if (isFinishing || isDestroyed) return@post
+                        checkOne.isEnabled = true
+                        checkOne.text = "Пинг"
+                        // Перерисовываем список: строка покажет мс или ошибку.
+                        AppState.touch()
+                    }
+                }
+            }
             del.setOnClickListener {
                 builder()
                     .setTitle("Удалить сервер?")
@@ -425,8 +463,16 @@ class MainActivity : AppCompatActivity() {
         val checkAll = button("Проверить все серверы", false)
         checkAll.layoutParams = fullLp(top = 4, bottom = 0)
         checkAll.setOnClickListener {
+            checkAll.isEnabled = false
+            checkAll.text = "Проверяю…"
             Probe.checkNow()
             AppState.debug("Проверяю все серверы заново.")
+            ui.postDelayed({
+                if (isFinishing || isDestroyed) return@postDelayed
+                checkAll.isEnabled = true
+                checkAll.text = "Проверить все серверы"
+                AppState.touch()
+            }, 6000)
         }
         pageRoot.addView(checkAll)
         val keys = row()
@@ -446,9 +492,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun serverLine(ping: Int?) = when {
-        ping == null -> "Проверяю"
-        ping < 0 -> "Нет связи"
-        else -> "На связи · $ping мс"
+        ping == null -> "Задержка не проверена"
+        ping < 0 -> "Не отвечает"
+        else -> "Отвечает · $ping мс"
     }
 
     private fun pageChains() {
@@ -480,8 +526,34 @@ class MainActivity : AppCompatActivity() {
             show()
         }
         box.addView(head)
+
+        // Выключенная цепочка остаётся в списке, но в подключении не участвует.
+        val toggle = SwitchCompat(this)
+        toggle.text = "Включена"
+        toggle.setTextColor(INK)
+        toggle.textSize = 14f
+        toggle.isChecked = c.enabled
+        toggle.tag = "chain-on-${c.uid}"
+        toggle.setPadding(0, dp(8), 0, dp(4))
+        toggle.setOnCheckedChangeListener { _, on ->
+            if (c.enabled == on) return@setOnCheckedChangeListener
+            c.enabled = on
+            if (!on) {
+                c.ready = false
+                c.phase = "выключена"
+            }
+            AppState.save(this)
+            AppState.touch()
+            if (!on && AppState.enabled && AppState.activeChains().isEmpty()) {
+                AppState.warn("Все цепочки выключены — их трафик больше не идёт через серверы.")
+            }
+            show()
+        }
+        box.addView(toggle)
+
         val again = button("Подключить заново", false)
         again.textSize = 14f
+        again.isEnabled = c.enabled
         again.layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
@@ -897,30 +969,44 @@ class MainActivity : AppCompatActivity() {
     private fun pageSettings() {
         // --- внешний вид, обход, смена сервера ---
         val main = plainCol()
-        main.addView(section("Тема"))
-        val light = check("Светлая тема", AppState.theme == "light") { on -> switchTheme(on) }
-        main.addView(light)
-        main.addView(muted("Выбор сохраняется и применяется сразу."))
+        main.addView(section("Тема оформления"))
+        val themeBtn = button(AppState.themeTitle(), false)
+        themeBtn.tag = "settings-theme"
+        themeBtn.layoutParams = fullLp()
+        themeBtn.setOnClickListener { showThemeDialog() }
+        main.addView(themeBtn)
+        main.addView(
+            muted("«Системная» — как на телефоне. Выбор сохраняется и применяется сразу.")
+                .apply { setPadding(0, dp(6), 0, 0) },
+        )
 
         main.addView(section("Обход"))
-        val bypass = check("Разрешить обход", AppState.bypass) { }
+        val bypass = check("Переходить к следующему серверу, если этот не отвечает", AppState.bypass) { on ->
+            AppState.bypass = on
+            AppState.save(this)
+        }
         main.addView(bypass)
-                main.addView(muted("Если сервер в звене не отвечает, подключение может пойти через следующий."))
+        main.addView(muted("Работает, когда в звене цепочки добавлено несколько серверов."))
 
-        main.addView(section("Смена сервера"))
+        main.addView(section("Смена сервера в звене"))
         val sec = edit(AppState.reannounce.toString(), "60")
         sec.inputType = InputType.TYPE_CLASS_NUMBER
         sec.layoutParams = fullLp()
         main.addView(sec)
-        main.addView(muted("Как часто переключаться на следующий сервер в звене, если их несколько. От 15 до 600 секунд. Приложение напоминает серверам о себе не реже раза в минуту."))
+        main.addView(
+            muted(
+                "Через сколько секунд переходить к следующему серверу звена, если их несколько. " +
+                    "Допустимо от 15 до 600 секунд."
+            )
+        )
         val save = button("Сохранить", true)
         save.layoutParams = fullLp(top = 16, bottom = 0)
         save.setOnClickListener {
-            AppState.bypass = bypass.isChecked
             AppState.reannounce = sec.text.toString().toIntOrNull()?.coerceIn(15, 600) ?: 60
             sec.setText(AppState.reannounce.toString())
             AppState.save(this)
             AppState.debug("Настройки сохранены.")
+            android.widget.Toast.makeText(this, "Настройки сохранены.", android.widget.Toast.LENGTH_SHORT).show()
         }
         main.addView(save)
         pageRoot.addView(card(main))
@@ -928,8 +1014,8 @@ class MainActivity : AppCompatActivity() {
         // --- обновление приложения ---
         val up = plainCol()
         up.addView(section("Обновление"))
-        up.addView(label("Установлена версия ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})", 15, INK, false))
-        up.addView(muted("Обновление скачивается с сервера обновлений и ставится поверх приложения."))
+        up.addView(label("Версия ${BuildConfig.VERSION_NAME} (сборка ${BuildConfig.VERSION_CODE})", 15, INK, false))
+        up.addView(muted("Обновление скачивается с сервера обновлений и ставится поверх приложения. Настройки и ключи сохраняются."))
         val updateBtn = button("Обновить", true)
         updateBtn.layoutParams = fullLp(top = 12, bottom = 0)
         updateBtn.setOnClickListener { runUpdate(updateBtn) }
@@ -984,10 +1070,24 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun switchTheme(light: Boolean) {
-        val next = if (light) "light" else "dark"
-        if (AppState.theme == next) return
-        AppState.theme = next
+    /** Три режима темы: системная, светлая, тёмная. Как в админке узлов. */
+    private fun showThemeDialog() {
+        val modes = arrayOf("Системная", "Светлая", "Тёмная")
+        val values = arrayOf("system", "light", "dark")
+        val at = values.indexOf(AppState.theme).coerceAtLeast(0)
+        builder()
+            .setTitle("Тема оформления")
+            .setSingleChoiceItems(modes, at) { d, which ->
+                d.dismiss()
+                switchTheme(values[which])
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun switchTheme(mode: String) {
+        if (AppState.theme == mode) return
+        AppState.theme = AppState.themeOf(mode)
         AppState.save(this)
         AppState.touch()
         // Все цвета и фон заданы кодом, поэтому проще пересоздать экран.
@@ -1235,11 +1335,16 @@ class MainActivity : AppCompatActivity() {
             refreshLive()
             return
         }
-        if (AppState.chains.none { it.hops.isNotEmpty() }) {
-            AppState.warn("Сначала добавьте цепочку и звено.")
+        if (AppState.chains.none { it.enabled && it.hops.isNotEmpty() }) {
+            AppState.warn(
+                if (AppState.chains.any { it.hops.isNotEmpty() })
+                    "Все цепочки выключены. Включите хотя бы одну в меню «Цепочки»."
+                else
+                    "Сначала добавьте цепочку и звено в меню «Цепочки»."
+            )
             return
         }
-        for (c in AppState.chains) if (c.hops.isNotEmpty()) {
+        for (c in AppState.chains) if (c.enabled && c.hops.isNotEmpty()) {
             c.ready = false
             c.phase = "ожидает инициализации"
         }
@@ -1252,7 +1357,7 @@ class MainActivity : AppCompatActivity() {
         val clip = getSystemService(ClipboardManager::class.java).primaryClip
         val text = clip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty().trim()
         if (text.isEmpty()) {
-            AppState.warn("Скопируйте ключ сервера на сайте — тогда его можно будет вставить сюда.")
+            AppState.warn("В буфере обмена пусто. Скопируйте ключ сервера на сайте.")
             askServer("")
             return
         }
@@ -1315,7 +1420,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun builder(): AlertDialog.Builder =
-        AlertDialog.Builder(this, if (AppState.theme == "light") R.style.AppDialogLight else R.style.AppDialog)
+        AlertDialog.Builder(this, if (darkTheme) R.style.AppDialog else R.style.AppDialogLight)
 
     private fun builder(title: String): AlertDialog.Builder = builder().setTitle(title)
 
@@ -1550,7 +1655,7 @@ class MainActivity : AppCompatActivity() {
 
             card.orientation = LinearLayout.VERTICAL
             card.setPadding(dp(16), dp(12), dp(16), dp(12))
-            card.background = round(CARD, Color.parseColor(if (AppState.theme == "light") "#c23616" else "#ff5a5a"))
+            card.background = round(CARD, Color.parseColor(if (darkTheme) "#ff5a5a" else "#c23616"))
             card.elevation = dp(8).toFloat()
             card.layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,

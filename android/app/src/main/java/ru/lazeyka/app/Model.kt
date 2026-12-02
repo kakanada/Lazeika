@@ -58,6 +58,8 @@ data class Chain(
     val uid: Int,
     var name: String,
     var fallback: Boolean = false,
+    /** Выключенная цепочка не участвует в подключении, но остаётся в списке. */
+    var enabled: Boolean = true,
     var apps: MutableList<String> = mutableListOf(),
     var domains: MutableList<String> = mutableListOf(),
     var ips: MutableList<String> = mutableListOf(),
@@ -97,8 +99,11 @@ object AppState {
     val chains = mutableListOf<Chain>()
     var reannounce = 60
     var bypass = true
-    /** "dark" или "light". Выбор сохраняется в state.json. */
-    var theme = "dark"
+    /**
+     * Тема оформления: "system" (как на телефоне), "light" или "dark".
+     * Выбор сохраняется в state.json и применяется до отрисовки окна.
+     */
+    var theme = "system"
     /** Пройдено ли обучение при первом запуске. Сохраняется в state.json. */
     var tourDone = false
     var enabled = false
@@ -161,6 +166,7 @@ object AppState {
             }
             cc.put(JSONObject()
                 .put("uid", c.uid).put("name", c.name).put("fallback", c.fallback)
+                .put("enabled", c.enabled)
                 .put("apps", JSONArray(c.apps)).put("domains", JSONArray(c.domains))
                 .put("ips", JSONArray(c.ips)).put("hops", hops))
         }
@@ -197,7 +203,7 @@ object AppState {
             val cc = root.optJSONArray("chains") ?: JSONArray()
             for (i in 0 until cc.length()) {
                 val o = cc.getJSONObject(i)
-                val c = Chain(o.optInt("uid", nextUid++), o.optString("name", "Цепочка"), o.optBoolean("fallback"))
+                val c = Chain(o.optInt("uid", nextUid++), o.optString("name", "Цепочка"), o.optBoolean("fallback"), o.optBoolean("enabled", true))
                 c.apps = arrayOf(o, "apps"); c.domains = arrayOf(o, "domains"); c.ips = arrayOf(o, "ips")
                 val hops = o.optJSONArray("hops") ?: JSONArray()
                 for (h in 0 until hops.length()) {
@@ -219,7 +225,7 @@ object AppState {
             }
             reannounce = root.optInt("reannounce", 60).coerceIn(15, 600)
             bypass = root.optBoolean("bypass", true)
-            theme = if (root.optString("theme", "dark") == "light") "light" else "dark"
+            theme = themeOf(root.optString("theme", "system"))
             tourDone = root.optBoolean("tour_done", false)
             nextUid = root.optInt("next", nextUid)
             gen++
@@ -286,6 +292,34 @@ object AppState {
             }
         }
         return out
+    }
+
+    /** Приводит сохранённое значение темы к одному из трёх режимов. */
+    fun themeOf(raw: String): String = when (raw.trim().lowercase()) {
+        "light" -> "light"
+        "dark" -> "dark"
+        else -> "system"
+    }
+
+    /** Название режима для интерфейса. */
+    fun themeTitle(): String = when (theme) {
+        "light" -> "Светлая"
+        "dark" -> "Тёмная"
+        else -> "Системная"
+    }
+
+    /** Тёмная ли тема прямо сейчас. Для «системной» смотрим настройку телефона. */
+    fun isDark(ctx: Context): Boolean = when (theme) {
+        "light" -> false
+        "dark" -> true
+        else -> (ctx.resources.configuration.uiMode and
+            android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+    }
+
+    /** Цепочки, которые действительно участвуют в подключении. */
+    fun activeChains(): List<Chain> = synchronized(this) {
+        chains.filter { it.enabled && it.hops.isNotEmpty() }
     }
 
     fun token(raw: String): String {

@@ -48,30 +48,30 @@ class Tile : TileService() {
         super.onClick()
         if (AppState.enabled) {
             startService(Intent(this, TunnelService::class.java).setAction(TunnelService.ACTION_STOP))
-            AppState.info("Плитка в шторке: выключаю подключение.")
+            AppState.info("Подключение выключается.")
             paint()
             return
         }
         // Состояние могло не загрузиться, если процесс давно не работал.
         AppState.load(this)
-        val readyChains = synchronized(AppState) { AppState.chains.count { it.hops.isNotEmpty() } }
+        val readyChains = AppState.activeChains().size
         if (AppState.servers.isEmpty() || readyChains == 0) {
-            AppState.warn("Плитка: подключение не настроено. Открываю приложение.")
+            AppState.warn("Подключение не настроено. Открываю приложение.")
             openApp("connect")
             return
         }
         if (VpnService.prepare(this) != null) {
             // Разрешение на VPN ещё не выдано — согласование показывает приложение.
-            AppState.info("Плитка: нужно разрешить подключение. Открываю приложение.")
+            AppState.info("Нужно разрешить подключение. Открываю приложение.")
             openApp("connect")
             return
         }
         try {
             startForegroundService(Intent(this, TunnelService::class.java))
-            AppState.info("Плитка в шторке: включаю подключение.")
+            AppState.info("Подключение включается.")
             paint()
         } catch (e: Exception) {
-            AppState.warn("Плитка не смогла включить подключение. Открываю приложение.")
+            AppState.warn("Не удалось включить подключение. Открываю приложение.")
             openApp("connect")
         }
     }

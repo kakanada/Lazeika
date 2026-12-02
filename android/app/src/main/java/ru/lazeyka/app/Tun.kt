@@ -1,4 +1,4 @@
-﻿package ru.lazeyka.app
+package ru.lazeyka.app
 
 import android.net.VpnService
 import java.io.File
@@ -559,6 +559,7 @@ class TunNat(private val vpn: VpnService, private val input: java.io.FileInputSt
         val chains = synchronized(AppState) { AppState.chains.toList() }
         var fallback: Chain? = null
         for (c in chains) {
+            if (!c.enabled) continue
             if (c.fallback) {
                 if (fallback == null) fallback = c
                 continue

@@ -198,6 +198,12 @@ object Engine {
         pruneRetired()
         val snapshot = synchronized(AppState) { AppState.chains.toList() }
         for (c in snapshot) {
+            if (!c.enabled) {
+                // Выключенная цепочка не объявляется и не держит подключение.
+                c.ready = false
+                c.phase = "выключена"
+                continue
+            }
             try {
                 announce(c)
             } catch (e: Exception) {
@@ -866,8 +872,10 @@ object Engine {
 
     fun linkState(): String {
         if (!AppState.enabled) return "Не подключено"
-        val list = synchronized(AppState) { AppState.chains.toList() }.filter { it.hops.isNotEmpty() }
-        if (list.isEmpty()) return "Нет цепочек"
+        val list = AppState.activeChains()
+        if (list.isEmpty()) {
+            return if (AppState.chains.any { it.hops.isNotEmpty() }) "Все цепочки выключены" else "Нет цепочек"
+        }
         val ready = list.count { it.ready }
         val errors = list.count { it.phase.contains("ошибка") }
         val waiting = list.count { it.phase == "ожидает инициализации" || it.phase == "меняет цепочку" }
@@ -883,8 +891,12 @@ object Engine {
 
     fun linkDetail(): String {
         if (!AppState.enabled) return "Подключение выключено. Телефон работает в обычной сети."
-        val list = synchronized(AppState) { AppState.chains.toList() }.filter { it.hops.isNotEmpty() }
-        if (list.isEmpty()) return "Нет цепочек. Добавьте цепочку и звено в меню."
+        val list = AppState.activeChains()
+        if (list.isEmpty()) {
+            return if (AppState.chains.any { it.hops.isNotEmpty() })
+                "Все цепочки выключены. Включите хотя бы одну в меню «Цепочки»."
+            else "Цепочек пока нет. Добавьте цепочку и звено в меню «Цепочки»."
+        }
         val ready = list.count { it.ready }
         val errors = list.count { it.phase.contains("ошибка") }
         val waiting = list.size - ready - errors
@@ -907,7 +919,7 @@ object Engine {
     /** Путь работающей цепочки для главной страницы: «🇳🇱 VPS 1 → 🇸🇪 VPS 3». */
     fun routeLine(): String {
         if (!AppState.enabled) return ""
-        val list = synchronized(AppState) { AppState.chains.toList() }.filter { it.ready && it.hops.isNotEmpty() }
+        val list = AppState.activeChains().filter { it.ready }
         val c = list.firstOrNull() ?: return ""
         // Показываем фактический путь рабочей цепочки, а не текущий выбор звеньев.
         val livePath = synchronized(lock) { live[c.uid]?.path }.orEmpty()
@@ -953,8 +965,11 @@ object Engine {
         if (!AppState.enabled) {
             return ChainCheck(c.name, "не подключена", exit, -1, "", "", "", "Сначала нажмите «Подключить».")
         }
+        if (!c.enabled) {
+            return ChainCheck(c.name, "выключена", exit, -1, "", "", "", "Цепочка выключена, проверять нечего.")
+        }
         if (!c.ready) {
-            return ChainCheck(c.name, c.phase, exit, -1, "", "", "", "Цепочка не готова, проверять нечего.")
+            return ChainCheck(c.name, c.phase, exit, -1, "", "", "", "Цепочка не готова, проверять пока нечего.")
         }
         val ping = ping8(c, 6000)
         val geo = httpGet(c, "ipwho.is", "/?lang=ru", 8000)

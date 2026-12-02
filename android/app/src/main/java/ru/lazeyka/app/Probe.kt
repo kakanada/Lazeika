@@ -32,14 +32,16 @@ object Probe {
         }
     }
 
-    /** Принудительная проверка одного сервера. */
-    fun check(s: ServerInfo) {
+    /** Принудительная проверка одного сервера: задержка и страна заново. */
+    fun check(s: ServerInfo, done: (Int) -> Unit = {}) {
         thread(name = "probe-one", isDaemon = true) {
             val key = key(s)
             AppState.pingMs.remove(key)
             AppState.country.remove(key)
-            AppState.pingMs[key] = latency(s)
+            val ms = latency(s)
+            AppState.pingMs[key] = ms
             AppState.country[key] = country(s.ip.ifBlank { s.host() })
+            done(ms)
         }
     }
 

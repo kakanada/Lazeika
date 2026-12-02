@@ -281,20 +281,32 @@ bool installCaptureProxy() {
     next.server = "127.0.0.1:1080";
     next.overridePresent = true;
     next.autoconfigPresent = false;  // исходный PAC лежит в снимке и вернётся при отключении
-    QStringList skip = savedOverride.split(';', Qt::SkipEmptyParts);
-    for (const QString& base : {QString("<local>"), QString("localhost"), QString("127.0.0.1")})
-        if (!skip.contains(base)) skip << base;
+    // Список исключений без повторов: раньше адреса серверов дописывались каждый
+    // раз заново, и ProxyOverride разрастался («llight3d.ru» по четыре раза).
+    QStringList skip;
+    const auto addSkip = [&skip](const QString& raw) {
+        QString v = raw.trimmed();
+        // Пустые элементы Windows понимает как «исключений нет» и может
+        // применить прокси ко всему — их не пишем.
+        if (v.isEmpty()) return;
+        for (const QString& had : skip)
+            if (had.compare(v, Qt::CaseInsensitive) == 0) return;
+        skip << v;
+    };
+    for (const QString& part : savedOverride.split(';', Qt::SkipEmptyParts)) addSkip(part);
+    addSkip("<local>");
+    addSkip("localhost");
+    addSkip("127.0.0.1");
     if (S) {
         std::lock_guard<std::mutex> g(S->mu);
         for (const auto& s : S->servers) {
-            for (const QString& d : s.domains) skip << d;
-            if (!s.connect_ip.trimmed().isEmpty()) skip << s.connect_ip.trimmed();
+            for (const QString& d : s.domains) addSkip(d);
+            addSkip(s.connect_ip);
         }
         for (const auto& c : S->chains)
             for (const auto& h : c.hops) {
-                if (!h.domain.isEmpty()) skip << h.domain;
-                for (const auto& ch : h.choices)
-                    if (!ch.domain.isEmpty()) skip << ch.domain;
+                addSkip(h.domain);
+                for (const auto& ch : h.choices) addSkip(ch.domain);
             }
     }
     next.override_ = skip.join(";");

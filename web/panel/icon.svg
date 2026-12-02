@@ -1,7 +1,18 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <rect width="32" height="32" rx="8" fill="#1a140c"/>
-  <circle cx="8" cy="16" r="3" fill="#e0a15a"/>
-  <circle cx="16" cy="9" r="3" fill="#e0a15a"/>
-  <circle cx="24" cy="16" r="3" fill="#f4efe6"/>
-  <path d="M11 14.2 13.4 11.2M18.6 11.2 21 14.2" stroke="#e0a15a" stroke-width="1.7" fill="none" stroke-linecap="round"/>
+  <defs>
+    <linearGradient id="t" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#101D27"/>
+      <stop offset="1" stop-color="#080F17"/>
+    </linearGradient>
+  </defs>
+  <rect width="32" height="32" rx="6.4" fill="url(#t)"/>
+  <rect x="0.64" y="0.64" width="30.72" height="30.72" rx="5.76"
+        fill="none" stroke="#4FC3D9" stroke-opacity="0.13" stroke-width="0.19"/>
+  <circle cx="16" cy="16" r="9.76" fill="none" stroke="#4FC3D9"
+          stroke-width="3.39" stroke-linecap="round"
+          stroke-dasharray="50.76 10.56"
+          transform="rotate(-59.0 16 16)"/>
+  <line x1="16.00" y1="13.07" x2="16.00" y2="2.88"
+        stroke="#AAEEF8" stroke-width="2.94" stroke-linecap="round"/>
+  <circle cx="16.00" cy="2.88" r="2.30" fill="#AAEEF8"/>
 </svg>

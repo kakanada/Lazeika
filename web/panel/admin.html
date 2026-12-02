@@ -5,15 +5,19 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <title>Лазейка — панель управления</title>
   <link rel="stylesheet" href="/panel/leaflet.css"/>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231a140c'/%3E%3Ccircle cx='8' cy='16' r='3' fill='%23e0a15a'/%3E%3Ccircle cx='16' cy='9' r='3' fill='%23e0a15a'/%3E%3Ccircle cx='24' cy='16' r='3' fill='%23f4efe6'/%3E%3Cpath d='M11 14.2 13.4 11.2M18.6 11.2 21 14.2' stroke='%23e0a15a' stroke-width='1.7' fill='none' stroke-linecap='round'/%3E%3C/svg%3E"/>
+  <link rel="icon" type="image/png" sizes="32x32" href="/panel/icon-32.png"/>
+  <link rel="icon" type="image/png" sizes="192x192" href="/panel/icon-192.png"/>
+  <link rel="apple-touch-icon" sizes="180x180" href="/panel/icon-180.png"/>
   <style>
-    :root { --bg:#0e1116; --panel:#171c24; --line:#2c3542; --text:#e7edf4; --muted:#93a0ae; --acc:#d6a15a; --acc-ink:#1a140c; --bad:#e06c6c; --ok:#7dcea0; --warn:#d9b267; --field:#10151c; --nav:#12171e; --on:#243041; --pill:#243041; }
+    /* --btn / --nav-on — фон акцентных кнопок и активного пункта меню.
+       В тёмной и светлой это сплошной цвет, в «Динамичной» — градиент. */
+    :root { --bg:#0e1116; --panel:#171c24; --line:#2c3542; --text:#e7edf4; --muted:#93a0ae; --acc:#d6a15a; --acc-ink:#1a140c; --bad:#e06c6c; --ok:#7dcea0; --warn:#d9b267; --field:#10151c; --nav:#12171e; --on:#243041; --pill:#243041; --btn:var(--acc); --btn-ink:var(--acc-ink); --nav-on:var(--on); --nav-on-ink:var(--text); --focus:rgba(214,161,90,.35); }
     html[data-theme="light"] { --bg:#f3efe6; --panel:#fffdf8; --line:#e4d8c4; --text:#241f18; --muted:#5e574c; --acc:#9a6230; --acc-ink:#fffaf3; --bad:#9d2c2c; --ok:#1d6b3a; --warn:#8a5a12; --field:#ffffff; --nav:#f7f1e6; --on:#f0e2cc; --pill:#f3e6d4; }
     * { box-sizing: border-box; }
     html, body { min-height: 100%; }
     body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 "Segoe UI", sans-serif; }
     button, input, textarea, select { font:inherit; color:inherit; }
-    button { background:var(--acc); color:var(--acc-ink); border:0; border-radius:8px; padding:8px 14px; cursor:pointer; transition:filter .15s ease, transform .05s ease; }
+    button { background:var(--btn); color:var(--btn-ink); border:0; border-radius:8px; padding:8px 14px; cursor:pointer; transition:filter .15s ease, transform .05s ease; }
     button:hover { filter:brightness(1.08); }
     button:active { transform:translateY(1px); }
     button:disabled { opacity:.55; cursor:progress; transform:none; filter:none; }
@@ -21,7 +25,7 @@
     button.ghost:hover { background:var(--on); }
     button.ghost.danger { color:var(--bad); border-color:rgba(224,108,108,.38); }
     input, textarea, select { width:100%; background:var(--field); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
-    input:focus, textarea:focus, select:focus { outline:2px solid rgba(214,161,90,.35); outline-offset:1px; }
+    input:focus, textarea:focus, select:focus { outline:2px solid var(--focus); outline-offset:1px; }
     input[type="checkbox"] { width:auto; padding:0; }
     label { display:block; color:var(--muted); font-size:12px; margin:10px 0 4px; }
     label:has(input[type="checkbox"]) { display:flex; align-items:center; gap:8px; color:var(--text); font-size:14px; margin:8px 0; }
@@ -30,7 +34,7 @@
     nav { border-right:1px solid var(--line); padding:22px 14px; background:var(--nav); position:sticky; top:0; height:100vh; align-self:start; overflow:auto; }
     nav b { display:block; letter-spacing:.08em; font-size:12px; color:var(--acc); margin-bottom:18px; }
     nav button { display:block; width:100%; text-align:left; margin:4px 0; background:transparent; color:var(--text); }
-    nav button.on { background:var(--on); }
+    nav button.on { background:var(--nav-on); color:var(--nav-on-ink); }
     main { padding:28px 32px 48px; max-width:1280px; min-width:0; }
     .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:16px 18px; margin:0 0 16px; }
     .card h3 { font-size:16px; margin:0 0 8px; }
@@ -183,8 +187,73 @@
     html[data-theme="light"] .pill.wait { background:#f8efd8; color:#8a5a12; }
     html[data-theme="light"] .pill.bad { background:#fde8e6; color:#9d2c2c; }
 
+    /* ── переключатель темы: тёмная / светлая / динамичная ── */
+    .theme-switch { display:inline-flex; align-items:center; gap:2px; padding:3px; border:1px solid var(--line); border-radius:99px; background:var(--field); }
+    .theme-switch button { background:transparent; border:0; border-radius:99px; padding:4px 9px; font-size:12px; line-height:1.35; color:var(--muted); white-space:nowrap; transition:color .18s ease, background-color .18s ease; }
+    .theme-switch button:hover { color:var(--text); }
+    .theme-switch button.on { background:var(--btn); color:var(--btn-ink); }
+    .theme-switch.compact { width:100%; max-width:320px; padding:2px; margin:0 0 10px; }
+    .theme-switch.compact button { flex:1 1 0; padding:3px 2px; font-size:11px; }
+    .login-head { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin:0 0 6px; }
+    .login-head h1 { margin:0; }
+
+    /* ── третья тема, «Динамичная»: насыщенные градиенты и плавное движение.
+       Движение медленное (30 с) и только по фону/акценту — без мигания. ── */
+    html[data-theme="vivid"] {
+      --bg:#080b1e; --panel:rgba(23,28,58,.88); --line:rgba(124,152,255,.30);
+      --text:#eef2ff; --muted:#a9b4dd; --acc:#4fe3d0; --acc-ink:#04121a;
+      --acc-grad:linear-gradient(135deg,#43e8d0 0%,#6f8cff 52%,#c56bff 100%);
+      --bad:#ff9292; --ok:#5fe6ab; --warn:#ffd166;
+      --field:rgba(9,13,32,.72); --nav:rgba(11,15,38,.92);
+      --on:rgba(79,227,208,.18); --pill:rgba(111,140,255,.22);
+      --btn:var(--acc-grad); --btn-ink:#04121a;
+      --nav-on:var(--acc-grad); --nav-on-ink:#04121a;
+      --focus:rgba(79,227,208,.45);
+    }
+    html[data-theme="vivid"] body {
+      background:
+        radial-gradient(1100px 680px at 10% -12%, rgba(197,107,255,.26), transparent 62%),
+        radial-gradient(900px 620px at 104% -4%, rgba(67,232,208,.20), transparent 58%),
+        radial-gradient(1000px 760px at 46% 118%, rgba(84,110,255,.26), transparent 62%),
+        var(--bg);
+      background-attachment:fixed;
+    }
+    /* Медленный сдвиг «сияния» поверх фона: анимируется transform, поэтому
+       перерисовки текста и карточек нет — только композитор. */
+    html[data-theme="vivid"] body::before {
+      content:""; position:fixed; inset:-25% -25%; z-index:-1; pointer-events:none;
+      background:linear-gradient(115deg, rgba(67,232,208,.13), rgba(111,140,255,.19) 38%, rgba(197,107,255,.17) 68%, rgba(67,232,208,.13));
+      will-change:transform;
+      animation:aurora 34s ease-in-out infinite alternate;
+    }
+    @keyframes aurora {
+      from { transform:translate3d(-6%, -4%, 0) scale(1.06); }
+      to { transform:translate3d(6%, 4%, 0) scale(1.06); }
+    }
+    @keyframes sheen { from { background-position:0% 50%; } to { background-position:100% 50%; } }
+    html[data-theme="vivid"] .card,
+    html[data-theme="vivid"] .metric,
+    html[data-theme="vivid"] .login { box-shadow:0 14px 38px rgba(3,6,22,.42); }
+    html[data-theme="vivid"] .card { background-image:linear-gradient(180deg, rgba(255,255,255,.05), rgba(255,255,255,0) 46%); }
+    html[data-theme="vivid"] button:not(.ghost):not([data-theme-set]),
+    html[data-theme="vivid"] nav button.on { background-size:200% 200%; animation:sheen 16s ease-in-out infinite alternate; }
+    html[data-theme="vivid"] #loadbar { background:var(--acc-grad); }
+    html[data-theme="vivid"] .toast { box-shadow:0 14px 34px rgba(3,6,22,.5); }
+    html[data-theme="vivid"] .pill.ok { background:rgba(95,230,171,.16); color:#8ff2c6; }
+    html[data-theme="vivid"] .pill.wait { background:rgba(255,209,102,.16); color:#ffd98a; }
+    html[data-theme="vivid"] .pill.bad { background:rgba(255,146,146,.16); color:#ffb8b8; }
+    html[data-theme="vivid"] #log .lv-critical { color:#ffe0e0; background:rgba(255,86,86,.28); }
+    html[data-theme="vivid"] .empty,
+    html[data-theme="vivid"] .map-empty { background:rgba(255,255,255,.02); }
+    html[data-theme="vivid"] canvas#rate { background:rgba(6,9,24,.6); }
+    html[data-theme="vivid"] .leg.down { color:#5fe6ab; }
+
     @media (prefers-reduced-motion: reduce) {
-      * { animation-duration:.001s !important; transition-duration:.001s !important; }
+      * { animation-duration:.001s !important; animation-iteration-count:1 !important; transition-duration:.001s !important; }
+      html[data-theme="vivid"] body::before,
+      html[data-theme="vivid"] button:not(.ghost):not([data-theme-set]),
+      html[data-theme="vivid"] nav button.on,
+      .skeleton-card { animation:none !important; }
     }
     @media (max-width: 1200px) {
       .shell { grid-template-columns:190px minmax(0,1fr); }
@@ -206,13 +275,27 @@
       .filter-cols textarea { min-height:220px; }
     }
   </style>
+  <script>
+    /* Тему ставим до отрисовки, иначе на входе мелькнёт тёмный фон. */
+    try {
+      var savedTheme = localStorage.getItem("mpx-theme");
+      if (savedTheme === "light" || savedTheme === "vivid") document.documentElement.dataset.theme = savedTheme;
+    } catch (e) {}
+  </script>
 </head>
 <body>
   <div id="loadbar" aria-hidden="true"></div>
   <div id="toasts" aria-live="polite"></div>
 
   <div id="login" class="login">
-    <h1>Лазейка</h1>
+    <div class="login-head">
+      <h1>Лазейка</h1>
+      <div class="theme-switch" role="group" aria-label="Тема оформления">
+        <button type="button" data-theme-set="dark" title="Тёмная тема" onclick="applyTheme('dark')">Тёмная</button>
+        <button type="button" data-theme-set="light" title="Светлая тема" onclick="applyTheme('light')">Светлая</button>
+        <button type="button" data-theme-set="vivid" title="Динамичная тема" onclick="applyTheme('vivid')">Динамичная</button>
+      </div>
+    </div>
     <label for="pass">Пароль</label>
     <input id="pass" type="password" autocomplete="current-password"/>
     <p><button id="login-btn" type="button" onclick="doLogin(this)">Войти</button></p>
@@ -222,7 +305,11 @@
   <div id="app" class="shell hidden">
     <nav>
       <b>ЛАЗЕЙКА</b>
-      <button class="ghost" id="theme" type="button" onclick="toggleTheme()">Светлая тема</button>
+      <div class="theme-switch compact" role="group" aria-label="Тема оформления">
+        <button type="button" data-theme-set="dark" title="Тёмная тема" onclick="applyTheme('dark')">Тёмная</button>
+        <button type="button" data-theme-set="light" title="Светлая тема" onclick="applyTheme('light')">Светлая</button>
+        <button type="button" data-theme-set="vivid" title="Динамичная тема" onclick="applyTheme('vivid')">Динамичная</button>
+      </div>
       <button class="on" data-tab="dash" onclick="tab('dash')">Обзор</button>
       <button data-tab="node" onclick="tab('node')">Узел</button>
       <button data-tab="clients" onclick="tab('clients')">Клиенты</button>
@@ -358,6 +445,35 @@
           </div>
           <p class="hint" id="cover-hint">Пусто — показывается встроенная заглушка выбранного вида.</p>
           <p class="hint">Если заполнить адрес и порт, весь посторонний трафик уходит на этот сервис, а заглушка не показывается. Проверить сервис из панели нельзя. Схема: на 443 и 8443 узел сам выбирает https; если сервис на нестандартном TLS-порту, выберите «https» вручную.</p>
+
+          <h3 class="sub">Кому отвечать</h3>
+          <div class="checks single">
+            <label><input type="checkbox" id="cover_listen_all"/> Слушать всех — фильтр ниже не действует</label>
+          </div>
+          <div class="form-cols">
+            <div>
+              <label>Режим фильтра</label>
+              <div class="checks single">
+                <label><input type="radio" name="cover_mode" id="cover_mode_allow" value="allow"/> Только перечисленным</label>
+                <label><input type="radio" name="cover_mode" id="cover_mode_deny" value="deny"/> Всем, кроме перечисленных</label>
+              </div>
+            </div>
+            <div class="wide">
+              <label for="cover_ip_allow">Адреса и сети</label>
+              <textarea id="cover_ip_allow" rows="4" placeholder="203.0.113.7&#10;198.51.100.0/24"></textarea>
+            </div>
+            <div class="wide">
+              <label for="cover_domain_allow">Доменные имена</label>
+              <textarea id="cover_domain_allow" rows="3" placeholder="example.com&#10;*.example.org"></textarea>
+            </div>
+            <div class="wide">
+              <label for="cover_country_allow">Страны</label>
+              <select id="cover_country_allow" multiple size="8"></select>
+            </div>
+          </div>
+          <p class="hint">Не прошедший фильтр клиент не получает ни ответа, ни сертификата: узел молча закрывает соединение, и порт выглядит закрытым. Это касается и обычных подключений к узлу, поэтому свои адреса и свою страну нужно вписать в разрешённые — иначе без связи останутся и панель, и клиенты.</p>
+          <p class="hint" id="cover-filter-hint"></p>
+          <p class="hint">Правила: адреса — по одному в строке, понимаются <b>1.2.3.4</b>, <b>1.2.3.0/24</b> и запись с портом <b>1.2.3.4:443</b>. Домены — сам домен покрывает и поддомены, <b>*.example.com</b> — тоже поддомены. Страны — коды из списка; если страну определить не удалось, проверка по стране на это соединение не действует. Пустой список в проверке не участвует: в режиме «только перечисленным» должны совпасть все заполненные признаки, в режиме «кроме» — ни один.</p>
 
           <h3 class="sub">Профили трафика</h3>
           <div class="checks" id="profile-checks"></div>
@@ -501,6 +617,24 @@ const PROFILES = [
   ["http3_site", "Запасной профиль (этот узел его не использует)"],
 ];
 const COVER_KINDS = new Set(["site", "api", "game", "video", "off"]);
+/* Страны для фильтра заглушки. Код — то, что знает сервер (двухбуквенный
+   ISO), название — только для глаза. Список намеренно короткий: это не
+   справочник, а обычные направления, откуда приходят посетители. */
+const COUNTRIES = [
+  ["RU", "Россия"], ["BY", "Беларусь"], ["KZ", "Казахстан"], ["UA", "Украина"],
+  ["UZ", "Узбекистан"], ["KG", "Киргизия"], ["AM", "Армения"], ["AZ", "Азербайджан"],
+  ["GE", "Грузия"], ["MD", "Молдавия"], ["TR", "Турция"], ["AE", "ОАЭ"],
+  ["RS", "Сербия"], ["DE", "Германия"], ["NL", "Нидерланды"], ["FR", "Франция"],
+  ["GB", "Великобритания"], ["IE", "Ирландия"], ["ES", "Испания"], ["IT", "Италия"],
+  ["PT", "Португалия"], ["CH", "Швейцария"], ["AT", "Австрия"], ["CZ", "Чехия"],
+  ["PL", "Польша"], ["LT", "Литва"], ["LV", "Латвия"], ["EE", "Эстония"],
+  ["FI", "Финляндия"], ["SE", "Швеция"], ["NO", "Норвегия"], ["DK", "Дания"],
+  ["RO", "Румыния"], ["BG", "Болгария"], ["GR", "Греция"], ["HU", "Венгрия"],
+  ["SK", "Словакия"], ["SI", "Словения"], ["HR", "Хорватия"], ["CY", "Кипр"],
+  ["US", "США"], ["CA", "Канада"], ["BR", "Бразилия"], ["JP", "Япония"],
+  ["KR", "Южная Корея"], ["CN", "Китай"], ["HK", "Гонконг"], ["SG", "Сингапур"],
+  ["IN", "Индия"], ["AU", "Австралия"], ["IL", "Израиль"], ["ZA", "ЮАР"],
+];
 const SECTION_IDS = ["dash", "node", "clients", "filter", "log"];
 const FILTER_IDS = ["pass-domains", "pass-ips", "exit-domains", "exit-ips"];
 
@@ -721,19 +855,21 @@ function esc(s) {
   return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 }
 
-/* ── тема ── */
+/* ── тема: тёмная / светлая / динамичная ── */
+
+const THEMES = ["dark", "light", "vivid"];
 
 function applyTheme(theme) {
-  const next = theme === "light" ? "light" : "dark";
+  const next = THEMES.indexOf(theme) >= 0 ? theme : "dark";
   document.documentElement.dataset.theme = next;
-  localStorage.setItem("mpx-theme", next);
-  const b = $("theme");
-  if (b) b.textContent = next === "light" ? "Тёмная тема" : "Светлая тема";
+  try { localStorage.setItem("mpx-theme", next); } catch (e) {}
+  const btns = document.querySelectorAll("[data-theme-set]");
+  for (let i = 0; i < btns.length; i++) {
+    const on = btns[i].dataset.themeSet === next;
+    btns[i].classList.toggle("on", on);
+    btns[i].setAttribute("aria-pressed", on ? "true" : "false");
+  }
   if (lastSeries) drawRates(lastSeries);
-}
-
-function toggleTheme() {
-  applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
 }
 
 /* ── обзор: метрики и спарклайны ── */
@@ -1802,6 +1938,65 @@ function updateCoverHint() {
     : "Пусто — показывается встроенная заглушка выбранного вида: «" + label + "».");
 }
 
+/* Список стран строится один раз: отметки в нём — это и есть настройка. */
+function initCountryList() {
+  const sel = $("cover_country_allow");
+  if (!sel || sel.dataset.ready === "1") return;
+  for (let i = 0; i < COUNTRIES.length; i++) {
+    const opt = document.createElement("option");
+    opt.value = COUNTRIES[i][0];
+    opt.textContent = COUNTRIES[i][1] + " (" + COUNTRIES[i][0] + ")";
+    sel.appendChild(opt);
+  }
+  sel.dataset.ready = "1";
+}
+
+function selectedCountries() {
+  const sel = $("cover_country_allow");
+  if (!sel) return [];
+  const out = [];
+  for (let i = 0; i < sel.options.length; i++) if (sel.options[i].selected) out.push(sel.options[i].value);
+  return out;
+}
+
+function setCountries(csv) {
+  const sel = $("cover_country_allow");
+  if (!sel) return;
+  const on = new Set(String(csv || "").split(/[\s,]+/).map((x) => x.trim().toUpperCase()).filter(Boolean));
+  for (let i = 0; i < sel.options.length; i++) sel.options[i].selected = on.has(sel.options[i].value);
+}
+
+function updateCoverFilterHint() {
+  const el = $("cover-filter-hint");
+  if (!el) return;
+  const all = !!($("cover_listen_all") && $("cover_listen_all").checked);
+  if (all) {
+    setText(el, "Фильтр не действует — заглушку видят все, как раньше.");
+    return;
+  }
+  const mode = document.querySelector('input[name="cover_mode"]:checked');
+  const allow = !mode || mode.value !== "deny";
+  const ips = $("cover_ip_allow") ? $("cover_ip_allow").value.trim() : "";
+  const doms = $("cover_domain_allow") ? $("cover_domain_allow").value.trim() : "";
+  const ctry = selectedCountries();
+  if (!ips && !doms && ctry.length === 0) {
+    setText(el, allow
+      ? "Списки пусты — отвечаем всем, фильтр ничего не меняет."
+      : "Списки пусты — исключений нет, отвечаем всем.");
+    return;
+  }
+  const parts = [];
+  if (allow) {
+    if (ips) parts.push("адрес или страна");
+    if (doms) parts.push("домен из списка");
+    setText(el, "Заглушку получат только те, кто совпал по всем заполненным признакам: " + parts.join(" и ") +
+      ". Остальные увидят молчание, как будто порт закрыт.");
+  } else {
+    setText(el, "Заглушку все получат, кроме тех, кто совпал хотя бы с одним заполненным признаком: " +
+      "такие увидят молчание, как будто порт закрыт.");
+  }
+}
+
 function fillNodeForm(s) {
   if (!s) return;
   if (state.nodeDirty || nodeHasFocus()) return;
@@ -1815,6 +2010,13 @@ function fillNodeForm(s) {
   setVal($("redirect_scheme"), s.redirect_scheme || "");
   if (COVER_KINDS.has(s.cover_kind)) setVal($("cover_kind"), s.cover_kind);
   if (typeof s.cover_name === "string") setVal($("cover_name"), s.cover_name);
+  setChecked($("cover_listen_all"), s.cover_listen_all !== false);
+  const modeEl = s.cover_mode === "deny" ? $("cover_mode_deny") : $("cover_mode_allow");
+  if (modeEl) modeEl.checked = true;
+  if (typeof s.cover_ip_allow === "string") setVal($("cover_ip_allow"), s.cover_ip_allow);
+  if (typeof s.cover_domain_allow === "string") setVal($("cover_domain_allow"), s.cover_domain_allow);
+  setCountries(s.cover_country_allow);
+  updateCoverFilterHint();
   setChecked($("allow_relay"), !!s.allow_relay);
   setChecked($("allow_exit"), !!s.allow_exit);
   const on = new Set(String(s.profiles || "").split(",").map((x) => x.trim()).filter(Boolean));
@@ -1867,6 +2069,7 @@ function paintNodeMeta(s) {
 function initNodeForm() {
   const form = $("node-settings");
   if (!form) return;
+  initCountryList();
   const markDirty = (e) => {
     const t = e.target;
     if (!t) return;
@@ -1885,6 +2088,17 @@ function initNodeForm() {
   if (port) port.addEventListener("input", updateCoverHint);
   const scheme = $("redirect_scheme");
   if (scheme) scheme.addEventListener("change", updateCoverHint);
+  const listenAll = $("cover_listen_all");
+  if (listenAll) listenAll.addEventListener("change", updateCoverFilterHint);
+  const filterForm = ["cover_ip_allow", "cover_domain_allow"];
+  for (let i = 0; i < filterForm.length; i++) {
+    const el = $(filterForm[i]);
+    if (el) el.addEventListener("input", updateCoverFilterHint);
+  }
+  const countrySel = $("cover_country_allow");
+  if (countrySel) countrySel.addEventListener("change", updateCoverFilterHint);
+  const radios = document.querySelectorAll('input[name="cover_mode"]');
+  for (let i = 0; i < radios.length; i++) radios[i].addEventListener("change", updateCoverFilterHint);
 }
 
 async function loadSettings() {
@@ -1925,6 +2139,11 @@ async function saveSettings(btn) {
         redirect_scheme: $("redirect_scheme").value,
         cover_kind: $("cover_kind").value,
         cover_name: $("cover_name").value.trim(),
+        cover_listen_all: !!($("cover_listen_all") && $("cover_listen_all").checked),
+        cover_mode: (document.querySelector('input[name="cover_mode"]:checked') || { value: "allow" }).value,
+        cover_ip_allow: $("cover_ip_allow").value.trim(),
+        cover_domain_allow: $("cover_domain_allow").value.trim(),
+        cover_country_allow: selectedCountries().join(","),
         profiles: selected.join(","),
         allow_relay: $("allow_relay").checked,
         allow_exit: $("allow_exit").checked,

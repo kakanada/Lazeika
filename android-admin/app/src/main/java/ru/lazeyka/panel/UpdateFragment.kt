@@ -42,8 +42,18 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
         b = FragmentUpdateBinding.bind(view)
         b.check.setOnClickListener { refresh() }
         b.update.setOnClickListener { askUpdate() }
-        b.appCheck.setOnClickListener { checkApp() }
+        // Как в клиенте: одна кнопка на карточку. Если на узле есть версия
+        // поновее — она ставит её, иначе просто проверяет обновление.
+        b.appCheck.setOnClickListener {
+            if (!downloading && (adminVersion?.versionCode ?: 0) > BuildConfig.VERSION_CODE) {
+                askAppUpdate()
+            } else {
+                checkApp()
+            }
+        }
         b.appUpdate.setOnClickListener { askAppUpdate() }
+        // Вторая кнопка в карточке не нужна: её работу делает «Обновить».
+        b.appUpdate.visibility = View.GONE
         b.appOpenDownloads.setOnClickListener { openDownloads() }
         b.appUpdate.text = "Установить"
         b.appCurrent.text = installedText()
@@ -196,7 +206,8 @@ class UpdateFragment : BaseFragment(R.layout.fragment_update) {
         if (newer) {
             b.appAvailable.text = "Есть новая версия ${v.version.ifBlank { "сборка ${v.versionCode}" }}"
             b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.warn))
-            b.appUpdate.visibility = View.VISIBLE
+            // Отдельную кнопку не показываем — её роль играет «Обновить».
+            b.appUpdate.visibility = View.GONE
         } else {
             b.appAvailable.text = "Установлена последняя версия"
             b.appAvailable.setTextColor(Ui.color(requireContext(), R.color.ok))

@@ -25,30 +25,32 @@
         android:text="Клиенты — это доступы пользователей на выбранном сервере. Здесь вы создаёте клиента, выдаёте и отзываете его ключи. Сервер меняется кнопкой «Сменить сервер» в меню слева."
         android:textAppearance="@style/TextAppearance.Lazeyka.Muted" />
 
-    <LinearLayout
+    <TextView
+        android:id="@+id/status"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="12dp"
-        android:gravity="center_vertical"
-        android:orientation="horizontal">
+        android:text="@string/loading"
+        android:textAppearance="@style/TextAppearance.Lazeyka.Muted" />
 
-        <TextView
-            android:id="@+id/status"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="@string/loading"
-            android:textAppearance="@style/TextAppearance.Lazeyka.Muted" />
+    <!-- Кнопки — как в клиенте: главное действие янтарное во всю ширину,
+         второе — плашкой ниже. -->
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/create_client"
+        style="@style/Widget.Lazeyka.Button"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:tag="tour-client"
+        android:text="Новый клиент" />
 
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/create_client"
-            style="@style/Widget.Lazeyka.Button"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
-            android:tag="tour-client"
-            android:text="Новый клиент" />
-    </LinearLayout>
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/chain_build"
+        style="@style/Widget.Lazeyka.Button.Secondary"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:text="Собрать цепочку" />
 
     <androidx.recyclerview.widget.RecyclerView
         android:id="@+id/list"

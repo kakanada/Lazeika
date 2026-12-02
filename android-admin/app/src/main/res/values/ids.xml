@@ -8,6 +8,7 @@
     <item name="nav_clients" type="id" />
     <item name="nav_config" type="id" />
     <item name="nav_connections" type="id" />
+    <item name="nav_settings" type="id" />
     <item name="nav_logs" type="id" />
     <item name="nav_filter" type="id" />
     <item name="nav_update" type="id" />

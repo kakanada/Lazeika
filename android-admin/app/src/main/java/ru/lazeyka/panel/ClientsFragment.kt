@@ -35,6 +35,11 @@ class ClientsFragment : BaseFragment(R.layout.fragment_clients) {
         adapter.onQr = { slot -> Ui.showQr(requireContext(), slot.title, slot.key) }
         adapter.onRenameSlot = { slot -> askRenameSlot(slot) }
         b.createClient.setOnClickListener { showCreateDialog() }
+        // Сборка цепочки читает те же ключи, поэтому живёт рядом с ними, а не
+        // отдельным пунктом шторки (у клиента цепочки — раздел приложения).
+        b.chainBuild.setOnClickListener {
+            (activity as? MainActivity)?.openScreenFrom(R.id.nav_clients, R.id.nav_config)
+        }
     }
 
     override fun onResume() {

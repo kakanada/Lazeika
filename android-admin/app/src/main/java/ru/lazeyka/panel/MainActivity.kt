@@ -30,21 +30,26 @@ class MainActivity : AppCompatActivity() {
     /** Раздел админки: пункт меню и экран, который он открывает. */
     private data class Screen(val id: Int, val title: Int)
 
+    /**
+     * Шторка повторяет клиентское приложение: те же шесть разделов, что у
+     * клиента (у него «Подключение», у админки вместо него «Обзор»).
+     * Обновление, справка, веб-панель и фильтр отдельными пунктами больше не
+     * висят — они открываются карточками из «Настроек».
+     */
     private val screens = listOf(
         Screen(R.id.nav_dashboard, R.string.nav_dashboard),
         Screen(R.id.nav_servers, R.string.nav_servers),
         Screen(R.id.nav_clients, R.string.nav_clients),
-        Screen(R.id.nav_config, R.string.nav_config),
         Screen(R.id.nav_connections, R.string.nav_connections),
+        Screen(R.id.nav_settings, R.string.nav_settings),
         Screen(R.id.nav_logs, R.string.nav_logs),
-        Screen(R.id.nav_filter, R.string.nav_filter),
-        Screen(R.id.nav_update, R.string.nav_update),
-        Screen(R.id.nav_webaccess, R.string.nav_webaccess),
-        Screen(R.id.nav_help, R.string.nav_help),
     )
 
     private lateinit var b: ActivityMainBinding
     private var currentScreen = R.id.nav_dashboard
+
+    /** Раздел, из карточки которого открыт подэкран (NULL — обычный раздел). */
+    private var subReturn: Int? = null
 
     /** Кнопки шторки: подсвечиваем ту, чей раздел открыт. */
     private val navButtons = LinkedHashMap<Int, MaterialButton>()
@@ -68,6 +73,13 @@ class MainActivity : AppCompatActivity() {
         }
         applyThemeMode(Store.themeMode())
         super.onCreate(savedInstanceState)
+        // Смена темы пересоздаёт экран. Раньше это выбрасывало на «Обзор»;
+        // теперь возвращаемся в тот же раздел (тема выбирается в «Настройках»).
+        savedInstanceState?.let { st ->
+            currentScreen = st.getInt("screen", R.id.nav_dashboard)
+            val back = st.getInt("sub_return", 0)
+            subReturn = if (back != 0) back else null
+        }
         b = ActivityMainBinding.inflate(layoutInflater)
         // Обучение подсвечивает элементы поверх интерфейса, поэтому весь
         // экран (вместе с боковым меню) кладём в общую рамку.
@@ -88,7 +100,6 @@ class MainActivity : AppCompatActivity() {
         })
         buildNav()
         b.sideSwitchServer.setOnClickListener { pickServer() }
-        b.sideTheme.setOnClickListener { showThemeDialog() }
         handleImport()
         applyIntentExtras(intent)
         paintHeader()
@@ -101,6 +112,12 @@ class MainActivity : AppCompatActivity() {
         if (savedInstanceState == null && (forceTour || !Store.tourDone())) {
             b.root.postDelayed({ startTour() }, 900)
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt("screen", currentScreen)
+        subReturn?.let { outState.putInt("sub_return", it) }
     }
 
     /**
@@ -119,16 +136,8 @@ class MainActivity : AppCompatActivity() {
             navButtons[s.id] = item
             b.navItems.addView(item)
         }
-        val tour = navItem(getString(R.string.nav_tour))
-        tour.layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { topMargin = dp(8) }
-        tour.setOnClickListener {
-            b.drawer.closeDrawer(b.side)
-            b.root.postDelayed({ startTour() }, 350)
-        }
-        b.navItems.addView(tour)
+        // «Обучение» отдельным пунктом больше не висит: у клиента его в шторке
+        // тоже нет, кнопка живёт карточкой в «Настройках».
         paintNav()
     }
 
@@ -159,10 +168,12 @@ class MainActivity : AppCompatActivity() {
         return item
     }
 
-    /** Выбранный пункт залит акцентом, остальные — плашка с рамкой. */
+    /** Выбранный пункт залит акцентом, остальные — плашка с рамкой. Подэкран
+     *  подсвечивает свой раздел-родителя (например, «Настройки»). */
     private fun paintNav() {
+        val shown = subReturn ?: currentScreen
         for ((id, item) in navButtons) {
-            val active = id == currentScreen
+            val active = id == shown
             item.setBackgroundColor(
                 Ui.color(this, if (active) R.color.brand else R.color.surface_var),
             )
@@ -192,6 +203,7 @@ class MainActivity : AppCompatActivity() {
             "dashboard" -> R.id.nav_dashboard
             "clients" -> R.id.nav_clients
             "connections" -> R.id.nav_connections
+            "settings" -> R.id.nav_settings
             "logs" -> R.id.nav_logs
             "update" -> R.id.nav_update
             "config" -> R.id.nav_config
@@ -235,10 +247,16 @@ class MainActivity : AppCompatActivity() {
     fun openScreen(id: Int, force: Boolean = false) {
         if (!force && id == currentScreen) return
         currentScreen = id
+        // Подэкран (обновление, справка, фильтр, веб-панель, цепочка) не имеет
+        // своего пункта в шторке: при входе в него из карточки «Настроек»
+        // запоминаем родителя, чтобы «Назад» и подсветка вели туда, откуда
+        // пришли. В обычный раздел шторки вход сбрасывает эту память.
+        if (screens.any { it.id == id }) subReturn = null
         val fragment: Fragment = when (id) {
             R.id.nav_servers -> ServersFragment()
             R.id.nav_clients -> ClientsFragment()
             R.id.nav_connections -> ConnectionsFragment()
+            R.id.nav_settings -> SettingsFragment()
             R.id.nav_logs -> LogsFragment()
             R.id.nav_update -> UpdateFragment()
             R.id.nav_config -> ConfigFragment()
@@ -251,6 +269,7 @@ class MainActivity : AppCompatActivity() {
             R.id.nav_servers -> getString(R.string.nav_servers)
             R.id.nav_clients -> getString(R.string.nav_clients)
             R.id.nav_connections -> getString(R.string.nav_connections)
+            R.id.nav_settings -> getString(R.string.nav_settings)
             R.id.nav_logs -> getString(R.string.nav_logs)
             R.id.nav_update -> getString(R.string.nav_update)
             R.id.nav_config -> getString(R.string.nav_config)
@@ -266,6 +285,15 @@ class MainActivity : AppCompatActivity() {
             .setReorderingAllowed(true)
             .replace(R.id.content, fragment)
             .commitAllowingStateLoss()
+    }
+
+    /**
+     * Открыть подэкран из карточки: родитель запоминается, чтобы «Назад»
+     * вернул в тот же раздел, а не в начало.
+     */
+    fun openScreenFrom(from: Int, id: Int) {
+        subReturn = from
+        openScreen(id, force = true)
     }
 
     fun paintSubtitle() {
@@ -313,7 +341,8 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun showThemeDialog() {
+    /** Тема живёт в карточке «Настроек»; диалог общий для настроек и обучения. */
+    fun showThemeDialog() {
         val light = Store.themeMode() == 1
         val modes = arrayOf("Тёмная", "Светлая")
         MaterialAlertDialogBuilder(this)
@@ -338,6 +367,12 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (currentScreen != R.id.nav_dashboard) {
+            // Сначала возвращаемся в раздел, из которого открыли подэкран.
+            val back = subReturn
+            if (back != null && back != currentScreen) {
+                openScreen(back)
+                return
+            }
             openScreen(R.id.nav_dashboard)
             return
         }
@@ -371,7 +406,8 @@ class MainActivity : AppCompatActivity() {
         TourStep(
             "Меню",
             "Все разделы админки собраны в меню — его открывает кнопка с тремя полосками слева вверху. " +
-                "Обучение само переключает экраны: просто нажимайте «Далее».",
+                "Разделов шесть, как в приложении-клиенте. Обучение само переключает экраны: просто " +
+                "нажимайте «Далее».",
             R.id.nav_dashboard, null,
         ),
         TourStep(
@@ -383,7 +419,7 @@ class MainActivity : AppCompatActivity() {
         TourStep(
             "Серверы",
             "С этого начинают: «Добавить сервер» — адрес (домен или IP), порт 18443 и ключ администратора. " +
-                "При первом подключении приложение попросит подтвердить сертификат сервера.",
+                "Ключ выдаётся при установке узла.",
             R.id.nav_servers, "tour-add",
         ),
         TourStep(
@@ -394,8 +430,9 @@ class MainActivity : AppCompatActivity() {
         ),
         TourStep(
             "Собрать цепочку",
-            "Здесь ничего не создаётся. Экран только читает ключи со всех ваших серверов: отметьте по одному " +
-                "ключу с разных серверов, скопируйте текст — и вставьте эти ключи в приложение как отдельные серверы.",
+            "Кнопка внизу «Клиентов» — рядом с ключами, из которых и собирается цепочка. Экран только " +
+                "читает ключи со всех ваших серверов: отметьте по одному ключу, скопируйте текст — и " +
+                "вставьте эти ключи в приложение как отдельные серверы.",
             R.id.nav_config, "tour-chain",
         ),
         TourStep(
@@ -405,34 +442,27 @@ class MainActivity : AppCompatActivity() {
             R.id.nav_connections, "tour-map",
         ),
         TourStep(
+            "Настройки",
+            "Всё, что не про управление узлом, лежит здесь карточками: тема оформления, обновление, " +
+                "справка, обучение, веб-панель и фильтр. В клиенте — так же.",
+            R.id.nav_settings, "tour-settings-theme",
+        ),
+        TourStep(
+            "Справка и обучение",
+            "Справка короткая: название, версия, автор и кнопки — как в клиенте. Кнопка «Подробнее» " +
+                "открывает рассказ о каждом разделе, а «Обучение» запускает этот тур заново.",
+            R.id.nav_settings, "tour-help",
+        ),
+        TourStep(
             "Журнал",
             "События выбранного сервера. Уровни важности включаются и выключаются, есть поиск, " +
                 "а весь журнал можно скопировать и показать разработчику.",
             R.id.nav_logs, "tour-logfilter",
         ),
         TourStep(
-            "Обновление",
-            "Свежая версия админки и программа узла. Файл админки скачивается, проверяется по " +
-                "контрольной сумме и сразу передаётся системному установщику — останется подтвердить установку.",
-            R.id.nav_update, "tour-appcheck",
-        ),
-        TourStep(
-            "Веб-панель",
-            "Адреса панели и кабинета, пароль для входа и ключ администратора. Пароль скрыт точками — " +
-                "показывает кнопка «Показать», копирует «Копировать». Панель спрашивает только пароль, " +
-                "логин не нужен.",
-            R.id.nav_webaccess, "tour-web",
-        ),
-        TourStep(
-            "Справка",
-            "Подробный рассказ о каждом разделе простыми словами и кнопка «Пройти обучение» — этот тур " +
-                "можно повторить в любой момент.",
-            R.id.nav_help, "tour-help",
-        ),
-        TourStep(
-            "Тема и сервер",
-            "Внизу меню — активный сервер и две кнопки: «Сменить сервер» и «Тема оформления». " +
-                "Тема бывает тёмная или светлая; выбор сохраняется и применяется сразу.",
+            "Активный сервер",
+            "Внизу меню — активный сервер и кнопка «Сменить сервер». Тема оформления переехала в " +
+                "«Настройки»: там она первой карточкой, как в клиенте.",
             R.id.nav_dashboard, null,
         ),
     )

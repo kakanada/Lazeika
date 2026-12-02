@@ -106,13 +106,5 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:text="@string/switch_server" />
-
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/side_theme"
-            style="@style/Widget.Lazeyka.Button.Secondary"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="@string/theme" />
     </LinearLayout>
 </androidx.drawerlayout.widget.DrawerLayout>

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- «Настройки» — тот же экран, что в клиентском приложении: одна прокрутка
+     с карточками. Темы, обновление, справка, обучение, веб-панель и фильтр
+     живут здесь, а не отдельными пунктами шторки. Карточки собираются кодом
+     (SettingsFragment) из Ui.card, как в остальных разделах. -->
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/bg"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:id="@+id/content"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:paddingStart="16dp"
+        android:paddingTop="12dp"
+        android:paddingEnd="16dp"
+        android:paddingBottom="28dp" />
+</ScrollView>

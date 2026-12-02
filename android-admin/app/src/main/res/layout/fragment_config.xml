@@ -36,27 +36,21 @@
         android:clipToPadding="false"
         android:paddingBottom="12dp" />
 
-    <LinearLayout
+    <!-- Кнопки — как в клиенте: главное действие янтарное во всю ширину,
+         второе лежит ниже плашкой с рамкой. -->
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/copy_chain"
+        style="@style/Widget.Lazeyka.Button"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="4dp"
-        android:orientation="horizontal">
+        android:text="Копировать ключи" />
 
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/copy_chain"
-            style="@style/Widget.Lazeyka.Button"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="Копировать ключи" />
-
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/qr_chain"
-            style="@style/Widget.Lazeyka.Button.Secondary"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="10dp"
-            android:layout_weight="1"
-            android:text="QR-код" />
-    </LinearLayout>
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/qr_chain"
+        style="@style/Widget.Lazeyka.Button.Secondary"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:text="QR-код" />
 </LinearLayout>

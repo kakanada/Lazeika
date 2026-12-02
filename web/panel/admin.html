@@ -66,6 +66,19 @@
     .checks { display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:0 16px; margin:8px 0 0; }
     .checks label { display:flex; gap:8px; align-items:center; color:var(--text); font-size:14px; }
     .checks.single { grid-template-columns:1fr; }
+    /* Сетка стран: галочки вместо мультиселекта, выбранное видно сразу. */
+    .country-box { border:1px solid var(--line); border-radius:10px; background:var(--field); padding:10px; margin:6px 0 0; }
+    .country-tools { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:0 0 8px; }
+    .country-tools input[type="search"] { flex:1 1 170px; min-width:130px; padding:6px 9px; }
+    .country-tools button { padding:5px 10px; font-size:13px; }
+    .country-count { font-size:13px; color:var(--muted); white-space:nowrap; font-variant-numeric:tabular-nums; }
+    .country-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(158px, 1fr)); gap:4px; max-height:232px; overflow:auto; }
+    .country-grid label { display:flex; gap:7px; align-items:center; margin:0; padding:5px 8px; border:1px solid transparent; border-radius:7px; font-size:13px; color:var(--text); cursor:pointer; }
+    .country-grid label:hover { background:var(--on); }
+    .country-grid label:has(input:checked) { background:var(--on); border-color:var(--acc); }
+    .country-grid label .cc { margin-left:auto; font-size:11px; color:var(--muted); letter-spacing:.04em; }
+    .country-grid label:has(input:checked) .cc { color:var(--acc); }
+    .country-grid label.hide { display:none; }
     .hint { color:var(--muted); font-size:13px; line-height:1.5; margin:8px 0 0; }
     #cover-hint { min-height:3em; }
     h1 { font-size:22px; margin:0; }
@@ -460,20 +473,31 @@
             </div>
             <div class="wide">
               <label for="cover_ip_allow">Адреса и сети</label>
-              <textarea id="cover_ip_allow" rows="4" placeholder="203.0.113.7&#10;198.51.100.0/24"></textarea>
+              <textarea id="cover_ip_allow" rows="4" placeholder="203.0.113.7&#10;198.51.100.0/24&#10;89.248.160.42:443"></textarea>
+              <p class="hint">По одному в строке или через запятую. Понимаются: <b>1.2.3.4</b> — один адрес, <b>1.2.3.0/24</b> — сеть, <b>1.2.3.4:443</b> — адрес с портом (порт у правила не учитывается), <b>any</b> — любой адрес. Свою машину удобно вписать по внешнему адресу.</p>
             </div>
             <div class="wide">
               <label for="cover_domain_allow">Доменные имена</label>
               <textarea id="cover_domain_allow" rows="3" placeholder="example.com&#10;*.example.org"></textarea>
+              <p class="hint">Это имя из TLS-рукопожатия (SNI): без <b>https://</b>, без пути и без порта. <b>example.com</b> покрывает и поддомены (<b>a.example.com</b>), <b>*.example.org</b> — то же самое. Пустой список в проверке не участвует.</p>
             </div>
             <div class="wide">
-              <label for="cover_country_allow">Страны</label>
-              <select id="cover_country_allow" multiple size="8"></select>
+              <label>Страны — галочками</label>
+              <div class="country-box">
+                <div class="country-tools">
+                  <input id="country-search" type="search" placeholder="Поиск: название или код" autocomplete="off" spellcheck="false"/>
+                  <span class="country-count" id="country-count">выбрано 0</span>
+                  <button type="button" class="ghost" id="country-all">Выбрать все</button>
+                  <button type="button" class="ghost" id="country-none">Снять все</button>
+                </div>
+                <div class="country-grid" id="cover_country_allow"></div>
+              </div>
+              <p class="hint">Отмеченная галочка — страна, с которой приходит клиент. Страну узел определяет по внешнему адресу уже у себя. Кнопки «Выбрать все» и «Снять все» действуют на показанные страны: при пустом поиске это весь список.</p>
             </div>
           </div>
           <p class="hint">Не прошедший фильтр клиент не получает ни ответа, ни сертификата: узел молча закрывает соединение, и порт выглядит закрытым. Это касается и обычных подключений к узлу, поэтому свои адреса и свою страну нужно вписать в разрешённые — иначе без связи останутся и панель, и клиенты.</p>
           <p class="hint" id="cover-filter-hint"></p>
-          <p class="hint">Правила: адреса — по одному в строке, понимаются <b>1.2.3.4</b>, <b>1.2.3.0/24</b> и запись с портом <b>1.2.3.4:443</b>. Домены — сам домен покрывает и поддомены, <b>*.example.com</b> — тоже поддомены. Страны — коды из списка; если страну определить не удалось, проверка по стране на это соединение не действует. Пустой список в проверке не участвует: в режиме «только перечисленным» должны совпасть все заполненные признаки, в режиме «кроме» — ни один.</p>
+          <p class="hint">Правила: адреса — по одному в строке, понимаются <b>1.2.3.4</b>, <b>1.2.3.0/24</b> и запись с портом <b>1.2.3.4:443</b>. Домены — сам домен покрывает и поддомены, <b>*.example.com</b> — тоже поддомены. Страны — отмеченные галочки (на сервер уходят кодами через запятую). Адрес и страна проверяются как один признак: достаточно совпасть любому из них. Домен — отдельный признак. Пустой список в проверке не участвует: в режиме «только перечисленным» должны совпасть все заполненные признаки, в режиме «кроме» — ни один. Если страну клиента определить не удалось, страна считается несовпавшей — в режиме «только перечисленным» такое соединение не пройдёт.</p>
 
           <h3 class="sub">Профили трафика</h3>
           <div class="checks" id="profile-checks"></div>
@@ -697,6 +721,14 @@ function handleUnauthorized() {
 
 function setText(el, text) {
   if (el && el.textContent !== text) el.textContent = text;
+}
+
+/* Русское склонение по числу: 1 страна, 2 страны, 5 стран. */
+function plural(n, one, few, many) {
+  const m10 = n % 10, m100 = n % 100;
+  if (m10 === 1 && m100 !== 11) return one;
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return few;
+  return many;
 }
 
 function setVal(el, value) {
@@ -1938,32 +1970,105 @@ function updateCoverHint() {
     : "Пусто — показывается встроенная заглушка выбранного вида: «" + label + "».");
 }
 
-/* Список стран строится один раз: отметки в нём — это и есть настройка. */
+/* Страны — сетка галочек: по каждой стране отдельный checkbox с названием и
+   кодом. Отметки в ней и есть настройка: selectedCountries() собирает их в
+   строку кодов через запятую, setCountries() восстанавливает по ней. */
+function countryLabel(code, name) {
+  const lab = document.createElement("label");
+  const cb = document.createElement("input");
+  cb.type = "checkbox";
+  cb.value = code;
+  cb.addEventListener("change", updateCoverFilterHint);
+  const nm = document.createElement("span");
+  nm.textContent = name;
+  const cc = document.createElement("span");
+  cc.className = "cc";
+  cc.textContent = code;
+  lab.appendChild(cb);
+  lab.appendChild(nm);
+  lab.appendChild(cc);
+  lab.dataset.code = code;
+  lab.dataset.search = (name + " " + code).toLowerCase();
+  return lab;
+}
+
+function countryBoxes() {
+  const grid = $("cover_country_allow");
+  return grid ? grid.querySelectorAll('input[type="checkbox"]') : [];
+}
+
+function hasCountry(code) {
+  const boxes = countryBoxes();
+  for (let i = 0; i < boxes.length; i++) if (boxes[i].value === code) return true;
+  return false;
+}
+
+/* Список стран строится один раз: дальше меняются только отметки. */
 function initCountryList() {
-  const sel = $("cover_country_allow");
-  if (!sel || sel.dataset.ready === "1") return;
+  const grid = $("cover_country_allow");
+  if (!grid || grid.dataset.ready === "1") return;
   for (let i = 0; i < COUNTRIES.length; i++) {
-    const opt = document.createElement("option");
-    opt.value = COUNTRIES[i][0];
-    opt.textContent = COUNTRIES[i][1] + " (" + COUNTRIES[i][0] + ")";
-    sel.appendChild(opt);
+    grid.appendChild(countryLabel(COUNTRIES[i][0], COUNTRIES[i][1]));
   }
-  sel.dataset.ready = "1";
+  grid.dataset.ready = "1";
+  updateCountryCount();
 }
 
 function selectedCountries() {
-  const sel = $("cover_country_allow");
-  if (!sel) return [];
+  const boxes = countryBoxes();
   const out = [];
-  for (let i = 0; i < sel.options.length; i++) if (sel.options[i].selected) out.push(sel.options[i].value);
+  for (let i = 0; i < boxes.length; i++) if (boxes[i].checked) out.push(boxes[i].value);
   return out;
 }
 
 function setCountries(csv) {
-  const sel = $("cover_country_allow");
-  if (!sel) return;
-  const on = new Set(String(csv || "").split(/[\s,]+/).map((x) => x.trim().toUpperCase()).filter(Boolean));
-  for (let i = 0; i < sel.options.length; i++) sel.options[i].selected = on.has(sel.options[i].value);
+  const grid = $("cover_country_allow");
+  if (!grid) return;
+  const codes = String(csv || "").split(/[\s,;]+/).map((x) => x.trim().toUpperCase()).filter(Boolean);
+  // Код, которого нет в коротком списке, всё равно показываем галочкой:
+  // иначе сохранённая страна пропала бы из виду и снялась бы при сохранении.
+  for (let i = 0; i < codes.length; i++) {
+    if (!hasCountry(codes[i])) grid.appendChild(countryLabel(codes[i], codes[i]));
+  }
+  const on = new Set(codes);
+  const boxes = countryBoxes();
+  for (let i = 0; i < boxes.length; i++) boxes[i].checked = on.has(boxes[i].value);
+  updateCountryCount();
+}
+
+function updateCountryCount() {
+  const el = $("country-count");
+  if (!el) return;
+  const total = countryBoxes().length;
+  setText(el, "выбрано " + selectedCountries().length + " из " + total);
+}
+
+function filterCountryList() {
+  const grid = $("cover_country_allow");
+  if (!grid) return;
+  const q = (($("country-search") && $("country-search").value) || "").trim().toLowerCase();
+  const labels = grid.querySelectorAll("label");
+  for (let i = 0; i < labels.length; i++) {
+    const hit = !q || (labels[i].dataset.search || "").indexOf(q) !== -1;
+    labels[i].classList.toggle("hide", !hit);
+  }
+}
+
+/* «Выбрать все» и «Снять все» — только по показанным странам: при пустом
+   поиске это весь список, при введённом запросе — найденные. */
+function checkVisibleCountries(on) {
+  const grid = $("cover_country_allow");
+  if (!grid) return;
+  const labels = grid.querySelectorAll("label");
+  for (let i = 0; i < labels.length; i++) {
+    if (labels[i].classList.contains("hide")) continue;
+    const cb = labels[i].querySelector('input[type="checkbox"]');
+    if (cb) cb.checked = on;
+  }
+  state.nodeDirty = true;
+  setText($("saved"), "Есть несохранённые изменения");
+  updateCountryCount();
+  updateCoverFilterHint();
 }
 
 function updateCoverFilterHint() {
@@ -1987,7 +2092,10 @@ function updateCoverFilterHint() {
   }
   const parts = [];
   if (allow) {
-    if (ips) parts.push("адрес или страна");
+    const addr = [];
+    if (ips) addr.push("адрес из списка");
+    if (ctry.length) addr.push(ctry.length + " " + plural(ctry.length, "отмеченная страна", "отмеченные страны", "отмеченных стран"));
+    if (addr.length) parts.push(addr.join(" или "));
     if (doms) parts.push("домен из списка");
     setText(el, "Заглушку получат только те, кто совпал по всем заполненным признакам: " + parts.join(" и ") +
       ". Остальные увидят молчание, как будто порт закрыт.");
@@ -2095,8 +2203,14 @@ function initNodeForm() {
     const el = $(filterForm[i]);
     if (el) el.addEventListener("input", updateCoverFilterHint);
   }
-  const countrySel = $("cover_country_allow");
-  if (countrySel) countrySel.addEventListener("change", updateCoverFilterHint);
+  const countryGrid = $("cover_country_allow");
+  if (countryGrid) countryGrid.addEventListener("change", updateCountryCount);
+  const countrySearch = $("country-search");
+  if (countrySearch) countrySearch.addEventListener("input", filterCountryList);
+  const countryAll = $("country-all");
+  if (countryAll) countryAll.addEventListener("click", () => checkVisibleCountries(true));
+  const countryNone = $("country-none");
+  if (countryNone) countryNone.addEventListener("click", () => checkVisibleCountries(false));
   const radios = document.querySelectorAll('input[name="cover_mode"]');
   for (let i = 0; i < radios.length; i++) radios[i].addEventListener("change", updateCoverFilterHint);
 }

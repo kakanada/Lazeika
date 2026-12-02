@@ -28,7 +28,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
             android:lineSpacingMultiplier="1.15"
-            android:text="Вход в веб-панель узла с компьютера. Здесь только адреса, логин и пароль или ключ; сам пароль меняется в панели."
+            android:text="Вход в веб-панель узла с компьютера. Нужен только пароль — логин панель не спрашивает. Пароль меняется в самой панели."
             android:textAppearance="@style/TextAppearance.Lazeyka.Muted" />
 
         <LinearLayout
@@ -131,28 +131,11 @@
                 android:textSize="12.5sp" />
 
             <TextView
+                android:id="@+id/secret_label"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
-                android:text="Логин"
-                android:textColor="@color/muted"
-                android:textSize="12sp" />
-
-            <TextView
-                android:id="@+id/web_login"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:fontFamily="monospace"
-                android:text="—"
-                android:textColor="@color/text"
-                android:textIsSelectable="true"
-                android:textSize="12.5sp" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:text="Пароль или ключ"
+                android:text="Пароль"
                 android:textColor="@color/muted"
                 android:textSize="12sp" />
 
@@ -163,7 +146,7 @@
                 android:fontFamily="monospace"
                 android:text="—"
                 android:textColor="@color/text"
-                android:textIsSelectable="true"
+                android:textIsSelectable="false"
                 android:textSize="12.5sp" />
 
             <com.google.android.material.button.MaterialButton

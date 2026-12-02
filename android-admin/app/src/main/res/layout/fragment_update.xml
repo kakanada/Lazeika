@@ -97,9 +97,18 @@
                     android:layout_height="wrap_content"
                     android:layout_marginStart="8dp"
                     android:layout_weight="1"
-                    android:text="Обновить админку"
+                    android:text="Скачать обновление"
                     android:visibility="gone" />
             </LinearLayout>
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/app_open_downloads"
+                style="@style/Widget.Lazeyka.Button.Secondary"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="Открыть «Загрузки»"
+                android:visibility="gone" />
 
             <TextView
                 android:id="@+id/app_msg"
@@ -116,7 +125,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
             android:lineSpacingMultiplier="1.15"
-            android:text="Обновление админки скачивается с выбранного сервера и ставится поверх приложения — установку вы подтверждаете сами. Файл проверяется по размеру и контрольной сумме, поэтому повреждённый не установится."
+            android:text="Обновление админки скачивается с выбранного сервера и сохраняется в папку «Загрузки». Устанавливаете его вы сами — откройте «Загрузки» и нажмите на файл. Файл проверяется по контрольной сумме, поэтому повреждённый не сохранится."
             android:textColor="@color/muted"
             android:textSize="12sp" />
 

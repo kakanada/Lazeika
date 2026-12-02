@@ -31,7 +31,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
             android:lineSpacingMultiplier="1.15"
-            android:text="Проходящие адреса сервер не передаёт дальше по цепочке. Исходящие — не открывает сам."
+            android:text="Проходящие — трафик, который узел передаёт дальше по цепочке: адреса из этих списков он не пропускает. Исходящие — соединения, которые узел открывает сам: адреса из этих списков он не открывает."
             android:textAppearance="@style/TextAppearance.Lazeyka.Muted" />
 
         <TextView

@@ -1900,7 +1900,16 @@ bool openTcp(const std::string& host, uint16_t port, lazeyka_tun::TcpFlow*& out)
     // Без живого общего соединения не открываем поток и не ждём пул:
     // раньше каждый SYN мог вставать на секунды, а стек (и TUN-поток)
     // всё это время стоял.
-    if (!ref.ok || !ref.pool || !usable()) { noteFail(); return false; }
+    // Проверяем именно выбранное соединение (ref), а не прежнее ref_:
+    // после выборочной маршрутизации это разные цепочки, и снимок refs_
+    // живёт до секунды. Мёртвый пул выбранной цепочки проходил проверку по
+    // чужому ref_ и поток уходил в никуда: kControl отправлен, ответов нет,
+    // приложение молча ждёт до своего таймаута (curl получал 000).
+    if (!ref.ok || !ref.pool || ref.pool->aliveCount() == 0 ||
+        ref.session.size() != 32) {
+        noteFail();
+        return false;
+    }
     auto mux = ref.pool->pick();
     if (!mux) { noteFail(); return false; }
     auto* f = new (std::nothrow) TunTcpFlow();
@@ -2072,8 +2081,11 @@ bool openUdp(const std::string& host, uint16_t port, lazeyka_tun::UdpFlow*& out)
     }
     // Старый узел не умеет UDP-релей: датаграммы не открываем, приложение
     // получит поведение «UDP не проходит» (DNS при этом идёт TCP-путём).
-    // Как и для TCP, без живого пула отвечаем сразу, не ожидая.
-    if (!ref.ok || !ref.pool || !ref.udp_ok || !usable()) {
+    // Как и для TCP, без живого пула отвечаем сразу, не ожидая. Живость
+    // проверяем у выбранного соединения (ref), а не у прежнего ref_ — см.
+    // openTcpTo.
+    if (!ref.ok || !ref.pool || ref.pool->aliveCount() == 0 ||
+        !ref.udp_ok || ref.session.size() != 32) {
         noteFail();
         return false;
     }

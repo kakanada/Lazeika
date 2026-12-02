@@ -86,6 +86,15 @@ enum FrameType : uint8_t {
     // Порт TCP-канала пакетов (служба -> клиент перед STATUS на START),
     // payload — u16 little-endian.
     kFramePort = 10,
+    // Выборочная маршрутизация: клиент просит пустить адрес мимо туннеля.
+    // payload — 1 байт действия (1 — добавить /32 через физический шлюз,
+    // 0 — снять) и 4 байта IPv4 в сетевом порядке. Служба отвечает
+    // kFrameBypassAck тем же адресом.
+    kFrameBypass = 11,
+    // Ответ на kFrameBypass: 1 байт кода (0 — сделано, 1 — не вышло) и 4 байта
+    // IPv4. Клиент ждёт его синхронно: пока /32 нет, обычный сокет попал бы
+    // обратно в TUN.
+    kFrameBypassAck = 12,
 };
 
 constexpr size_t kFrameHeaderSize = 5;
@@ -165,6 +174,15 @@ public:
     // "соединение со службой разорвано".
     bool send_packet(const void* data, size_t len);
     bool receive_packet(std::vector<uint8_t>* out, int timeout_ms);
+
+    // Пустить адрес мимо туннеля: добавить (on=true) или снять /32 через
+    // физический шлюз. Нужно выборочной маршрутизации: поток, не прошедший
+    // правила, клиент ведёт обычным сокетом, и его пакеты должны уходить мимо
+    // TUN. Вызов синхронный (ждёт BypassAck) и только во время сеанса: без
+    // маршрута сокет попал бы в TUN и зациклился. Длительность — единицы
+    // миллисекунд, бюджет по умолчанию 2 с.
+    bool bypass_ipv4(uint32_t ip_be, bool on, std::wstring* error = nullptr,
+                     int timeout_ms = 2000);
 
     const std::wstring& last_error() const;
 

@@ -31,6 +31,8 @@
 #ifdef _WIN32
 extern std::atomic<uint64_t> trafficUp;
 extern std::atomic<uint64_t> trafficDown;
+// Прямые потоки выборочной маршрутизации используют обычные UDP-сокеты.
+#include <QUdpSocket>
 
 
 // Настройки DNS-резолва через цепочку. Сервер выбран один и тот же для UDP и
@@ -688,6 +690,61 @@ bool tunChainReady(const ChainCfg& c) {
 return c.enabled && c.ready && c.proto == 2 && c.session.size() == 32 && !c.hops.empty();
 }
 
+// Что туннель заберёт, а что пустит напрямую (см. logmTunRouteMode ниже).
+void logmTunRouteMode();
+
+// Готовое соединение (пул) для конкретной цепочки. Отдельная функция, потому
+// что в TUN-режиме цепочка теперь выбирается правилом маршрута (см.
+// tunChooseRoute), а не одна на весь туннель.
+bool tunRefFromChain(const ChainCfg& pick, const std::vector<ServerInfo>& servers,
+                     bool insecure, TunChainRef* out) {
+    if (!out || !tunChainReady(pick)) return false;
+    const ChainCfg::Hop& hop = pick.hops[0];
+    const ServerInfo* srv = nullptr;
+    for (const auto& s : servers)
+        if (s.id == hop.server_id && (hop.slot.isEmpty() || s.slot == hop.slot)) { srv = &s; break; }
+    if (!srv) return false;
+    QString domain = hop.domain;
+    if (domain.isEmpty() && !srv->domains.isEmpty()) domain = srv->domains.first();
+    if (domain.isEmpty()) return false;
+    std::shared_ptr<MuxGroup> pool = muxGet(pick.uid, muxKeyFor(pick.live, *srv, domain));
+    if (!pool || pool->aliveCount() == 0) return false;
+    *out = TunChainRef{};
+    out->ok = true;
+    out->uid = pick.uid;
+    out->chain = pick.live;
+    out->session = pick.session;
+    out->pool = pool;
+    out->wire = wireProfileFor(pick.profile);
+    out->udp_ok = pick.udp_ok;
+    out->srv = *srv;
+    out->domain = domain;
+    out->insecure = insecure;
+    return true;
+}
+
+// Снимок «uid → соединение» для всех готовых цепочек: по нему колбэки стека
+// берут ту, которую выбрало правило маршрута.
+std::vector<std::pair<int, TunChainRef>> tunChainRefsSnapshot() {
+    std::vector<std::pair<int, TunChainRef>> out;
+    std::vector<ChainCfg> chains;
+    std::vector<ServerInfo> servers;
+    bool insecure = true;
+    {
+        std::lock_guard<std::mutex> g(S->mu);
+        chains = S->chains;
+        servers = S->servers;
+        insecure = S->insecure;
+    }
+    for (const auto& c : chains) {
+        if (!c.enabled) continue;
+        TunChainRef ref;
+        if (tunRefFromChain(c, servers, insecure, &ref))
+            out.push_back({c.uid, ref});
+    }
+    return out;
+}
+
 bool tunPickChain(TunChainRef* out) {
 if (!out) return false;
 *out = TunChainRef{};
@@ -711,29 +768,8 @@ for (const auto& c : chains)
     if (c.fallback && tunChainReady(c)) order.push_back(&c);
 for (const auto& c : chains)
     if (!c.fallback && tunChainReady(c)) order.push_back(&c);
-for (const ChainCfg* pick : order) {
-    const ChainCfg::Hop& hop = pick->hops[0];
-    const ServerInfo* srv = nullptr;
-    for (const auto& s : servers)
-        if (s.id == hop.server_id && (hop.slot.isEmpty() || s.slot == hop.slot)) { srv = &s; break; }
-    if (!srv) continue;
-    QString domain = hop.domain;
-    if (domain.isEmpty() && !srv->domains.isEmpty()) domain = srv->domains.first();
-    if (domain.isEmpty()) continue;
-    std::shared_ptr<MuxGroup> pool = muxGet(pick->uid, muxKeyFor(pick->live, *srv, domain));
-    if (!pool || pool->aliveCount() == 0) continue;
-    out->ok = true;
-    out->uid = pick->uid;
-    out->chain = pick->live;
-    out->session = pick->session;
-    out->pool = pool;
-    out->wire = wireProfileFor(pick->profile);
-    out->udp_ok = pick->udp_ok;
-    out->srv = *srv;
-    out->domain = domain;
-    out->insecure = insecure;
-    return true;
-}
+for (const ChainCfg* pick : order)
+    if (tunRefFromChain(*pick, servers, insecure, out)) return true;
 return false;
 }
 
@@ -1024,6 +1060,418 @@ if (skipped > 0) {
 }
 return true;
 }
+
+// ===========================================================================
+//  Выборочная маршрутизация в TUN: что через маршрут, что напрямую
+// ===========================================================================
+//
+// В обычном режиме правила маршрута видит локальный прокси: он знает имя
+// сайта из CONNECT/Host и процесс по таблице соединений. В TUN стек
+// терминирует пакеты и отдаёт нам только адрес назначения. Поэтому:
+//   * имя сайта берём из DNS-ответов, которые стек и так получает через
+//     цепочку (см. TunCallbacks::resolveDns) — карта «адрес → имя» ниже;
+//   * процесс определить нельзя, правила по программам в TUN не работают
+//     (это ограничение, о нём честно сказано в журнале при включении);
+//   * решение принимается теми же правилами, что и в обычном режиме
+//     (ruleMatches из client_flows.cpp): имя сайта и сам адрес.
+// Поток, не прошедший правила, ведётся напрямую: TUN-стек принимает TCP,
+// а клиент открывает обычный сокет с этого компьютера. Чтобы такие пакеты
+// не попали обратно в TUN, служба ставит на адрес маршрут /32 через
+// физический шлюз (см. lazeyka_tun::Client::bypass_ipv4) — тогда сайт видит
+// обычный IP пользователя.
+// ---------------------------------------------------------------------------
+
+// Адрес в сетевом порядке → «a.b.c.d».
+QString tunIpText(uint32_t be) {
+    return QString("%1.%2.%3.%4")
+        .arg(be & 0xFF)
+        .arg((be >> 8) & 0xFF)
+        .arg((be >> 16) & 0xFF)
+        .arg((be >> 24) & 0xFF);
+}
+
+// «a.b.c.d» → адрес в сетевом порядке. false — это не числовой IPv4
+// (например, имя хоста).
+bool tunParseIpText(const QString& text, uint32_t* outBe) {
+    const QStringList parts = text.split('.');
+    if (parts.size() != 4) return false;
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        bool ok = false;
+        const int n = parts[i].toInt(&ok);
+        if (!ok || n < 0 || n > 255) return false;
+        v |= (uint32_t)n << (8 * i);
+    }
+    if (outBe) *outBe = v;
+    return true;
+}
+
+// Карта «адрес → имя» из DNS-ответов. Живёт один сеанс TUN, чистится при
+// переполнении: имена всё равно вернутся следующими запросами.
+struct TunDnsNames {
+    std::mutex mu;
+    std::unordered_map<uint32_t, std::pair<QString,
+        std::chrono::steady_clock::time_point>> byIp;
+
+    void remember(const QString& name, uint32_t ipBe) {
+        if (name.isEmpty() || ipBe == 0) return;
+        std::lock_guard<std::mutex> g(mu);
+        if (byIp.size() > 8192) byIp.clear();
+        byIp[ipBe] = {name.toLower(), tunNow()};
+    }
+    QString find(uint32_t ipBe) {
+        std::lock_guard<std::mutex> g(mu);
+        auto it = byIp.find(ipBe);
+        return it == byIp.end() ? QString() : it->second.first;
+    }
+    void clear() {
+        std::lock_guard<std::mutex> g(mu);
+        byIp.clear();
+    }
+};
+TunDnsNames g_tunNames;
+
+// Разбор DNS-ответа: имя из вопроса и IPv4 из A-записей. Всё, что не
+// разобралось, просто даёт пустой результат — это только подсказка для
+// правил, на передачу данных разбор не влияет.
+bool tunDnsParseAnswer(const uint8_t* m, int len, QString* name,
+                       std::vector<uint32_t>* ips) {
+    if (!m || len < 12) return false;
+    auto u16 = [](const uint8_t* p) { return (uint16_t)((p[0] << 8) | p[1]); };
+    if ((u16(m + 2) & 0x8000) == 0) return false;  // это не ответ
+    const int an = u16(m + 6);
+    if (u16(m + 4) < 1 || an < 1) return false;
+    size_t off = 12;
+    QString label;
+    for (int guard = 0; guard < 128 && off < (size_t)len; ++guard) {
+        const uint8_t b = m[off];
+        if (b == 0) { ++off; break; }
+        if ((b & 0xC0) != 0 || off + 1 + b > (size_t)len) return false;
+        if (!label.isEmpty()) label += '.';
+        label += QString::fromLatin1(reinterpret_cast<const char*>(m + off + 1), b);
+        off += 1 + b;
+    }
+    if (off + 4 > (size_t)len) return false;
+    off += 4;  // тип и класс вопроса
+    if (name) *name = label.toLower();
+    for (int i = 0; i < an && off + 10 <= (size_t)len; ++i) {
+        // Имя записи: либо указатель сжатия, либо обычная цепочка меток.
+        if ((m[off] & 0xC0) == 0xC0) {
+            off += 2;
+        } else {
+            for (int g = 0; g < 128 && off < (size_t)len; ++g) {
+                const uint8_t b = m[off];
+                if (b == 0) { ++off; break; }
+                if ((b & 0xC0) != 0 || off + 1 + b > (size_t)len) return true;
+                off += 1 + b;
+            }
+        }
+        if (off + 10 > (size_t)len) break;
+        const uint16_t type = u16(m + off);
+        const uint16_t rdlen = u16(m + off + 8);
+        off += 10;
+        if (off + rdlen > (size_t)len) break;
+        if (type == 1 && rdlen == 4 && ips) {
+            uint32_t ip = 0;
+            std::memcpy(&ip, m + off, 4);
+            ips->push_back(ip);
+        }
+        off += rdlen;
+    }
+    return true;
+}
+
+// Куда вести соединение: kChain — через маршрут, kDirect — напрямую.
+enum class TunRoute { kChain, kDirect };
+
+struct TunChoice {
+    TunRoute route = TunRoute::kChain;
+    int uid = 0;      // >0 — цепочка, выбранная правилом; 0 — цепочка по умолчанию
+    QString name;     // имя маршрута для журнала
+    QString host;     // имя сайта, если удалось узнать
+};
+
+// Решение по адресу назначения. Правила — те же, что в обычном режиме:
+// выключенные маршруты не рассматриваем, «остальной трафик» (fallback) —
+// как в прокси-режиме. В режиме «весь трафик» всегда маршрут.
+TunChoice tunChooseRoute(uint32_t ipBe) {
+    TunChoice out;
+    out.host = g_tunNames.find(ipBe);
+    QString mode = "rules";
+    QString unknownMode = "chain";
+    std::vector<ChainCfg> chains;
+    {
+        std::lock_guard<std::mutex> g(S->mu);
+        if (!S->enabled) return out;
+        mode = S->tun_mode;
+        unknownMode = S->tun_unknown;
+        chains = S->chains;
+    }
+    if (mode != "rules") {
+        out.route = TunRoute::kChain;  // «весь трафик» — как раньше
+        return out;
+    }
+    const QString ipText = tunIpText(ipBe);
+    const QString hostKey = out.host.isEmpty() ? ipText : out.host;
+    int fallbackUid = 0;
+    for (const auto& c : chains) {
+        if (!c.enabled) continue;
+        if (c.fallback) {
+            if (fallbackUid == 0) fallbackUid = c.uid;
+            continue;
+        }
+        // Программу в TUN не узнать, поэтому имя процесса пустое: правила по
+        // программам здесь не срабатывают (об этом сказано в журнале).
+        if (ruleMatches(c.entry, QString(), hostKey) ||
+            (!out.host.isEmpty() && ruleMatches(c.entry, QString(), ipText))) {
+            out.route = TunRoute::kChain;
+            out.uid = c.uid;
+            out.name = c.name;
+            return out;
+        }
+    }
+    // Ни одно правило не совпало.
+    if (!out.host.isEmpty()) {
+        out.route = TunRoute::kDirect;
+        return out;
+    }
+    // Имя неизвестно (соединение по адресу без DNS-ответа в этом сеансе).
+    if (unknownMode == "direct") {
+        out.route = TunRoute::kDirect;
+        return out;
+    }
+    out.route = TunRoute::kChain;
+    out.uid = fallbackUid;
+    return out;
+}
+
+// Журнал от потоков прямых соединений: одинаковые строки не должны
+// заполонить журнал при частых отказах.
+void logThrottled(const QString& text) {
+    static std::mutex mu;
+    static std::chrono::steady_clock::time_point last{};
+    static QString lastText;
+    std::lock_guard<std::mutex> g(mu);
+    const auto now = tunNow();
+    if (text == lastText && now - last < std::chrono::seconds(10)) return;
+    last = now;
+    lastText = text;
+    logm(text);
+}
+
+// Прямой TCP-поток: обычный сокет с этого компьютера. Адрес к этому времени
+// уже выпущен мимо TUN (/32 через физический шлюз), иначе сокет попал бы в
+// тот же TUN и зациклился.
+class TunDirectTcp {
+public:
+    TunDirectTcp(uint32_t ipBe, uint16_t port) : ip_(ipBe), port_(port) {}
+    ~TunDirectTcp() { stopThread(); }
+
+    void start() {
+        th_ = new Thread;
+        th_->owner = this;
+        th_->start();
+    }
+    // Приложение → сокет. false — буфер переполнен (backpressure стека).
+    bool write(const uint8_t* data, int len) {
+        if (len <= 0) return true;
+        std::lock_guard<std::mutex> g(mu_);
+        if (toSock_.size() + (size_t)len > kMaxBuf) return false;
+        toSock_.insert(toSock_.end(), data, data + len);
+        return true;
+    }
+    // Сокет → приложение. <0 — соединение закончилось.
+    int read(uint8_t* buf, int cap) {
+        std::lock_guard<std::mutex> g(mu_);
+        if (!toApp_.empty()) {
+            const int n = (int)std::min<size_t>((size_t)cap, toApp_.size());
+            for (int i = 0; i < n; i++) buf[i] = toApp_[(size_t)i];
+            toApp_.erase(toApp_.begin(), toApp_.begin() + n);
+            return n;
+        }
+        if (done_) return -1;
+        return 0;
+    }
+    bool finished() const { return done_.load(); }
+    uint32_t ip() const { return ip_; }
+
+private:
+    struct Thread : QThread {
+        TunDirectTcp* owner = nullptr;
+        void run() override { owner->loop(); }
+    };
+
+    void loop() {
+        QTcpSocket sock;
+        sock.setProxy(QNetworkProxy::NoProxy);
+        sock.connectToHost(QHostAddress(tunIpText(ip_)), port_);
+        if (!sock.waitForConnected(kConnectMs)) {
+            logThrottled(QString("Туннель: %1:%2 не открывается напрямую (%3) — "
+                                 "соединение сброшено.")
+                             .arg(tunIpText(ip_))
+                             .arg(port_)
+                             .arg(sock.errorString()));
+            done_.store(true);
+            return;
+        }
+        ok_.store(true);
+        while (!stop_.load()) {
+            std::vector<uint8_t> chunk;
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                if (!toSock_.empty()) {
+                    chunk.assign(toSock_.begin(), toSock_.end());
+                    toSock_.clear();
+                }
+            }
+            if (!chunk.empty()) {
+                sock.write(reinterpret_cast<const char*>(chunk.data()),
+                           (qint64)chunk.size());
+                sock.waitForBytesWritten(200);
+            }
+            if (sock.waitForReadyRead(15)) {
+                const QByteArray in = sock.readAll();
+                if (!in.isEmpty()) {
+                    trafficDown.fetch_add((uint64_t)in.size());
+                    std::lock_guard<std::mutex> g(mu_);
+                    toApp_.insert(toApp_.end(), in.begin(), in.end());
+                    if (toApp_.size() > kMaxBuf * 4) {
+                        // Приложение не читает — не копим без предела.
+                        toApp_.erase(toApp_.begin(),
+                                     toApp_.begin() + (ptrdiff_t)(toApp_.size() / 2));
+                    }
+                }
+            }
+            if (sock.state() != QAbstractSocket::ConnectedState) break;
+        }
+        sock.abort();
+        done_.store(true);
+    }
+
+    void stopThread() {
+        stop_.store(true);
+        if (th_) {
+            th_->wait(1500);
+            delete th_;
+            th_ = nullptr;
+        }
+    }
+
+    static constexpr size_t kMaxBuf = 1u << 20;  // 1 МиБ в каждую сторону
+    static constexpr int kConnectMs = 8000;
+
+    uint32_t ip_ = 0;
+    uint16_t port_ = 0;
+    mutable std::mutex mu_;
+    std::deque<uint8_t> toSock_;
+    std::deque<uint8_t> toApp_;
+    std::atomic<bool> stop_{false};
+    std::atomic<bool> done_{false};
+    std::atomic<bool> ok_{false};
+    Thread* th_ = nullptr;
+};
+
+// Прямой UDP-поток (QUIC и прочий UDP вне правил): одна датаграмма — одно
+// сообщение. Сокет тоже обычный, адрес выпущен мимо TUN.
+class TunDirectUdp {
+public:
+    TunDirectUdp(uint32_t ipBe, uint16_t port) : ip_(ipBe), port_(port) {}
+    ~TunDirectUdp() { stopThread(); }
+
+    void start() {
+        th_ = new Thread;
+        th_->owner = this;
+        th_->start();
+    }
+    bool write(const uint8_t* data, int len) {
+        if (len <= 0) return false;
+        std::lock_guard<std::mutex> g(mu_);
+        if (toSock_.size() >= 64) return false;  // очередь датаграмм
+        toSock_.emplace_back(data, data + len);
+        return true;
+    }
+    int read(uint8_t* buf, int cap) {
+        std::lock_guard<std::mutex> g(mu_);
+        if (!toApp_.empty()) {
+            mpx::Bytes& dg = toApp_.front();
+            const int n = (int)std::min<size_t>((size_t)cap, dg.size());
+            if (n > 0) std::memcpy(buf, dg.data(), (size_t)n);
+            toApp_.pop_front();
+            return n;
+        }
+        if (done_) return -1;
+        return 0;
+    }
+    uint32_t ip() const { return ip_; }
+
+private:
+    struct Thread : QThread {
+        TunDirectUdp* owner = nullptr;
+        void run() override { owner->loop(); }
+    };
+    friend struct Thread;
+
+    void loop() {
+        QUdpSocket sock;
+        // Явная привязка: без неё сокет без адреса не получает ответные
+        // датаграммы, и QUIC на прямом пути молчал бы в одну сторону.
+        sock.bind(QHostAddress(QHostAddress::AnyIPv4), 0);
+        const QHostAddress addr(tunIpText(ip_));
+        while (!stop_.load()) {
+            std::deque<mpx::Bytes> out;
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                out.swap(toSock_);
+            }
+            for (auto& dg : out) {
+                sock.writeDatagram(reinterpret_cast<const char*>(dg.data()),
+                                   (qint64)dg.size(), addr, port_);
+            }
+            while (sock.hasPendingDatagrams()) {
+                QByteArray in;
+                in.resize((int)sock.pendingDatagramSize());
+                const qint64 n = sock.readDatagram(in.data(), in.size());
+                if (n > 0) {
+                    in.truncate((int)n);
+                    trafficDown.fetch_add((uint64_t)n);
+                    std::lock_guard<std::mutex> g(mu_);
+                    if (toApp_.size() < 256)
+                        toApp_.push_back(mpx::Bytes(in.begin(), in.end()));
+                }
+            }
+            QThread::msleep(5);
+        }
+        done_.store(true);
+    }
+
+    void stopThread() {
+        stop_.store(true);
+        if (th_) {
+            th_->wait(1000);
+            delete th_;
+            th_ = nullptr;
+        }
+    }
+
+    uint32_t ip_ = 0;
+    uint16_t port_ = 0;
+    mutable std::mutex mu_;
+    std::deque<mpx::Bytes> toSock_;
+    std::deque<mpx::Bytes> toApp_;
+    std::atomic<bool> stop_{false};
+    std::atomic<bool> done_{false};
+    Thread* th_ = nullptr;
+};
+
+// Обёртки прямых потоков для колбэков стека: стек не владеет ими, клиент
+// удаляет их по закрытию.
+struct TunDirectTcpFlow : lazeyka_tun::TcpFlow {
+    TunDirectTcp* conn = nullptr;
+};
+
+struct TunDirectUdpFlow : lazeyka_tun::UdpFlow {
+    TunDirectUdp* conn = nullptr;
+};
 
 // ---- потоки цепочки для колбэков стека ------------------------------------
 struct TunTcpFlow : lazeyka_tun::TcpFlow {
@@ -1321,6 +1769,19 @@ TunCallbacks() { traceOn_ = qEnvironmentVariableIsSet("LZ_TUN_TRACE"); }
     tcpLive_.clear();
     for (auto* f : udpLive_) delete f;
     udpLive_.clear();
+    // Прямые потоки держат собственные сокеты и свои потоки: закрываем их
+    // явно, иначе после выключения TUN остались бы открытые соединения.
+    for (auto* f : directLive_) {
+        delete f->conn;
+        delete f;
+    }
+    directLive_.clear();
+    for (auto* f : directUdpLive_) {
+        delete f->conn;
+        delete f;
+    }
+    directUdpLive_.clear();
+    g_tunNames.clear();
 }
 
 // Итог последнего resolveDns — для самодиагностики (см. TunDnsFail).
@@ -1335,32 +1796,127 @@ void trace(const char* text) override {
 }
 
 void setRef(const TunChainRef& ref) { ref_ = ref; }
+// Состояние службы: по нему выпускаем адреса мимо туннеля. Указатель живёт
+// столько же, сколько сеанс (см. runAttempt), вызовы — только из TUN-потока.
+void setService(lazeyka_tun::Client* svc) { svc_ = svc; }
+// Снимок цепочек «uid → готовое соединение»: правила маршрута решают, какую
+// цепочку вести. Обновляется рабочим циклом раз в секунду.
+void setChainRefs(const std::vector<std::pair<int, TunChainRef>>& refs) {
+    refs_ = refs;
+}
+
+// Выпустить адрес мимо TUN (первый поток к нему) — тем самым сайт увидит
+// обычный IP пользователя. Второй и следующие потоки к тому же адресу
+// маршрут не трогают: он уже стоит.
+bool bypassAcquire(uint32_t ipBe) {
+    {
+        std::lock_guard<std::mutex> g(bypassMu_);
+        auto it = bypass_.find(ipBe);
+        if (it != bypass_.end()) {
+            ++it->second.first;      // счётчик потоков
+            it->second.second = tunNow();
+            return true;
+        }
+    }
+    if (!svc_) return false;
+    std::wstring err;
+    if (!svc_->bypass_ipv4(ipBe, true, &err, 2000)) {
+        logThrottled(QString("Туннель: не удалось выпустить %1 мимо туннеля (%2) — "
+                             "соединение пойдёт через маршрут.")
+                         .arg(tunIpText(ipBe))
+                         .arg(QString::fromStdWString(err)));
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> g(bypassMu_);
+        bypass_[ipBe] = {1, tunNow()};
+    }
+    return true;
+}
+
+void bypassRelease(uint32_t ipBe) {
+    std::lock_guard<std::mutex> g(bypassMu_);
+    auto it = bypass_.find(ipBe);
+    if (it == bypass_.end()) return;
+    if (it->second.first > 0) --it->second.first;
+    it->second.second = tunNow();
+}
+
+// Снять /32, которыми давно не пользуются: иначе таблица маршрутов растёт
+// вместе с числом посещённых сайтов.
+void sweepBypass() {
+    if (!svc_) return;
+    const auto now = tunNow();
+    std::vector<uint32_t> drop;
+    {
+        std::lock_guard<std::mutex> g(bypassMu_);
+        for (const auto& kv : bypass_) {
+            if (kv.second.first == 0 &&
+                now - kv.second.second > std::chrono::minutes(kBypassIdleMinutes))
+                drop.push_back(kv.first);
+        }
+        for (uint32_t ip : drop) bypass_.erase(ip);
+    }
+    for (uint32_t ip : drop) svc_->bypass_ipv4(ip, false, nullptr, 1000);
+}
 
 bool openTcp(const std::string& host, uint16_t port, lazeyka_tun::TcpFlow*& out) override {
     TunCbScope scope(kCbOpenTcp);
     out = nullptr;
     const auto openedAt = tunNow();
+    const QString target = QString::fromStdString(host) + ":" + QString::number(port);
+    // Правила маршрута: совпало — через цепочку, нет — напрямую (обычный
+    // сокет мимо туннеля). Решение — tunChooseRoute, см. начало раздела.
+    uint32_t ipBe = 0;
+    TunChoice choice;
+    if (tunParseIpText(QString::fromStdString(host), &ipBe)) {
+        choice = tunChooseRoute(ipBe);
+        noteRouteDecision(target, choice);
+    }
+    if (choice.route == TunRoute::kDirect) {
+        if (!bypassAcquire(ipBe)) {
+            // Маршрут мимо туннеля не встал: без него обычный сокет ушёл бы
+            // обратно в TUN. Честнее сбросить соединение, чем зациклить его.
+            noteFail();
+            return false;
+        }
+        auto* f = new (std::nothrow) TunDirectTcpFlow();
+        if (!f) {
+            bypassRelease(ipBe);
+            return false;
+        }
+        f->conn = new TunDirectTcp(ipBe, port);
+        f->conn->start();
+        directLive_.push_back(f);
+        out = f;
+        return true;
+    }
+    // Цепочка: правило могло указать на конкретный маршрут, иначе — прежний.
+    TunChainRef ref = ref_;
+    if (choice.uid > 0) {
+        for (const auto& r : refs_)
+            if (r.first == choice.uid && r.second.ok) { ref = r.second; break; }
+    }
     // Без живого общего соединения не открываем поток и не ждём пул:
     // раньше каждый SYN мог вставать на секунды, а стек (и TUN-поток)
     // всё это время стоял.
-    if (!ref_.ok || !ref_.pool || !usable()) { noteFail(); return false; }
-    auto mux = ref_.pool->pick();
+    if (!ref.ok || !ref.pool || !usable()) { noteFail(); return false; }
+    auto mux = ref.pool->pick();
     if (!mux) { noteFail(); return false; }
     auto* f = new (std::nothrow) TunTcpFlow();
     if (!f) return false;
     f->pool = mux;
-    f->chain = ref_.chain;
-    std::memcpy(f->key, ref_.session.data(), 32);
+    f->chain = ref.chain;
+    std::memcpy(f->key, ref.session.data(), 32);
     f->target = host + ":" + std::to_string((unsigned)port);
     f->opened = openedAt;
     f->sid = f->pool->openStream("/api/v1/sync", "application/json");
     if (f->sid < 0) {
         delete f;
-        chainNeedsReannounce(ref_.uid, ref_.chain);
+        chainNeedsReannounce(ref.uid, ref.chain);
         noteFail();
         return false;
     }
-    QString target = QString::fromStdString(host) + ":" + QString::number(port);
     QByteArray meta = QString("{\"proto\":\"tcp\",\"target\":\"%1\"}").arg(target).toUtf8();
     if (!tunSendSealed(f->pool, f->sid, f->key, f->chain, mpx::kControl,
                        (const uint8_t*)meta.data(), (size_t)meta.size())) {
@@ -1386,6 +1942,10 @@ bool openTcp(const std::string& host, uint16_t port, lazeyka_tun::TcpFlow*& out)
 
 int tcpRead(lazeyka_tun::TcpFlow* flow, uint8_t* buf, int cap) override {
     TunCbScope scope(kCbTcpRead);
+    if (auto* d = dynamic_cast<TunDirectTcpFlow*>(flow)) {
+        if (!d->conn || !buf || cap <= 0) return -1;
+        return d->conn->read(buf, cap);
+    }
     auto* f = static_cast<TunTcpFlow*>(flow);
     if (!f || !buf || cap <= 0) return -1;
     const int st = pumpTcp(*f);
@@ -1409,6 +1969,12 @@ int tcpRead(lazeyka_tun::TcpFlow* flow, uint8_t* buf, int cap) override {
 }
 bool tcpWrite(lazeyka_tun::TcpFlow* flow, const uint8_t* data, int len) override {
     TunCbScope scope(kCbTcpWrite);
+    if (auto* d = dynamic_cast<TunDirectTcpFlow*>(flow)) {
+        if (!d->conn || !data || len <= 0) return false;
+        if (!d->conn->write(data, len)) return false;
+        trafficUp.fetch_add((uint64_t)len);
+        return true;
+    }
     auto* f = static_cast<TunTcpFlow*>(flow);
     if (!f || !data || len <= 0) return false;
     size_t off = 0;
@@ -1434,6 +2000,18 @@ bool tcpWrite(lazeyka_tun::TcpFlow* flow, const uint8_t* data, int len) override
 
 void tcpClose(lazeyka_tun::TcpFlow* flow) override {
     TunCbScope scope(kCbTcpClose);
+    if (auto* d = dynamic_cast<TunDirectTcpFlow*>(flow)) {
+        // Прямой поток живёт своим сокетом: освобождаем его и счётчик адреса,
+        // чтобы /32 когда-нибудь снялся (см. sweepBypass).
+        if (d->conn) {
+            bypassRelease(d->conn->ip());
+            delete d->conn;  // останавливает поток и закрывает сокет
+            d->conn = nullptr;
+        }
+        eraseLive(directLive_, d);
+        delete d;
+        return;
+    }
     auto* f = static_cast<TunTcpFlow*>(flow);
     if (!f) return;
     if (traceOn_) {
@@ -1460,24 +2038,56 @@ void tcpClose(lazeyka_tun::TcpFlow* flow) override {
 bool openUdp(const std::string& host, uint16_t port, lazeyka_tun::UdpFlow*& out) override {
     TunCbScope scope(kCbOpenUdp);
     out = nullptr;
+    // Правила — как и для TCP: совпало — через цепочку, нет — напрямую.
+    // Прямой UDP важен для QUIC: иначе сайт вне списков открывался бы по UDP
+    // через маршрут и показывал адрес сервера.
+    uint32_t ipBe = 0;
+    TunChoice choice;
+    if (tunParseIpText(QString::fromStdString(host), &ipBe)) {
+        choice = tunChooseRoute(ipBe);
+        noteRouteDecision(QString::fromStdString(host) + ":" +
+                              QString::number(port) + " (UDP)",
+                          choice);
+    }
+    if (choice.route == TunRoute::kDirect) {
+        if (!bypassAcquire(ipBe)) {
+            noteFail();
+            return false;
+        }
+        auto* f = new (std::nothrow) TunDirectUdpFlow();
+        if (!f) {
+            bypassRelease(ipBe);
+            return false;
+        }
+        f->conn = new TunDirectUdp(ipBe, port);
+        f->conn->start();
+        directUdpLive_.push_back(f);
+        out = f;
+        return true;
+    }
+    TunChainRef ref = ref_;
+    if (choice.uid > 0) {
+        for (const auto& r : refs_)
+            if (r.first == choice.uid && r.second.ok) { ref = r.second; break; }
+    }
     // Старый узел не умеет UDP-релей: датаграммы не открываем, приложение
     // получит поведение «UDP не проходит» (DNS при этом идёт TCP-путём).
     // Как и для TCP, без живого пула отвечаем сразу, не ожидая.
-    if (!ref_.ok || !ref_.pool || !ref_.udp_ok || !usable()) {
+    if (!ref.ok || !ref.pool || !ref.udp_ok || !usable()) {
         noteFail();
         return false;
     }
-    auto mux = ref_.pool->pick();
+    auto mux = ref.pool->pick();
     if (!mux) { noteFail(); return false; }
     auto* f = new (std::nothrow) TunUdpFlow();
     if (!f) return false;
     f->pool = mux;
-    f->chain = ref_.chain;
-    std::memcpy(f->key, ref_.session.data(), 32);
+    f->chain = ref.chain;
+    std::memcpy(f->key, ref.session.data(), 32);
     f->sid = f->pool->openStream("/api/v1/sync", "application/json");
     if (f->sid < 0) {
         delete f;
-        chainNeedsReannounce(ref_.uid, ref_.chain);
+        chainNeedsReannounce(ref.uid, ref.chain);
         noteFail();
         return false;
     }
@@ -1497,6 +2107,10 @@ bool openUdp(const std::string& host, uint16_t port, lazeyka_tun::UdpFlow*& out)
 
 int udpRead(lazeyka_tun::UdpFlow* flow, uint8_t* buf, int cap) override {
     TunCbScope scope(kCbUdpRead);
+    if (auto* d = dynamic_cast<TunDirectUdpFlow*>(flow)) {
+        if (!d->conn || !buf || cap <= 0) return -1;
+        return d->conn->read(buf, cap);
+    }
     auto* f = static_cast<TunUdpFlow*>(flow);
     if (!f || !buf || cap <= 0) return -1;
     if (!f->failed && !f->eof && f->datagrams.empty() &&
@@ -1519,6 +2133,12 @@ int udpRead(lazeyka_tun::UdpFlow* flow, uint8_t* buf, int cap) override {
 
 bool udpWrite(lazeyka_tun::UdpFlow* flow, const uint8_t* data, int len) override {
     TunCbScope scope(kCbUdpWrite);
+    if (auto* d = dynamic_cast<TunDirectUdpFlow*>(flow)) {
+        if (!d->conn || !data || len <= 0) return false;
+        if (!d->conn->write(data, len)) return false;
+        trafficUp.fetch_add((uint64_t)len);
+        return true;
+    }
     auto* f = static_cast<TunUdpFlow*>(flow);
     if (!f || !data || len <= 0) return false;
     if ((size_t)len > kUdpMaxPayload) return false;  // предел сервера
@@ -1531,6 +2151,16 @@ bool udpWrite(lazeyka_tun::UdpFlow* flow, const uint8_t* data, int len) override
 
 void udpClose(lazeyka_tun::UdpFlow* flow) override {
     TunCbScope scope(kCbUdpClose);
+    if (auto* d = dynamic_cast<TunDirectUdpFlow*>(flow)) {
+        if (d->conn) {
+            bypassRelease(d->conn->ip());
+            delete d->conn;
+            d->conn = nullptr;
+        }
+        eraseLive(directUdpLive_, d);
+        delete d;
+        return;
+    }
     auto* f = static_cast<TunUdpFlow*>(flow);
     if (!f) return;
     eraseLive(udpLive_, f);
@@ -1659,6 +2289,16 @@ int resolveDns(const uint8_t* query, int len, uint8_t* answer, int cap) override
     dnsFail_ = TunDnsFail::kAnswered;
     int n = (int)std::min<size_t>(resp.size(), (size_t)cap);
     std::memcpy(answer, resp.data(), (size_t)n);
+    // Выборочная маршрутизация: запоминаем пары «имя → адрес» из ответа.
+    // Пакет SYN от приложения придёт уже только с адресом, и по этой карте
+    // видно, какой это сайт, а значит — подходит он под правила или нет.
+    {
+        QString name;
+        std::vector<uint32_t> ips;
+        if (tunDnsParseAnswer(answer, n, &name, &ips)) {
+            for (uint32_t ip : ips) g_tunNames.remember(name, ip);
+        }
+    }
     traceLog(brief + QString(" — %1 за %2 мс")
                          .arg(dnsAnswerBrief(resp))
                          .arg(elapsedMs()));
@@ -1676,6 +2316,36 @@ void noteFail() {
     lastFailLog_ = now;
     logm(ref_.ok ? "Туннель: соединение не открылось — связь с маршрутом недоступна."
                  : "Туннель: соединение не открылось — маршрут ещё не готов.");
+}
+
+// Журнал решения по соединению — теми же словами, что в обычном режиме
+// («идёт через Маршрут N» / «идёт напрямую»), чтобы поведение было понятно
+// и в TUN. Одинаковые пары «куда, как» пишем не чаще раза в 30 с: браузер
+// открывает десятки соединений к одному сайту.
+void noteRouteDecision(const QString& target, const TunChoice& choice) {
+    QString text;
+    if (choice.route == TunRoute::kDirect) {
+        text = QString("Туннель: %1 идёт напрямую%2.")
+                   .arg(target,
+                        choice.host.isEmpty()
+                            ? QString()
+                            : " («" + choice.host + "» вне правил маршрута)");
+    } else {
+        text = QString("Туннель: %1 идёт через маршрут%2.")
+                   .arg(target,
+                        choice.name.isEmpty()
+                            ? QString()
+                            : " «" + choice.name + "»");
+        if (choice.uid == 0 && choice.host.isEmpty())
+            text += " — имя неизвестно, в туннель по настройке";
+    }
+    const auto now = tunNow();
+    auto it = routeLog_.find(text);
+    if (it != routeLog_.end() && now - it->second < std::chrono::seconds(30))
+        return;
+    routeLog_[text] = now;
+    if (routeLog_.size() > 512) routeLog_.clear();
+    logm(text);
 }
 
 template <typename T>
@@ -1835,8 +2505,23 @@ void tracef(const QString& text) {
 }
 
 TunChainRef ref_;
+// Цепочки «uid → готовое соединение» для правил маршрута (см. openTcp).
+std::vector<std::pair<int, TunChainRef>> refs_;
+// Служба сеанса: через неё выпускаем адреса мимо туннеля (bypass_ipv4).
+lazeyka_tun::Client* svc_ = nullptr;
+// Адреса, выпущенные мимо TUN: счётчик живых потоков и время последней
+// активности. Счётчик = 0 и простой дольше kBypassIdleMinutes — /32 снимаем.
+std::mutex bypassMu_;
+std::unordered_map<uint32_t,
+    std::pair<int, std::chrono::steady_clock::time_point>> bypass_;
+// Такой же срок в службе, только там он считается по своему таймеру.
+static constexpr int kBypassIdleMinutes = 10;
 std::vector<TunTcpFlow*> tcpLive_;
 std::vector<TunUdpFlow*> udpLive_;
+std::vector<TunDirectTcpFlow*> directLive_;
+std::vector<TunDirectUdpFlow*> directUdpLive_;
+// Что уже написано в журнал: одинаковые решения не должны его забивать.
+std::unordered_map<QString, std::chrono::steady_clock::time_point> routeLog_;
 int dnsFails_ = 0;  // подряд неудачных resolveDns — для «быстрого» бюджета
 // Чем закончился последний resolveDns (см. TunDnsFail).
 TunDnsFail dnsFail_ = TunDnsFail::kNone;
@@ -2135,6 +2820,12 @@ TunAttemptOutcome runAttempt(const std::vector<std::wstring>& ips,
              "пока DNS идёт по общему соединению.");
     TunCallbacks cb;
     cb.setRef(ref);
+    // Служба нужна колбэкам, чтобы выпускать адреса мимо туннеля
+    // (выборочная маршрутизация), и снимок цепочек — чтобы правило маршрута
+    // могло указать на конкретную цепочку.
+    cb.setService(&cli);
+    cb.setChainRefs(tunChainRefsSnapshot());
+    logmTunRouteMode();
     g_tun.pool.store(1, std::memory_order_relaxed);
 
     lazeyka_tun::Stack stack;
@@ -2276,6 +2967,10 @@ TunAttemptOutcome runAttempt(const std::vector<std::wstring>& ips,
                 if (!poolRef.dnsPool) tunDnsPoolKick(poolRef);
             }
             cb.setRef(ok ? poolRef : TunChainRef{});
+            cb.setChainRefs(tunChainRefsSnapshot());
+            // /32, которыми давно не пользуются, снимаем: таблица маршрутов
+            // не должна расти вместе с числом посещённых сайтов.
+            cb.sweepBypass();
             if (ok) {
                 hadPool = true;
                 noPoolSince = {};
@@ -2599,12 +3294,56 @@ TunDiagView tunDiagView() {
 
 void tunSetForcedError(bool on) { g_tunForcedError.store(on); }
 
+// Что туннель заберёт, а что пустит напрямую. Пишем при каждом включении:
+// иначе непонятно, почему один сайт открывается с адреса сервера, а другой —
+// с обычного.
+void logmTunRouteMode() {
+    QString mode = "rules";
+    QString unknown = "chain";
+    QStringList withRules;
+    {
+        std::lock_guard<std::mutex> g(S->mu);
+        mode = S->tun_mode;
+        unknown = S->tun_unknown;
+        for (const auto& c : S->chains) {
+            if (!c.enabled) continue;
+            if (c.entry.apps.isEmpty() && c.entry.domains.isEmpty() &&
+                c.entry.ips.isEmpty())
+                continue;
+            withRules << c.name;
+        }
+    }
+    if (mode != "rules") {
+        logm("Туннель: включён режим «весь трафик» — через маршрут идёт всё, "
+             "включая сайты вне списков.");
+        return;
+    }
+    QString text = "Туннель: только по правилам маршрута — через маршрут идёт "
+                   "то, что подходит под «Забирает»";
+    if (withRules.isEmpty())
+        text += " (правил нет), ";
+    else
+        text += " (" + withRules.join(", ") + "), ";
+    text += "остальное — напрямую, с обычного IP.";
+    if (unknown != "direct") {
+        text += " Адреса без имени (не было DNS-ответа) ведём через маршрут — "
+                "переключается в настройках.";
+    }
+    logm(text);
+    logm("Туннель: правила по программам здесь не проверяются — TUN не знает, "
+         "какая программа открыла соединение; работают правила по сайтам и "
+         "адресам.");
+}
+
 // Запуск сеанса: системный прокси убираем только если он наш, затем поднимаем
 // поток. Признаки прошлого зависания сбрасываем, иначе карточка покажет
 // старую аварийную ошибку, а сторож сработает по чужому beat.
 bool tunStartSession(const std::vector<TunServerHint>& hints, QObject* owner,
                      const std::function<void()>& onFinished) {
     if (tunBusy() || g_tunThread != nullptr) return false;
+    // Выборочная маршрутизация: о том, что пойдёт через маршрут, а что
+    // напрямую, пишем в журнал при включении (см. logmTunRouteMode).
+    if (S) logmTunRouteMode();
     ProxyState cur;
     if (readSystemProxy(cur) && proxyIsOurs(cur.server)) {
         restoreSystemProxy(true);

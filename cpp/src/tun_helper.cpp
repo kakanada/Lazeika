@@ -116,6 +116,11 @@ const wchar_t* const kDirtyFileName = L"tun-dirty.flag";
 const wchar_t* const kBackupFileName = L"tun-backup.json";
 const wchar_t* const kStateFileName = L"tun-state.json";
 const wchar_t* const kLogFileName = L"tun-helper.log";
+// Выборочная маршрутизация: адреса, которые мы сами пустили мимо туннеля
+// (/32 через физический шлюз). Список нужен, чтобы снять их при выключении
+// режима и после падения службы (--restore): иначе в таблице остаются
+// «лишние» /32, и по ним видно, куда ходил пользователь.
+const wchar_t* const kBypassFileName = L"tun-bypass.txt";
 
 const wchar_t* const kRegUninstallKey =
     L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\LazeykaTun";
@@ -382,6 +387,7 @@ std::wstring InstallDir() {
 std::wstring BackupPath() { return DataDir() + L"\\" + kBackupFileName; }
 std::wstring DirtyPath() { return DataDir() + L"\\" + kDirtyFileName; }
 std::wstring StatePath() { return DataDir() + L"\\" + kStateFileName; }
+std::wstring BypassPath() { return DataDir() + L"\\" + kBypassFileName; }
 std::wstring LogPath() { return DataDir() + L"\\" + kLogFileName; }
 
 void LogInit() {
@@ -1716,6 +1722,132 @@ bool WriteDirtyFlag() {
 bool DirtyFlagExists() { return FileExists(DirtyPath()); }
 void DeleteDirtyFlag() { DeleteFileW(DirtyPath().c_str()); }
 void DeleteBackupFile() { DeleteFileW(BackupPath().c_str()); }
+
+// ===========================================================================
+//  Выборочная маршрутизация: /32 мимо туннеля
+// ===========================================================================
+//
+// В TUN-режиме через цепочку идёт только то, что прошло правила маршрута
+// (программы/сайты/адреса), а остальное должно уходить напрямую — с обычного
+// IP пользователя. Маршруты 0/1 и 128/1 забирают в TUN весь IPv4, поэтому
+// «не проксировать» внутри стека бесполезно: пакет всё равно уедет в туннель.
+// Единственный способ выпустить адрес мимо — более точный маршрут /32 через
+// физический шлюз и физический интерфейс: он выигрывает у /1 по длине
+// префикса.
+//
+// Список выданных адресов лежит в %ProgramData%\Lazeyka\tun-bypass.txt:
+// снимаем их при выключении режима, а если служба упала — при --restore или
+// следующем старте, чтобы в таблице не оставались «лишние» /32.
+
+// Метрика обходных /32. Она не важна для выбора маршрута (длина префикса
+// решает), но не должна спорить с метрикой 0/1+128/1 на TUN.
+constexpr uint32_t kBypassMetric = 5;
+
+bool AddBypassRoute(const NET_LUID& physLuid, uint32_t physNextHopBe,
+                    uint32_t ipBe, std::wstring* err) {
+    SOCKADDR_INET dest{};
+    dest.si_family = AF_INET;
+    dest.Ipv4.sin_family = AF_INET;
+    dest.Ipv4.sin_addr.S_un.S_addr = ipBe;
+    SOCKADDR_INET nextHop{};
+    nextHop.si_family = AF_INET;
+    nextHop.Ipv4.sin_family = AF_INET;
+    // Шлюз физического линка берём из снимка сеанса, а не ищем заново: когда
+    // TUN уже поднят, обычного маршрута по умолчанию на физическом линке нет,
+    // и поиск возвращал шлюз туннеля (10.77.0.1). Такой /32 уводил бы «прямой»
+    // поток обратно в TUN — сайт не открывался бы вовсе.
+    nextHop.Ipv4.sin_addr.S_un.S_addr = physNextHopBe;  // 0 = on-link
+    return AddRoute(physLuid, dest, 32, nextHop, err, kBypassMetric);
+}
+
+// Снять наш /32 с любого интерфейса, кроме TUN. Поиск по фактической
+// таблице, а не по сохранённому LUID: за время сеанса физический линк мог
+// переключиться (Wi-Fi → Ethernet), и удаление по старому LUID ничего бы не
+// нашло, оставив маршрут висеть.
+bool RemoveBypassRouteAnywhere(uint32_t ipBe, std::wstring* err) {
+    SOCKADDR_INET dest{};
+    dest.si_family = AF_INET;
+    dest.Ipv4.sin_family = AF_INET;
+    dest.Ipv4.sin_addr.S_un.S_addr = ipBe;
+    PMIB_IPFORWARD_TABLE2 table = nullptr;
+    if (GetIpForwardTable2(AF_INET, &table) != NO_ERROR || !table) {
+        if (err) *err = L"не удалось прочитать таблицу маршрутов";
+        return false;
+    }
+    bool removed = false;
+    bool failed = false;
+    std::wstring detail;
+    for (ULONG i = 0; i < table->NumEntries; i++) {
+        MIB_IPFORWARD_ROW2 row = table->Table[i];
+        if (row.DestinationPrefix.PrefixLength != 32) continue;
+        if (!PrefixEqual(row.DestinationPrefix.Prefix, dest)) continue;
+        if (IsWintunAdapterLuid(row.InterfaceLuid)) continue;  // это не наш обход
+        DWORD rc = DeleteIpForwardEntry2(&row);
+        if (rc == NO_ERROR || rc == ERROR_NOT_FOUND) {
+            removed = true;
+        } else {
+            failed = true;
+            detail += WFormat(L"%ls/%d: %ls; ", FormatIpv4(ipBe).c_str(), 32,
+                              WinErrText(rc).c_str());
+        }
+    }
+    FreeMibTable(table);
+    if (failed && err) *err = detail;
+    return !failed && removed;
+}
+
+bool WriteBypassFile(const std::vector<uint32_t>& ips) {
+    if (ips.empty()) {
+        DeleteFileW(BypassPath().c_str());
+        return true;
+    }
+    std::string text = "lazeyka-tun-bypass v1\n";
+    for (uint32_t ip : ips) text += WideToUtf8(FormatIpv4(ip)) + "\n";
+    std::wstring err;
+    return WriteTextFileAtomic(BypassPath(), text, &err);
+}
+
+std::vector<uint32_t> ReadBypassFile() {
+    std::vector<uint32_t> out;
+    std::string text;
+    if (!ReadFileUtf8(BypassPath(), &text, nullptr)) return out;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        if (nl == std::string::npos) nl = text.size();
+        std::string line = text.substr(pos, nl - pos);
+        pos = nl + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+            line.pop_back();
+        if (line.empty() || line[0] == 'l') continue;  // шапка файла
+        uint32_t ip = 0;
+        if (ParseIpv4(Utf8ToWide(line), &ip)) out.push_back(ip);
+    }
+    return out;
+}
+
+void DeleteBypassFile() { DeleteFileW(BypassPath().c_str()); }
+
+// Снять все обходные /32, записанные за прошлый (в т.ч. упавший) сеанс.
+// Возвращает число снятых. Список удаляется, чтобы маршруты не снимались
+// повторно при следующем запуске.
+int CleanupBypassRoutes() {
+    const std::vector<uint32_t> ips = ReadBypassFile();
+    int n = 0;
+    for (uint32_t ip : ips) {
+        if (RemoveBypassRouteAnywhere(ip, nullptr)) {
+            ++n;
+            LogInfo(L"bypass: снят обходной /32 до %ls",
+                    FormatIpv4(ip).c_str());
+        }
+    }
+    DeleteBypassFile();
+    if (!ips.empty()) {
+        LogInfo(L"bypass: снято обходных маршрутов: %d из %d", n,
+                (int)ips.size());
+    }
+    return n;
+}
 
 // Поля маскировки, которые живут в tun-state.json и переживают перезапись
 // состояния (объявление структуры — в начале файла, рядом с константами).
@@ -3198,6 +3330,10 @@ bool RollbackNetwork(const Backup& b, std::wstring* err) {
 }
 
 bool RollbackFromFile(std::wstring* report) {
+    // Обходные /32 (выборочная маршрутизация) снимаем даже если снимка нет:
+    // они живут на физическом линке и после падения службы остались бы в
+    // таблице навсегда.
+    CleanupBypassRoutes();
     if (!FileExists(BackupPath())) {
         if (report) *report = L"снимок сети не найден";
         return false;
@@ -3219,6 +3355,8 @@ bool RollbackFromFile(std::wstring* report) {
 // нечем — честно сообщаем об этом; маршруты и адаптер убираем.
 void EmergencyCleanup() {
     LogErr(L"cleanup: снимок сети отсутствует или повреждён — аварийная очистка");
+    // Обходные /32 выборочной маршрутизации — по списку, до всего остального.
+    CleanupBypassRoutes();
     struct Prefix {
         const wchar_t* dest;
         int len;
@@ -3291,6 +3429,18 @@ struct Session {
     Backup backup;
     bool backup_written = false;
     std::vector<std::wstring> server_ips_text;
+    // Выборочная маршрутизация: адреса, которые клиент попросил пустить мимо
+    // туннеля (/32 через физический шлюз). Снимаются при выключении режима и
+    // пишутся в tun-bypass.txt, чтобы их убрал и аварийный --restore.
+    std::vector<uint32_t> bypass_ips;
+    CRITICAL_SECTION bypass_cs{};
+    bool bypass_cs_ready = false;
+    bool bypass_dirty = false;   // список менялся — надо переписать файл
+    NET_LUID phys_luid{};        // физический линк сеанса (для обходных /32)
+    // Шлюз физического линка на момент старта сеанса. Хранится отдельно:
+    // после поднятия TUN обычного маршрута по умолчанию уже нет, и найти
+    // шлюз заново нельзя (см. AddBypassRoute).
+    uint32_t phys_next_hop_be = 0;
     // Счётчики транспорта для журнала: по ним видно, на каком участке пропал
     // трафик — адаптер не отдаёт пакеты, канал их не доносит или клиент не
     // присылает. Пишутся в журнал службы раз в 5 с.
@@ -3301,9 +3451,54 @@ struct Session {
     std::atomic<uint64_t> errors{0};       // ошибок Wintun/канала
 };
 
+// Обработка kFrameBypass: клиент просит пустить адрес мимо туннеля или
+// вернуть его обратно. Отвечаем kFrameBypassAck тем же адресом: клиент ждёт
+// ответ синхронно и до него обычный сокет к этому адресу не открывает.
+void HandleBypassFrame(Session* ses, const std::vector<uint8_t>& payload) {
+    uint8_t code = 1;  // 1 — не вышло
+    uint32_t ipBe = 0;
+    if (payload.size() >= 5 && ses && ses->bypass_cs_ready) {
+        const bool on = payload[0] != 0;
+        std::memcpy(&ipBe, payload.data() + 1, 4);
+        bool known = false;
+        {
+            EnterCriticalSection(&ses->bypass_cs);
+            auto it = std::find(ses->bypass_ips.begin(), ses->bypass_ips.end(),
+                                ipBe);
+            known = it != ses->bypass_ips.end();
+            if (on && !known) ses->bypass_ips.push_back(ipBe);
+            if (!on && known) ses->bypass_ips.erase(it);
+            if (on != known) ses->bypass_dirty = true;
+            LeaveCriticalSection(&ses->bypass_cs);
+        }
+        std::wstring e;
+        bool ok = true;
+        if (on && !known) {
+            ok = AddBypassRoute(ses->phys_luid, ses->phys_next_hop_be, ipBe, &e);
+            if (ok) {
+                LogInfo(L"bypass: %ls идёт напрямую (свой /32 мимо TUN)",
+                        FormatIpv4(ipBe).c_str());
+            } else {
+                LogWarn(L"bypass: не удалось выпустить %ls мимо туннеля: %ls",
+                        FormatIpv4(ipBe).c_str(), e.c_str());
+            }
+        } else if (!on && known) {
+            ok = RemoveBypassRouteAnywhere(ipBe, &e);
+            if (!ok) {
+                LogWarn(L"bypass: /32 до %ls не снят: %ls",
+                        FormatIpv4(ipBe).c_str(), e.c_str());
+            }
+        }
+        if (ok) code = 0;
+    }
+    uint8_t ack[5] = {code, 0, 0, 0, 0};
+    std::memcpy(ack + 1, &ipBe, 4);
+    SendFrame(ses ? ses->pipe : nullptr, nullptr, kFrameBypassAck, ack,
+              sizeof(ack));
+}
+
 bool StartTunSession(WintunApi* api, const std::vector<uint32_t>& serverIpsBe,
                      Session* ses, std::wstring* err) {
-    // 0. Права: служба должна идти от SYSTEM, иначе даже не начинаем.
     if (!IsElevated()) {
         if (err)
             *err = L"служба запущена без прав администратора — TUN-режим "
@@ -3416,6 +3611,11 @@ bool StartTunSession(WintunApi* api, const std::vector<uint32_t>& serverIpsBe,
     ses->backup = b;
     ses->backup_written = true;
     ses->api = api;
+    // Физический линк сеанса: через него пойдут обходные /32 (выборочная
+    // маршрутизация). Запоминаем до поднятия TUN: позже маршрут по умолчанию
+    // будет уже перекрыт 0/1, и найти физический шлюз стало бы сложнее.
+    ses->phys_luid = phys.luid;
+    ses->phys_next_hop_be = phys.next_hop_be;
     LogInfo(L"tun: снимок сети сохранён (%ls)", BackupPath().c_str());
     // 6. Адаптер.
     WINTUN_ADAPTER_HANDLE adapter = nullptr;
@@ -3577,6 +3777,26 @@ bool WaitSessionThread(HANDLE thread, DWORD ms) {
 bool TeardownTunSession(Session* ses) {
     if (!ses) return true;
     SetEvent(ses->session_stop);
+    // Обходные /32 снимаем первыми: они лежат на физическом линке, откат их
+    // не знает (в снимке их нет), а после выключения лишних маршрутов быть не
+    // должно. Делаем это до удаления адаптера, пока таблица ещё наша.
+    if (ses->bypass_cs_ready) {
+        std::vector<uint32_t> ips;
+        {
+            EnterCriticalSection(&ses->bypass_cs);
+            ips.swap(ses->bypass_ips);
+            LeaveCriticalSection(&ses->bypass_cs);
+        }
+        int removed = 0;
+        for (uint32_t ip : ips) {
+            if (RemoveBypassRouteAnywhere(ip, nullptr)) ++removed;
+        }
+        if (!ips.empty()) {
+            LogInfo(L"bypass: снято обходных /32: %d из %d", removed,
+                    (int)ips.size());
+        }
+        DeleteBypassFile();
+    }
     // Поток чтения висит в recv() на сокете канала пакетов, а
     // CancelSynchronousIo блокирующий recv не отменяет — будим shutdown().
     // Поток приёма TCP сам увидит session_stop (select с шагом 200 мс).
@@ -4150,6 +4370,8 @@ DWORD WINAPI PipeServerThread(LPVOID /*param*/) {
         ses->pipe = pipe;
         ses->session_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         InitializeCriticalSection(&ses->write_cs);
+        InitializeCriticalSection(&ses->bypass_cs);
+        ses->bypass_cs_ready = true;
         WintunApi* api = new WintunApi;
         std::wstring err;
         bool started = false;
@@ -4274,6 +4496,18 @@ DWORD WINAPI PipeServerThread(LPVOID /*param*/) {
             // не чаще раза в 5 с; без изменений — раз в 30 с.
             const bool due = lastCountsLog == 0 ||
                              now - lastCountsLog >= (changed ? 5000 : 30000);
+            // Список обходных /32 переписываем только когда он менялся:
+            // запись на диск на каждый новый сайт — лишняя работа.
+            if (ses->bypass_cs_ready && ses->bypass_dirty) {
+                std::vector<uint32_t> ips;
+                {
+                    EnterCriticalSection(&ses->bypass_cs);
+                    ips = ses->bypass_ips;
+                    ses->bypass_dirty = false;
+                    LeaveCriticalSection(&ses->bypass_cs);
+                }
+                WriteBypassFile(ips);
+            }
             if (due) {
                 LogInfo(L"tun: счётчики: из адаптера %I64u, в адаптер %I64u, "
                         L"кадров от клиента %I64u, клиенту %I64u, ошибок %I64u",
@@ -4306,6 +4540,8 @@ DWORD WINAPI PipeServerThread(LPVOID /*param*/) {
                 SetEvent(ses->session_stop);
             } else if (type == kFrameStart) {
                 SendStatusFrame(pipe, nullptr, 1, L"режим уже включён");
+            } else if (type == kFrameBypass) {
+                HandleBypassFrame(ses, payload);
             } else if (type == kFramePacket) {
                 ses->errors.fetch_add(1, std::memory_order_relaxed);
                 LogWarn(L"pipe: пакет в обход TCP-канала — отброшен");
@@ -5709,6 +5945,50 @@ bool Client::ping(std::wstring* error, int timeout_ms) {
             LeaveCriticalSection(&impl_->cs);
         }
     }
+}
+
+bool Client::bypass_ipv4(uint32_t ip_be, bool on, std::wstring* error,
+                        int timeout_ms) {
+    if (!is_connected()) {
+        if (error) *error = L"нет подключения к службе";
+        return false;
+    }
+    uint8_t req[5] = {(uint8_t)(on ? 1 : 0), 0, 0, 0, 0};
+    std::memcpy(req + 1, &ip_be, 4);
+    // Отправка — под тем же мьютексом, что и остальные команды. Ждём ответ
+    // уже без него, как в ping: иначе блокирующее чтение до 2 с держало бы
+    // мьютекс, и поток пакетов встал бы вместе с ним.
+    EnterCriticalSection(&impl_->cs);
+    bool sent = SendFrame(impl_->pipe, nullptr, kFrameBypass, req, sizeof(req));
+    LeaveCriticalSection(&impl_->cs);
+    if (!sent) {
+        if (error) *error = L"не удалось отправить запрос обхода";
+        return false;
+    }
+    ULONGLONG deadline = GetTickCount64() + (timeout_ms > 0 ? timeout_ms : 2000);
+    bool ok = false;
+    for (;;) {
+        ULONGLONG now = GetTickCount64();
+        DWORD remain = now < deadline ? (DWORD)(deadline - now) : 0;
+        if (!remain) {
+            if (error) *error = L"служба не ответила на запрос обхода";
+            break;
+        }
+        uint8_t type = 0;
+        std::vector<uint8_t> resp;
+        if (!ReadFrameTimeout(impl_->pipe, remain, &type, &resp)) {
+            if (error) *error = L"служба закрыла соединение (обход)";
+            break;
+        }
+        if (type == kFrameBypassAck && resp.size() >= 4) {
+            // Порт/статус/пинг в этот момент по pipe не приходят: ответ на
+            // обход — единственный, чего мы ждём. Чужой кадр пропускаем.
+            ok = resp[0] == 0;
+            if (!ok && error) *error = L"служба не смогла изменить маршрут";
+            break;
+        }
+    }
+    return ok;
 }
 
 bool Client::start(const std::vector<std::wstring>& server_ipv4,

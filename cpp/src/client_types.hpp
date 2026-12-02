@@ -111,6 +111,13 @@ struct State {
     std::chrono::steady_clock::time_point last_rotate{};
     bool bypass_global = true;
     bool insecure = true;
+    // TUN: что забирать в туннель. "rules" — только то, что проходит правила
+    // маршрутов («Забирает»: программы, сайты, адреса), остальное идёт
+    // напрямую с обычного IP; "all" — весь трафик компьютера, как раньше.
+    QString tun_mode = "rules";
+    // TUN, правила: что делать с адресом, для которого имя неизвестно (не
+    // было DNS-ответа). "chain" — вести через маршрут, "direct" — напрямую.
+    QString tun_unknown = "chain";
     bool api_touch = false;
     bool announce_now = false;
     bool enabled = false;

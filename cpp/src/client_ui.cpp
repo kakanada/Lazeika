@@ -761,6 +761,35 @@ public:
         tunHead->addWidget(tunToggle);
         tunState = new QLabel("Проверяю туннель…");
         tunState->setObjectName("muted");
+        // Что забирать в туннель. «Только по правилам» — как в обычном
+        // режиме: сайт из списка маршрута открывается с адреса сервера,
+        // остальное идёт напрямую, с обычного IP пользователя.
+        auto* tunModeRow = new QHBoxLayout;
+        auto* tunModeLabel = new QLabel("Забирать в туннель:");
+        tunModeLabel->setObjectName("muted");
+        tunModeBox = new QComboBox;
+        tunModeBox->addItem("только по правилам маршрута", "rules");
+        tunModeBox->addItem("весь трафик", "all");
+        tunModeBox->setToolTip(
+            "«Только по правилам» — через маршрут идёт то, что подходит под "
+            "«Забирает» (сайты и адреса маршрута), остальное открывается "
+            "напрямую, с обычного IP компьютера.\n"
+            "«Весь трафик» — через маршрут идёт всё, правила не действуют.");
+        tunUnknownBox = new QComboBox;
+        tunUnknownBox->addItem("через маршрут", "chain");
+        tunUnknownBox->addItem("напрямую", "direct");
+        tunUnknownBox->setToolTip(
+            "Что делать с адресом, для которого в этом сеансе не было "
+            "DNS-ответа (имя неизвестно): вести через маршрут или пустить "
+            "напрямую. Работает в режиме «только по правилам».");
+        auto* tunUnknownLabel = new QLabel("Неизвестное имя:");
+        tunUnknownLabel->setObjectName("muted");
+        tunModeRow->addWidget(tunModeLabel);
+        tunModeRow->addWidget(tunModeBox);
+        tunModeRow->addSpacing(8);
+        tunModeRow->addWidget(tunUnknownLabel);
+        tunModeRow->addWidget(tunUnknownBox);
+        tunModeRow->addStretch(1);
         tunHint = new QLabel("Туннель ещё не установлен.");
         tunHint->setObjectName("muted");
         tunHint->setWordWrap(true);
@@ -775,10 +804,22 @@ public:
         tunBtns->addWidget(tunRestoreBtn);
         tunBtns->addStretch(1);
         tunLay->addLayout(tunHead);
+        tunLay->addLayout(tunModeRow);
         tunLay->addWidget(tunState);
         tunLay->addLayout(tunBtns);
         tunLay->addWidget(tunHint);
         left->addWidget(tunCard);
+        // Начальные значения — из config.json (см. loadComboSettings).
+        tunModeBox->setCurrentIndex(
+            tunModeBox->findData(S ? S->tun_mode : QString("rules")));
+        if (tunModeBox->currentIndex() < 0) tunModeBox->setCurrentIndex(0);
+        tunUnknownBox->setCurrentIndex(
+            tunUnknownBox->findData(S ? S->tun_unknown : QString("chain")));
+        if (tunUnknownBox->currentIndex() < 0) tunUnknownBox->setCurrentIndex(0);
+        connect(tunModeBox, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                this, [this](int) { onTunModeChanged(); });
+        connect(tunUnknownBox, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                this, [this](int) { onTunModeChanged(); });
         connect(tunToggle, &QCheckBox::clicked, this, [this](bool on) { onTunToggle(on); });
         connect(tunInstallBtn, &QPushButton::clicked, this, [this] { onTunInstall(); });
         connect(tunRestoreBtn, &QPushButton::clicked, this, [this] { onTunRestore(); });
@@ -1379,6 +1420,33 @@ public:
         }
     }
 
+    // Режим туннеля: «только по правилам маршрута» или «весь трафик», и что
+    // делать с адресами без имени. Сохраняется в config.json сразу: выбор
+    // переживает перезапуск. На включённый туннель действует со следующего
+    // соединения — маршруты уже выданных /32 не трогаем.
+    void onTunModeChanged() {
+        if (!S || !tunModeBox || !tunUnknownBox) return;
+        const QString mode = tunModeBox->currentData().toString();
+        const QString unknown = tunUnknownBox->currentData().toString();
+        {
+            std::lock_guard<std::mutex> g(S->mu);
+            if (S->tun_mode == mode && S->tun_unknown == unknown) return;
+            S->tun_mode = mode;
+            S->tun_unknown = unknown;
+        }
+        save_state();
+        logm(mode == "all"
+                 ? QString("Туннель: режим «весь трафик» — через маршрут пойдёт "
+                           "всё, правила не действуют.")
+                 : QString("Туннель: режим «только по правилам» — через маршрут "
+                           "пойдёт то, что подходит под «Забирает», остальное "
+                           "напрямую."));
+        if (tunThreadRunning()) {
+            logm("Туннель: новый режим подхватится со следующих соединений; "
+                 "чтобы применить сразу — выключите и включите туннель.");
+        }
+    }
+
     // TUN выключен и сеть возвращена. Пока режим работал (особенно если сеть
     // «залипла»), таймер мог не обновить список серверов, флаги и пинги —
     // на экране оставался устаревший рендер. Принудительно перерисовываем.
@@ -1498,6 +1566,8 @@ public:
         box.setInformativeText(
             "Весь трафик компьютера пойдёт через выбранный маршрут.\n\n"
             "• Системный прокси на это время будет отключён, чтобы трафик не пошёл по кругу.\n"
+            "• Списки маршрута («Забирает»: программы, сайты, адреса) здесь не действуют — "
+            "через маршрут пойдёт и то, чего в них нет, например Яндекс Браузер.\n"
             "• В системе появится виртуальный сетевой адаптер — его увидят программы.\n"
             "• При выключении туннеля или выходе из приложения обычные настройки сети вернутся.");
         box.setStandardButtons(QMessageBox::Ok | QMessageBox::Cancel);
@@ -2992,7 +3062,10 @@ public:
             "Галочка «Включена» у маршрута отключает и снова включает его целиком, не удаляя настройки. "
             "Карточка «Забирает» показывает, что через маршрут пойдёт: программы, сайты и адреса.\n\n"
             "Переключатель «Туннель» направляет через маршрут весь трафик компьютера, не настраивая прокси в каждой программе. "
-            "Он работает, только когда подключение уже установлено и маршрут готов.\n\n"
+            "Он работает, только когда подключение уже установлено и маршрут готов. "
+            "В туннеле списки «Забирает» не действуют: через маршрут идёт всё подряд. "
+            "Когда туннель выключен, работает системный прокси: через маршрут идёт только перечисленное "
+            "в маршруте, остальное — напрямую.\n\n"
             "Журнал внизу показывает, что происходит. Время в журнале — по часам этого компьютера. "
             "Текст журнала можно выделять и копировать, он не пропадает при обновлении.");
         what->setObjectName("muted");
@@ -3638,6 +3711,8 @@ public:
     QLabel* tunState = nullptr;
     QLabel* tunHint = nullptr;
     QCheckBox* tunToggle = nullptr;
+    QComboBox* tunModeBox = nullptr;
+    QComboBox* tunUnknownBox = nullptr;
     QPushButton* tunInstallBtn = nullptr;
     QPushButton* tunRestoreBtn = nullptr;
     // Сторож TUN-потока (см. checkTunWatchdog). Возраст heartbeat считается от

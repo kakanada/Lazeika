@@ -103,6 +103,8 @@ void save_state() {
     int rotate_sec = 0;
     int mux_conn = 3;
     bool bypass = true, insecure = true;
+    QString mode;
+    QString unknown;
     {
         std::lock_guard<std::mutex> g(S->mu);
         servers = S->servers;
@@ -113,6 +115,8 @@ void save_state() {
         mux_conn = S->mux_conn;
         bypass = S->bypass_global;
         insecure = S->insecure;
+        mode = S->tun_mode;
+        unknown = S->tun_unknown;
     }
     std::vector<mpx::J> sarr, carr;
     for (const auto& s : servers) {
@@ -171,7 +175,10 @@ void save_state() {
                              {"rotate_sec", mpx::jnum(rotate_sec)},
                              {"mux_conn", mpx::jnum(mux_conn)},
                              {"bypass_global", mpx::jbool(bypass)},
-                             {"insecure_tls", mpx::jbool(insecure)}});
+                             {"insecure_tls", mpx::jbool(insecure)},
+                             // TUN: выборочная маршрутизация (задача 86).
+                             {"tun_mode", mpx::jstr(mode.toStdString())},
+                             {"tun_unknown", mpx::jstr(unknown.toStdString())}});
     QDir().mkpath(dataDir());
     QFile f(dataDir() + "/config.json");
     if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) f.write(root.dump().c_str());
@@ -266,6 +273,14 @@ void load_state() {
     if (S->mux_conn < 2) S->mux_conn = 2;
     if (S->mux_conn > 6) S->mux_conn = 6;
     if (j.get("bypass_global")) S->bypass_global = j.flag("bypass_global", true);
+    // TUN: «только по правилам» (по умолчанию) или «весь трафик». Незнакомое
+    // значение не ломает конфиг: остаётся поведение по умолчанию.
+    {
+        const QString mode = QString::fromStdString(j.str("tun_mode", "rules"));
+        S->tun_mode = (mode == "all") ? "all" : "rules";
+        const QString unknown = QString::fromStdString(j.str("tun_unknown", "chain"));
+        S->tun_unknown = (unknown == "direct") ? "direct" : "chain";
+    }
     if (S->reannounce < 15) S->reannounce = 15;
 }
 ServerInfo server_from_text(const QString& text) {

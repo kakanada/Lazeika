@@ -19,7 +19,7 @@
 | POST | `/admin/api/login` | `{"password":"..."}` | `200 {"ok":"1"}` и кука, либо `401`, либо `429` |
 | POST | `/admin/api/password` | `{"old":"...","new":"..."}` | смена пароля, новый не короче 8 символов |
 | GET, POST | `/admin/api/web-access` | `POST {"password":"..."}` | данные для входа в веб-панель; только с админ-ключом `X-API-Key` (без него или с чужим — `401`), короткий пароль — `400`, см. ниже |
-| GET, POST | `/admin/api/settings` | поля `display_name`, `domains`, `ips`, `public_port`, `connect_ip`, `profiles`, `allow_relay`, `allow_exit`, `cover_kind`, `cover_name`, `redirect_host`, `redirect_port`, `redirect_scheme`, `update_url` | текущие настройки узла. Только для чтения добавлены `version`, `os`, `uptime_seconds`, `swap_total_kb`, `swap_used_kb`, `domains_list`, `ips_list` |
+| GET, POST | `/admin/api/settings` | поля `display_name`, `domains`, `ips`, `public_port`, `connect_ip`, `profiles`, `allow_relay`, `allow_exit`, `cover_kind`, `cover_name`, `cover_listen_all`, `cover_mode`, `cover_ip_allow`, `cover_domain_allow`, `cover_country_allow`, `redirect_host`, `redirect_port`, `redirect_scheme`, `update_url` | текущие настройки узла. Только для чтения добавлены `version`, `os`, `uptime_seconds`, `swap_total_kb`, `swap_used_kb`, `domains_list`, `ips_list` |
 | GET, POST | `/admin/api/clients` | `{"username","password","note","slots"}` | список или новый клиент. У клиента есть `state` (`подключено`, `переподключается`, `ожидает`, `не подключено`), `ip`, `last_seen`, общий `up_bytes`/`down_bytes` и текущие `up_bps`/`down_bps`, гео `lat`/`lon`/`place`/`city`/`country`. У каждого слота — `public_id`, `key`, `label`, `admin_label`, `admin_note`, `name` (эффективное имя) |
 | POST | `/admin/api/clients/label` | `{"public_id":"slt_...","admin_label":"...","admin_note":"..."}` или `{"id":N,"admin_label":"...","admin_note":"..."}` | принудительное имя админа и/или локальная заметка. Пустая строка снимает значение. `admin_note` отдаётся только в админских ответах |
 | POST | `/admin/api/clients/delete` | `{"id":N}` | удалить клиента вместе с его слотами и цепочками, `{"ok":"1"}`; нет такого — `404` |
@@ -37,6 +37,31 @@
 настройки `domains` по одному. Строки `ips` и `domains` оставлены для старых
 страниц и клиентов.
 
+### Фильтр заглушки (кому отвечать сайтом, а кому молчать)
+
+Настройки живут в `/admin/api/settings` и применяются сразу после `POST`,
+без перезапуска службы:
+
+| Поле | Значение |
+|---|---|
+| `cover_listen_all` | `"1"` — отвечать всем (фильтр выключен), `"0"` — применять правила |
+| `cover_mode` | `allow` — отвечать только перечисленным, `deny` — всем, кроме перечисленных. Иное значение — `400` |
+| `cover_ip_allow` | адреса и подсети: одиночный IP, CIDR (`1.2.3.0/24`), можно с портом; по одному в строке или через запятую |
+| `cover_domain_allow` | домены по Host/SNI, поддомены учитываются (`example.com` покрывает `a.example.com`) |
+| `cover_country_allow` | коды стран (`RU`, `US`, `DE`, …); страна клиента определяется по IP через ip-api.com с кэшем — без внешней сети страна считается неизвестной и правило по ней не срабатывает |
+
+Как складываются признаки (по коду `cpp/src/cover.cpp`, вызовы в
+`cpp/src/server.cpp`, `tls_client`): проверок две, и обе должны пройти.
+
+1. Адрес: пропуск, если совпал список адресов **или** список стран (пустые
+   списки не мешают), в режиме `deny` — наоборот.
+2. Имя: пропуск, если домен из SNI попал в `cover_domain_allow` (с
+   поддоменами); пустой список доменов не мешает.
+
+То есть адрес/страна и домен складываются по «И», а адрес и страна между
+собой — по «ИЛИ». Запрос, не прошедший любую из проверок, не получает даже
+сертификат: соединение закрывается так, будто порт не слушается.
+
 ### Доступ к веб-панели
 
 `GET /admin/api/web-access` (заголовок `X-API-Key` с ключом управления,
@@ -46,8 +71,8 @@ unauthorized`:
 
 ```json
 {
-  "admin_url": "https://llight3d.ru:18443/admin",
-  "portal_url": "https://llight3d.ru:18443/portal",
+  "admin_url": "https://vps3.llight3d.ru:18443/admin",
+  "portal_url": "https://vps3.llight3d.ru:18443/portal",
   "login": "admin",
   "api_key": "<ключ управления этого узла>",
   "key": "<то же значение, старое имя поля>",

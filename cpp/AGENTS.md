@@ -11,7 +11,7 @@
 | Часть | Файлы | Правило |
 |---|---|---|
 | Сервер | `src/server.cpp` (точка входа) и модули `src/*.cpp`/`*.hpp` (`app`, `net`, `chains`, `proxy_h2`, `admin_api`, `portal`, `update`, …), `src/wire.cpp`, `src/crypto.cpp`, `src/store.cpp`, `src/h2client.cpp` | Рабочий, можно менять для нужд телефона |
-| Windows-клиент | `src/desktop.cpp` (точка входа, только разбор argv) и модули `src/client_*.cpp` (`client_ui`, `client_tun`, `client_chains`, `client_mask`, `client_sysproxy`, `client_settings`, `client_flows`, `client_log`, `client_api`, `client_version`), `build-win/myproxy.exe` | Правится по прямой просьбе пользователя |
+| Windows-клиент | `src/desktop.cpp` (точка входа, только разбор argv) и модули `src/client_*.cpp` (`client_ui`, `client_tun`, `client_chains`, `client_mask`, `client_sysproxy`, `client_settings`, `client_flows`, `client_log`, `client_api`, `client_version`), `src/tun_stack.cpp` (userspace TCP/UDP/DNS), `src/tun_helper.cpp` (служба `LazeykaTun`), `build-win/myproxy.exe` | Правится по прямой просьбе пользователя |
 
 Сервер развёрнут на трёх узлах. Go-код в `cmd/` и `internal/` — ранний
 legacy, не развивать.
@@ -53,10 +53,17 @@ Windows-клиент собирается на этом компьютере:
 
 Узлы:
 
-- 1 — `vm33512.vpsone.xyz` / `185.164.163.90`, пользователь `agent`;
-- 2 — `85.209.194.33` без домена в DNS, TLS-имя `llight3d.ru`,
-  пользователь `agent` (ключ `85.209.194.33_agent`);
-- 3 — `llight3d.ru` / `45.83.26.150`, пользователь `agent`.
+- 1 — `vps1.llight3d.ru` / `185.164.163.90`, пользователь `agent`
+  (прежнее имя `vm33512.vpsone.xyz` из сертификата убрано, по нему TLS
+  уже не подтверждается);
+- 2 — `vps2.llight3d.ru` / `85.209.194.33`, пользователь `agent`
+  (ключ `85.209.194.33_agent`); там же внутренний сайт «Змейка» на
+  `127.0.0.1:8443`, снаружи закрыт;
+- 3 — `llight3d.ru` / `45.83.26.150`, пользователь `agent`; сертификат
+  покрывает ещё `www.llight3d.ru` и `vps3.llight3d.ru`.
+
+Сертификаты Let's Encrypt на всех трёх узлах действуют до 01.03.2027:
+на узлах 1–2 продлеваются через acme.sh, на узле 3 — через certbot.
 
 Узел 3 раздаёт обновления ПО (`/api/v1/release`), остальные обновляются из
 админки через `~/myproxy/data/update-self.sh`.
@@ -79,8 +86,11 @@ sudo systemctl start myproxy
 Перезапускать только `myproxy`.
 
 **Не трогать nginx, xray и порт 443.** Не менять чужие сайты, сертификаты и
-системные службы. На узле 1 для tcp/18443 стоит MSS 500; правило не в
-systemd и после перезагрузки пропадает — не «исправляйте» его без задачи.
+системные службы. Отдельно на VPS 2: внутренний сайт «Змейка» (`/var/www/sneak`,
+`/etc/nginx/conf.d/sneak-8443.conf`, `listen 127.0.0.1:8443`) не открывать
+наружу и не переписывать — `ufw deny 8443` должен остаться. На узле 1 для
+tcp/18443 стоит MSS 500; правило не в systemd и после перезагрузки
+пропадает — не «исправляйте» его без задачи.
 
 Без прямой просьбы пользователя на боевые узлы не выкладывать и службу не
 перезапускать. Сначала сборка и локальная проверка, потом вопрос.

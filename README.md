@@ -1,50 +1,124 @@
-# myproxy
+# Лазейка (myproxy)
 
-Личная децентрализованная прокси-сеть: автономные Docker-узлы, цепочки на клиенте, маскировка под HTTPS-сайт, Windows TUN/SOCKS + watchdog.
+Своя сеть обхода ограничений: клиент заворачивает трафик в HTTPS/HTTP2 и
+собственный протокол MPX1, цепочка из нескольких узлов передаёт его дальше,
+последний узел выходит в интернет. Готовые VPN/прокси-протоколы (VLESS,
+Reality, VMess, Hysteria и подобные) не используются — только собственная
+оболочка MPX1.
 
-Домены подставляются позже. Пока узлы поднимаются с self-signed TLS (`insecure_tls` на клиенте).
+Проект личный: три VPS, один владелец. Всё описание — по-русски.
 
-## Состав
+## Что в репозитории
 
-| Бинарь | Назначение |
-|--------|------------|
-| `myproxy-server` | Узел: decoy-сайт, панели, цепочки, выход в интернет |
-| `myproxy-client` | Консольный клиент (SOCKS5, локальное API) |
-| `myproxy-watchdog` | Следит за клиентом, чинит маршруты, перезапускает |
+| Часть | Где | Что делает |
+|---|---|---|
+| Сервер узла (C++/Qt6) | `cpp/src/server.cpp` + модули `cpp/src/*.cpp` | TLS на `:18443`, HTTP/2, MPX1, цепочки, слоты, админ-API, кабинет, заглушка, раздача обновлений |
+| Windows-клиент | `cpp/src/desktop.cpp` + модули `cpp/src/client_*.cpp`, `cpp/build-win/` | окно, цепочки, системный прокси, TUN (Wintun), маскировка |
+| Android-клиент | `android/` (Kotlin, `ru.lazeyka.app`) | VpnService, выборочная маршрутизация, обновление из приложения |
+| Android-админка | `android-admin/` (Kotlin, `ru.lazeyka.panel`) | управление узлами с телефона: обзор, серверы, клиенты, подключения, фильтр, веб-панель |
+| Веб-панель и кабинет | `web/panel/`, `cpp/src/portal.cpp` | админка узла в браузере (три темы) и кабинет пользователя |
+| Установка узла с нуля | `server-kit/` | `install.sh`, юнит systemd, страницы, проверки — без секретов |
+| Документация | `docs/` | протокол, архитектура, развёртывание, клиенты, передача проекта |
 
-## Сервер
+Legacy: `cmd/`, `internal/`, `web/embed.go`, `Dockerfile`, `docker-compose.yml`
+— ранний Go-сервер и Docker-план. Рабочий сервер — C++. Этим каталогам не
+следовать.
 
-```bash
-docker compose up -d --build
+## Текущие версии
+
+| Компонент | Версия | Где задаётся |
+|---|---|---|
+| Сервер | 0.5.11 | `cpp/src/update.cpp` (`kServerVersion`), `server-kit/VERSION` |
+| ПК-клиент | 01.89 | `cpp/build-win/app_version.h` (`APP_VERSION`), счётчик `cpp/src/app_build.txt` |
+| Android-клиент | 0.9 / код 8 | `android/app/build.gradle.kts` |
+| Android-админка | 0.21 / код 21 | `android-admin/app/build.gradle.kts` |
+
+Версия сервера на всех трёх узлах — 0.5.11; клиент 0.9/8 и админка 0.21/21
+раздаются всеми узлами через `/api/v1/app/*` и `/api/v1/admin-app/*`.
+
+## Узлы и адреса
+
+| Узел | IP | Имена | Роль |
+|---|---|---|---|
+| VPS 1 | 185.164.163.90 | `vps1.llight3d.ru` | обычный узел |
+| VPS 2 | 85.209.194.33 | `vps2.llight3d.ru` | узел; там же внутренний сайт «Змейка» на `:127.0.0.1:8443` |
+| VPS 3 | 45.83.26.150 | `llight3d.ru`, `www.llight3d.ru`, `vps3.llight3d.ru` | источник обновлений ПО (`/api/v1/release`) |
+
+Порт службы — `:18443` по TLS (менять нельзя без прямой просьбы). Порт 443,
+nginx и xray на узлах не трогаются. Сертификаты Let's Encrypt продлены до
+1 марта 2027.
+
+## Сборка
+
+### Сервер (собирается на Linux-узле, не на Windows)
+
+```sh
+cd ~/myproxy-cpp/cpp
+make -j1
 ```
 
-- Сайт / панель: `https://<host>/` и `/admin`, `/portal`
-- Management API: `http://127.0.0.1:9090/v1/...` заголовок `X-API-Key`
-- Пароль админа: `server-data/admin.password` (только при первом старте)
-- Ключ API: `server-data/management.key` (не коммитить)
+Нужны OpenSSL, SQLite, pthread и Qt6 Core (`qt6-base-dev` при сборке,
+`libqt6core6` в рантайме). `-j1` — не случайность: на узлах мало памяти.
 
-Создать клиента: админка или
+Установка узла с нуля — `server-kit/README.md`; порядок выкладки —
+`cpp/AGENTS.md`; подробности — `docs/РАЗВЁРТЫВАНИЕ.md`.
 
-```bash
-curl -k -H "X-API-Key: $(cat server-data/management.key)" \
-  -H "Content-Type: application/json" \
-  -d '{"username":"u","password":"p","note":"me","slots":2}' \
-  http://127.0.0.1:9090/v1/clients
-```
-
-## Клиент (Windows)
+### Windows-клиент
 
 ```powershell
-.\bin\myproxy-watchdog.exe
-# или напрямую:
-.\bin\myproxy-client.exe -import key.txt
+$env:PATH = 'C:\Qt\Tools\mingw1310_64\bin;' + $env:PATH
+cmake --build cpp\build-win --config Release
 ```
 
-SOCKS5: `127.0.0.1:1080`  
-Локальное API: `http://127.0.0.1:1874/v1/status` с `X-API-Key` из `%AppData%\myproxy\management.key`
+Перед линковкой остановить работающий `myproxy.exe`. Рядом с бинарником
+должны лежать `wintun.dll` и TLS-бэкенд Qt (`build-win/tls/*`).
 
-Watchdog снимает снимок маршрутов, при падении клиента восстанавливает интернет и запускает клиент снова. Чистое завершение клиента (`Ctrl+C` / `/v1/disconnect`) гасит watchdog.
+### Android-клиент и админка
 
-## Решения по протоколу
+```powershell
+$env:JAVA_HOME = 'F:\my_proxy\tools\jdk-17.0.21.1+2'
+& C:\gradle-8.10.2\bin\gradle.bat -p F:\my_proxy\android assembleDebug --console=plain
+& C:\gradle-8.10.2\bin\gradle.bat -p F:\my_proxy\android-admin assembleRelease --console=plain
+```
 
-См. `docs/DECISIONS.md`.
+APK: `android/app/build/outputs/apk/debug/app-debug.apk`,
+`android-admin/app/build/outputs/apk/release/app-release.apk`. Установка — на
+эмулятор (`C:\asdk`, AVD `lazeyka33`, adb `F:\my_proxy\tools\platform-tools\adb.exe`);
+на реальный телефон — только по прямой просьбе владельца.
+
+Подписи: клиент — отладочный ключ (`debuggable=true`, ключ и флаг
+согласованы), админка — свой release-ключ `CN=Lazeyka` плюс
+`SigningCertificateLineage` со старым ключом, чтобы обновление ставилось
+поверх всех прежних версий. Порядок выпуска —
+`docs/ОБНОВЛЕНИЯ-ПРИЛОЖЕНИЙ.md`.
+
+## Где релизы
+
+- Android-клиент и Android-админка: <https://github.com/kakanada/lazeyka-mobile>
+  (теги `vX.Y`, ассеты `lazeyka-*.apk`).
+- Windows-клиент и TUN-служба: <https://github.com/kakanada/lazeyka-desktop>.
+- Сервер и установка узла: <https://github.com/kakanada/Lazeika> (этот
+  репозиторий; архив `server-kit/` — в релизах).
+
+Внутри сети обновления раздаются не с GitHub, а с узлов: `/api/v1/version`,
+`/api/v1/release` (+`.sha256`), `/api/v1/app/version|release.apk`,
+`/api/v1/admin-app/version|release.apk`.
+
+## С чего начать чтение
+
+1. `docs/АГЕНТАМ.md` — передача проекта: состояние, версии, как обновлять.
+2. `docs/состояние.txt` — что где лежит, узлы, ограничения.
+3. `docs/РАЗРАБОТКА.md` — архитектура сервера, модули, MPX1.
+4. `docs/протокол-общения.txt` — байты протокола.
+5. `docs/РАЗВЁРТЫВАНИЕ.md` — установка узла, обновление, бэкап.
+6. `docs/ДОСТУП.md` — адреса панелей и как войти (без паролей).
+
+Правила для агентов — `AGENTS.md`, `android/AGENTS.md`, `cpp/AGENTS.md`.
+
+## Безопасность
+
+Пароли, SSH-ключи и содержимое `ДОСТУП.txt`, `secrets/`, `state.json` с
+телефона не публикуются. `management.key` узла равносилен паролю веб-панели:
+`/admin/api/web-access` отдаёт пароль администратора открытым текстом по
+этому ключу. Сборочные каталоги, логи и скрипты с живыми паролями в git не
+попадают (`.gitignore`, раздел 6 в `AGENTS.md`).

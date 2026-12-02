@@ -32,7 +32,7 @@ root-доступом и открытым входящим портом `18443/t
 ```sh
 # на сервере, от root
 sudo apt-get update && sudo apt-get install -y git
-git clone <адрес-репозитория> lazeyka && cd lazeyka/server-kit
+git clone https://github.com/kakanada/Lazeika.git lazeyka && cd lazeyka/server-kit
 sudo bash install.sh
 ```
 
@@ -70,7 +70,7 @@ sudo apt-get install -y build-essential pkg-config libssl-dev libsqlite3-dev \
 ### 3.2. Сборка
 
 ```sh
-git clone <адрес-репозитория> lazeyka
+git clone https://github.com/kakanada/Lazeika.git lazeyka
 cd lazeyka/cpp
 make -j1                 # именно -j1: на маленьких VPS параллельная сборка падает
 ls -l build/myproxy-server

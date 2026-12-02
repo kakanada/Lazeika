@@ -192,6 +192,21 @@
         <item name="android:textColor">@color/muted</item>
     </style>
 
+    <!-- Чип уровня в «Журнале»: высота как у клиентского чипа (48dp = 126 px)
+         и его поля 8dp сверху и снизу, чтобы при крупном системном шрифте
+         плашка росла, а не обрезала слово. Отдельный стиль, потому что
+         Widget.Lazeyka.Button.Chip носят ещё кнопки карты в «Подключениях»,
+         им такая высота не нужна. -->
+    <style name="Widget.Lazeyka.Button.Level" parent="Widget.Lazeyka.Button.Secondary">
+        <item name="android:textSize">12sp</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="android:paddingLeft">12dp</item>
+        <item name="android:paddingRight">12dp</item>
+        <item name="android:paddingTop">8dp</item>
+        <item name="android:paddingBottom">8dp</item>
+        <item name="android:textColor">@color/muted</item>
+    </style>
+
     <style name="TextAppearance.Lazeyka.PageTitle" parent="TextAppearance.Material3.TitleLarge">
         <item name="android:textSize">20sp</item>
         <item name="android:textStyle">bold</item>

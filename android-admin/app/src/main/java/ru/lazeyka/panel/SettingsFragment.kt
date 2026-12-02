@@ -17,9 +17,9 @@ import ru.lazeyka.panel.databinding.FragmentSettingsBinding
  * карточке — заголовок, пояснение и кнопка во всю ширину (главное действие
  * янтарное, второстепенные — плашкой с рамкой).
  *
- * Раньше тема, обновление, справка, веб-панель и фильтр были отдельными
- * пунктами шторки — теперь шторка совпадает с клиентской: шесть разделов.
- * Логика экранов не менялась: карточки просто открывают прежние экраны.
+ * «Фильтр» и «Веб-панель» раньше были здесь карточками, теперь это снова
+ * отдельные пункты шторки: задачи частые, и лишний шаг через «Настройки» был
+ * ни к чему. Здесь остались тема, обновление, справка и обучение.
  */
 class SettingsFragment : BaseFragment(R.layout.fragment_settings) {
 
@@ -47,10 +47,9 @@ class SettingsFragment : BaseFragment(R.layout.fragment_settings) {
         b.content.removeAllViews()
         b.content.addView(themeCard(ctx))
         b.content.addView(updateCard(ctx))
-        b.content.addView(helpCard(ctx))
+        // Порядок карточек — как в клиенте: обновление, обучение, справка.
         b.content.addView(tourCard(ctx))
-        b.content.addView(webCard(ctx))
-        b.content.addView(filterCard(ctx))
+        b.content.addView(helpCard(ctx))
     }
 
     // ── карточки ──────────────────────────────────────────────────────────
@@ -84,6 +83,14 @@ class SettingsFragment : BaseFragment(R.layout.fragment_settings) {
             (activity as? MainActivity)?.openScreenFrom(R.id.nav_settings, R.id.nav_update)
         }
         box.addView(open)
+        // Строка состояния — как в клиенте: объясняет, что делает кнопка.
+        box.addView(
+            note(
+                ctx,
+                "Нажмите «Обновить», чтобы проверить, есть ли новая версия.",
+                10,
+            ),
+        )
         return wrap(ctx, box)
     }
 
@@ -101,17 +108,11 @@ class SettingsFragment : BaseFragment(R.layout.fragment_settings) {
         box.addView(
             note(
                 ctx,
-                "Приложение управляет вашими серверами. Настройки и ключи хранятся на телефоне " +
-                    "в зашифрованном виде; часы телефона приложение не меняет.",
+                "Телефон соединяется с вашими серверами. Если приложение закроется, " +
+                    "интернет останется обычным. Часы телефона не меняются.",
                 8,
             ),
         )
-
-        val more = action(ctx, "Подробнее о разделах", primary = true)
-        more.setOnClickListener {
-            (activity as? MainActivity)?.openScreenFrom(R.id.nav_settings, R.id.nav_help)
-        }
-        box.addView(more)
 
         val github = action(ctx, "Скачать и обновления на GitHub", primary = false)
         github.setOnClickListener { openUrl(ctx, GITHUB_URL) }
@@ -124,6 +125,15 @@ class SettingsFragment : BaseFragment(R.layout.fragment_settings) {
                 10,
             ),
         )
+
+        // Своя страница справки есть только у админки — в клиенте на её месте
+        // карточка выше. Держим её второстепенной кнопкой, чтобы основная
+        // карточка выглядела ровно как клиентская.
+        val more = action(ctx, "Подробнее о разделах", primary = false)
+        more.setOnClickListener {
+            (activity as? MainActivity)?.openScreenFrom(R.id.nav_settings, R.id.nav_help)
+        }
+        box.addView(more)
         return wrap(ctx, box)
     }
 
@@ -132,7 +142,7 @@ class SettingsFragment : BaseFragment(R.layout.fragment_settings) {
         box.addView(
             note(
                 ctx,
-                "Короткий тур по приложению: что за кнопки и разделы, простыми словами. " +
+                "Короткий тур по приложению: что за кнопки и вкладки, простыми словами. " +
                     "Его можно пройти сколько угодно раз.",
                 0,
             ),
@@ -144,55 +154,15 @@ class SettingsFragment : BaseFragment(R.layout.fragment_settings) {
         return wrap(ctx, box)
     }
 
-    private fun webCard(ctx: Context): View {
-        val box = cardBox(ctx, "Веб-панель")
-        box.addView(
-            note(
-                ctx,
-                "Адреса панели и кабинета, пароль для входа и ключ администратора — чтобы " +
-                    "войти в панель узла с компьютера.",
-                0,
-            ),
-        )
-        val web = action(ctx, "Веб-панель", primary = true)
-        web.tag = "tour-web"
-        web.setOnClickListener {
-            (activity as? MainActivity)?.openScreenFrom(R.id.nav_settings, R.id.nav_webaccess)
-        }
-        box.addView(web)
-        return wrap(ctx, box)
-    }
-
-    private fun filterCard(ctx: Context): View {
-        val box = cardBox(ctx, "Фильтр")
-        box.addView(
-            note(
-                ctx,
-                "Какие адреса узел пропускает дальше по цепочке, а какие открывает сам. " +
-                    "Списки хранятся на сервере.",
-                0,
-            ),
-        )
-        val filter = action(ctx, "Фильтр", primary = true)
-        filter.setOnClickListener {
-            (activity as? MainActivity)?.openScreenFrom(R.id.nav_settings, R.id.nav_filter)
-        }
-        box.addView(filter)
-        return wrap(ctx, box)
-    }
-
     // ── помощники ─────────────────────────────────────────────────────────
 
     /** Карточка с заголовком и местом под содержимое. */
     private fun cardBox(ctx: Context, title: String): LinearLayout {
         val box = Ui.cardBox(ctx)
-        // Заголовок карточки — те же 15sp полужирным, что у section() в клиенте.
-        box.addView(
-            Ui.text(ctx, title, 15f, R.color.text).apply {
-                typeface = Typeface.DEFAULT_BOLD
-                setPadding(0, 0, 0, Ui.dp(ctx, 6))
-            },
-        )
+        // Заголовок карточки — ровно клиентский section(): 15sp полужирным и
+        // его поля (16dp сверху, 6dp снизу). Без верхнего поля заголовок
+        // выходил 68 px против 110 px у клиента.
+        box.addView(Ui.section(ctx, title))
         return box
     }
 

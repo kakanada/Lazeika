@@ -14,17 +14,17 @@
         android:paddingEnd="16dp"
         android:paddingBottom="28dp">
 
-        <!-- Сервер меняется одной кнопкой в шторке: отдельные «Сменить» и
-             «Обновить» здесь не нужны — список обновляется сам при возврате
-             на экран. -->
-        <TextView
-            android:id="@+id/server_label"
+        <!-- Сервер меняется здесь же: кнопка показывает активный узел, по
+             нажатию открывается общий диалог выбора. Спускаться в шторку за
+             этим больше не нужно; списки после смены приходят с нового узла. -->
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/server_pick"
+            style="@style/Widget.Lazeyka.Button.Secondary"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:ellipsize="end"
-            android:maxLines="1"
-            android:text="@string/server"
-            android:textAppearance="@style/TextAppearance.Lazeyka.CardTitle" />
+            android:tag="tour-filter-server"
+            android:text="@string/switch_server"
+            android:textAllCaps="false" />
 
         <TextView
             android:layout_width="match_parent"

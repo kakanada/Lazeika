@@ -3,15 +3,27 @@ package ru.lazeyka.panel
 import android.view.View
 import ru.lazeyka.panel.databinding.FragmentFilterBinding
 
-/** Фильтр на узле: какие адреса проходят через цепочку, а какие нет. */
+/**
+ * Фильтр на узле: какие адреса проходят через цепочку, а какие нет.
+ *
+ * Активный сервер меняется тут же, вверху экрана: кнопка с именем узла
+ * открывает общий диалог выбора (тот же, что в шторке). После смены списки
+ * перечитываются с нового узла — в меню за этим ходить не нужно.
+ */
 class FilterFragment : BaseFragment(R.layout.fragment_filter) {
 
     private lateinit var b: FragmentFilterBinding
     private var server: Server? = null
 
+    /** С какого узла сейчас показаны списки: по нему понимаем, что сервер сменился. */
+    private var shownServerId: String? = null
+
     override fun onReady(view: View) {
         b = FragmentFilterBinding.bind(view)
         b.save.setOnClickListener { save() }
+        b.serverPick.setOnClickListener {
+            (activity as? MainActivity)?.pickServer { reloadAfterSwitch() }
+        }
     }
 
     override fun onResume() {
@@ -24,20 +36,44 @@ class FilterFragment : BaseFragment(R.layout.fragment_filter) {
         val s = Store.activeServer()
         server = s
         if (s == null) {
-            b.serverLabel.text = "Сервер не выбран"
+            shownServerId = null
+            b.serverPick.text = "Сервер не выбран"
             b.status.text = getString(R.string.no_servers)
             return
         }
-        b.serverLabel.text = s.name
+        b.serverPick.text = "Сервер: ${s.name} · ${s.host} · сменить"
         b.status.text = "Загрузка…"
-        requestWithTrust(s, { Api.filter(it) }) { f ->
+        shownServerId = s.id
+        requestWithTrust(s, { Api.filter(it) }, { f ->
             if (!isAdded) return@requestWithTrust
+            // Пока запрос шёл, сервер могли сменить ещё раз — чужие списки
+            // в поля не пишем, иначе они перекроют уже загруженные новые.
+            if (shownServerId != s.id) return@requestWithTrust
             b.passDomains.setText(f.passDomains)
             b.passIps.setText(f.passIps)
             b.exitDomains.setText(f.exitDomains)
             b.exitIps.setText(f.exitIps)
             b.status.text = "Правил: проходящих — ${f.passRules} · исходящих — ${f.exitRules}"
-        }
+        }, { e ->
+            if (!isAdded) return@requestWithTrust
+            if (shownServerId != s.id) return@requestWithTrust
+            b.status.text = "Не удалось: " + Ui.errorText(e)
+        })
+    }
+
+    /**
+     * Перечитать фильтр после смены сервера: старые списки сразу гасим, чтобы
+     * не выдать правила одного узла за правила другого, а новые придут с
+     * выбранного.
+     */
+    private fun reloadAfterSwitch() {
+        if (!isAdded || !::b.isInitialized) return
+        b.passDomains.setText("")
+        b.passIps.setText("")
+        b.exitDomains.setText("")
+        b.exitIps.setText("")
+        b.status.text = "Загрузка…"
+        refresh()
     }
 
     private fun save() {

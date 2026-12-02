@@ -1019,6 +1019,16 @@ void announce_all() {
         S->status = "Соберите маршрут";
         return;
     }
+    // Все цепочки выключены пользователем: подключать нечего, и это не ошибка.
+    bool anyEnabled = false;
+    for (const auto& c : chains)
+        if (c.enabled) { anyEnabled = true; break; }
+    if (!anyEnabled) {
+        muxCloseAll();
+        std::lock_guard<std::mutex> g(S->mu);
+        S->status = "Все маршруты выключены";
+        return;
+    }
     auto now = std::chrono::steady_clock::now();
     for (auto& c : chains) {
         if (!c.enabled || c.hops.empty()) continue;
@@ -1085,9 +1095,11 @@ void announce_all() {
                 dst.status = src.status;
                 dst.hops = src.hops;
             }
-            if (src.ready) any = true;
-            if (src.degraded) deg = true;
-            if (!src.ready) bad = true;
+            if (src.enabled) {
+                if (src.ready) any = true;
+                if (src.degraded) deg = true;
+                if (!src.ready) bad = true;
+            }
         }
         if (any && deg) S->status = "Работает нестабильно";
         else if (any) S->status = "Маршрут готов";

@@ -716,7 +716,7 @@ public:
         top->addStretch(1);
         themeBtn = new QPushButton("Светлая тема");
         themeBtn->setObjectName("ghost");
-        themeBtn->setToolTip("Сменить оформление окна на светлое или тёмное.");
+        themeBtn->setToolTip("Переключить окно на светлое оформление.");
         mapBtn = new QPushButton("Карта");
         mapBtn->setObjectName("ghost");
         mapBtn->setToolTip("Открыть карту: где находятся серверы, через которые выходит трафик.");
@@ -790,17 +790,19 @@ public:
         auto* serverTitle = new QLabel("Серверы");
         serverTitle->setObjectName("cardTitle");
         serverTitle->setToolTip("Серверы, из которых собираются звенья маршрутов. Правый щелчок добавляет или удаляет сервер. Сам список маршрут не меняет.");
-        servers = new QTableWidget(0, 4);
+        servers = new QTableWidget(0, 5);
         servers->setObjectName("servers");
         servers->setAttribute(Qt::WA_StyledBackground, true);
-        servers->setHorizontalHeaderLabels({"Флаг", "Название", "Состояние", "Отклик"});
+        servers->setHorizontalHeaderLabels({"Флаг", "Название и домен", "Состояние", "Отклик", "Проверка"});
         servers->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
         servers->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
         servers->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Fixed);
         servers->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Fixed);
+        servers->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Fixed);
         servers->setColumnWidth(0, 52);
         servers->setColumnWidth(2, 96);
         servers->setColumnWidth(3, 68);
+        servers->setColumnWidth(4, 104);
         servers->horizontalHeader()->setStretchLastSection(false);
         servers->verticalHeader()->hide();
         servers->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -811,16 +813,18 @@ public:
         servers->setTextElideMode(Qt::ElideRight);
         servers->setIconSize(QSize(28, 20));
         servers->setContextMenuPolicy(Qt::CustomContextMenu);
-        servers->setToolTip("Правый щелчок: добавить сервер из буфера обмена, файла или текста либо удалить выбранный.");
+        servers->setToolTip("Правый щелчок: добавить сервер из буфера обмена, файла или текста или удалить выбранный. Кнопка «Пингануть» проверяет связь сразу, не дожидаясь автоопроса.");
         if (auto* flagHead = servers->horizontalHeaderItem(0)) flagHead->setToolTip("Страна, где находится сервер");
+        if (auto* nameHead = servers->horizontalHeaderItem(1)) nameHead->setToolTip("Название сервера, рядом — его доменное имя. Полное описание домена видно во всплывающей подсказке");
         if (auto* stateHead = servers->horizontalHeaderItem(2)) stateHead->setToolTip("Зелёный — сервер отвечает, красный — нет ответа");
-        if (auto* pingHead = servers->horizontalHeaderItem(3)) pingHead->setToolTip("Проверка связи через открытое соединение узла; новое подключение — только если его ещё нет");
+        if (auto* pingHead = servers->horizontalHeaderItem(3)) pingHead->setToolTip("Время ответа сервера. Проверяется через уже открытое соединение; новое открывается, только если его ещё нет");
+        if (auto* nowHead = servers->horizontalHeaderItem(4)) nowHead->setToolTip("Проверить связь с сервером прямо сейчас и сразу увидеть результат");
         serverLay->addWidget(serverTitle);
         serverLay->addWidget(servers, 1);
         timeZoneBox = new QComboBox;
         timeZoneBox->setObjectName("field");
         timeZoneBox->setIconSize(QSize(22, 16));
-        timeZoneBox->setToolTip("Пока компьютер подключён, он показывает время и страну выбранного сервера. Пункт «Местное время» ничего не меняет.");
+        timeZoneBox->setToolTip("Пока компьютер подключён, время и страна берутся у выбранного сервера или цепочки. Пункт «Местное время» ничего не меняет, а «По текущему серверу» следует за тем сервером, через который идёт трафик.");
         serverLay->addWidget(timeZoneBox);
         left->addWidget(serverCard, 1);
         body->addLayout(left, 2);
@@ -922,6 +926,9 @@ public:
         }
         syncWidgets();
         uiGen++;
+        // Время «по цепочке»: окно знает, какой сервер последний в цепочке,
+        // и отдаёт его страну модулю маскировки.
+        setChainTimeProfileResolver([this](int uid) { return chainPlaceProfile(uid); });
 
         geoNet = new QNetworkAccessManager(this);
         geoNet->setProxy(QNetworkProxy::NoProxy);
@@ -988,6 +995,7 @@ public:
             // выходным узлом. При ротации серверов профиль переключается сам.
             QString prof;
             { std::lock_guard<std::mutex> g(settingsMu); prof = GSettings.timeProfile.trimmed(); }
+            if (on && prof.startsWith("chain:")) maybeApplyChainTime();
             if (on && prof == "auto") {
                 QString key;
                 {
@@ -1048,7 +1056,7 @@ public:
                 if (tst.dirty)
                     logm("Туннель: прошлый сеанс мог не вернуть обычные настройки сети. Нажмите «Восстановить сеть».");
                 else if (tst.tunnel_active)
-                    logm("Туннель: он ещё включён, а приложение уже нет. Обычные настройки сети вернутся автоматически.");
+                    logm("Туннель: он включён, а приложение уже закрывалось. Обычные настройки сети вернутся автоматически.");
             }
         }
         startTimer(400);
@@ -1739,6 +1747,7 @@ public:
         if (mapDlg) mapDlg->setStyleSheet(styleSheet());
         if (rateChart) rateChart->setDark(dark);
         themeBtn->setText(dark ? "Светлая тема" : "Тёмная тема");
+        themeBtn->setToolTip(dark ? "Переключить окно на светлое оформление." : "Переключить окно на тёмное оформление.");
     }
 
     void pullOptions() {
@@ -1808,6 +1817,25 @@ public:
         return -1;
     }
 
+    // Название сервера и рядом — доменное имя: по нему узел отвечает и оно
+    // нужно при обращении в поддержку, а в первом столбце места мало.
+    QString serverLabel(const ServerInfo& s) const {
+        const QString title = s.title();
+        const QString dom = s.domains.isEmpty() ? QString() : s.domains.first().trimmed();
+        if (dom.isEmpty() || dom.compare(title, Qt::CaseInsensitive) == 0) return title;
+        return title + "  ·  " + dom;
+    }
+
+    QString serverTip(const ServerInfo& s) const {
+        QStringList lines;
+        if (!s.name.trimmed().isEmpty()) lines << QString("Название: ") + s.name.trimmed();
+        if (!s.domains.isEmpty()) lines << QString("Домен: ") + s.domains.join(", ");
+        if (!s.connect_ip.trimmed().isEmpty()) lines << QString("Адрес для подключения: ") + s.connect_ip.trimmed();
+        if (!s.slot.isEmpty()) lines << QString("Ключ: ") + s.slot;
+        if (lines.isEmpty()) lines << QString("Домен не указан");
+        return lines.join("\n");
+    }
+
     void paintServerRow(int row, const ServerInfo& s) {
         QString key = serverKey(s);
         const SrvLive live = serverLive.value(key);
@@ -1817,28 +1845,52 @@ public:
         flag->setIcon(QIcon(flagIcon(live.cc)));
         flag->setToolTip(live.country.isEmpty() ? "Страна ещё не определена" : live.country);
         mark(flag);
-        auto* name = new QTableWidgetItem(s.title());
-        QString tip = s.domains.join(", ");
-        if (!s.connect_ip.trimmed().isEmpty())
-            tip += (tip.isEmpty() ? QString() : QString("\n")) + QString("Прямой адрес: ") + s.connect_ip.trimmed();
-        if (!s.slot.isEmpty()) tip += (tip.isEmpty() ? "" : "\n") + QString("Ключ: ") + s.slot;
-        name->setToolTip(tip);
+        auto* name = new QTableWidgetItem(serverLabel(s));
+        name->setToolTip(serverTip(s));
         mark(name);
         auto* st = new QTableWidgetItem;
         int kind = live.ping >= 0 ? 1 : live.ping == -2 ? 2 : 0;
         st->setIcon(QIcon(dotIcon(kind == 1 ? QColor("#3cba6e") : kind == 2 ? QColor("#e06c6c") : QColor("#8b93a3"))));
-        st->setToolTip(kind == 1 ? "Отвечает" : kind == 2 ? "Не отвечает" : "Проверяю");
+        st->setToolTip(kind == 1 ? "Отвечает" : kind == 2 ? "Не отвечает" : "Проверяю…");
         st->setTextAlignment(Qt::AlignCenter);
         mark(st);
         auto* ping = new QTableWidgetItem(live.ping >= 0 ? QString::number(live.ping) + " мс" : live.ping == -2 ? QString("нет") : QString("—"));
         ping->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        ping->setToolTip("Проверка связи через открытое соединение узла; новое подключение — только если его ещё нет");
+        ping->setToolTip("Время ответа сервера. Проверяется через уже открытое соединение; новое открывается, только если его ещё нет");
         mark(ping);
         servers->setItem(row, 0, flag);
         servers->setItem(row, 1, name);
         servers->setItem(row, 2, st);
         servers->setItem(row, 3, ping);
+        // Кнопка ручной проверки: результат появляется сразу, ждать автоопрос
+        // (раз в 30–60 с) не нужно.
+        auto* now = new QPushButton(live.pinging ? "Проверяю…" : "Пингануть");
+        now->setObjectName("ghost");
+        now->setToolTip("Проверить связь с этим сервером прямо сейчас.");
+        now->setEnabled(!live.pinging);
+        connect(now, &QPushButton::clicked, this, [this, key] { pingServerNow(key); });
+        servers->setCellWidget(row, 4, now);
         servers->setRowHeight(row, 36);
+    }
+
+    // Немедленная проверка связи по нажатию кнопки: сбрасываем срок
+    // автоопроса и запускаем замер прямо сейчас.
+    void pingServerNow(const QString& key) {
+        ServerInfo target;
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> g(S->mu);
+            for (const auto& s : S->servers)
+                if (serverKey(s) == key) { target = s; found = true; break; }
+        }
+        if (!found) return;
+        auto& live = serverLive[key];
+        if (live.pinging) return;
+        live.pinging = true;
+        live.ping = -1;
+        live.nextPing = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        patchServerRow(key);
+        startPing(target, key);
     }
 
     void patchServerRow(const QString& key) {
@@ -1852,10 +1904,14 @@ public:
         int kind = live.ping >= 0 ? 1 : live.ping == -2 ? 2 : 0;
         if (auto* st = servers->item(row, 2)) {
             st->setIcon(QIcon(dotIcon(kind == 1 ? QColor("#3cba6e") : kind == 2 ? QColor("#e06c6c") : QColor("#8b93a3"))));
-            st->setToolTip(kind == 1 ? "Отвечает" : kind == 2 ? "Не отвечает" : "Проверяю");
+            st->setToolTip(kind == 1 ? "Отвечает" : kind == 2 ? "Не отвечает" : "Проверяю…");
         }
         if (auto* ping = servers->item(row, 3))
             ping->setText(live.ping >= 0 ? QString::number(live.ping) + " мс" : live.ping == -2 ? QString("нет") : QString("—"));
+        if (auto* btn = qobject_cast<QPushButton*>(servers->cellWidget(row, 4))) {
+            btn->setEnabled(!live.pinging);
+            btn->setText(live.pinging ? "Проверяю…" : "Пингануть");
+        }
     }
 
     void refillServers() {
@@ -2010,6 +2066,7 @@ public:
         }
         if (!on) return {};
         for (const auto& c : chains) {
+            if (!c.enabled) continue;
             if (!c.ready || c.proto != 2 || c.hops.empty()) continue;
             const auto& hop = c.hops[0];
             if (hop.server_id != target.id) continue;
@@ -2059,6 +2116,7 @@ public:
 
     void askCountry(const QString& key, const QString& ip) {
         if (!geoNet || ip.isEmpty()) return;
+        ipByServerKey.insert(key, ip);
         if (ccByIp.contains(ip)) {
             serverLive[key].cc = ccByIp.value(ip);
             serverLive[key].country = countryByIp.value(ip);
@@ -2190,6 +2248,53 @@ public:
         return QDateTime::currentDateTime().toString("HH:mm");
     }
 
+    // Страна и часовой пояс цепочки — по её последнему серверу (через него
+    // трафик и выходит в интернет). Строка «страна|зона», как у профилей
+    // времени; пусто — страна этого сервера ещё не определилась.
+    QString chainPlaceProfile(int uid) const {
+        QString ip;
+        {
+            std::lock_guard<std::mutex> g(S->mu);
+            const ChainCfg* chain = nullptr;
+            for (const auto& c : S->chains)
+                if (c.uid == uid) { chain = &c; break; }
+            if (!chain || chain->hops.empty()) return {};
+            const auto& hop = chain->hops.back();
+            for (const auto& s : S->servers) {
+                if (s.id != hop.server_id) continue;
+                if (!hop.slot.isEmpty() && s.slot != hop.slot) continue;
+                ip = ipByServerKey.value(serverKey(s));
+                break;
+            }
+        }
+        if (ip.isEmpty()) return {};
+        std::lock_guard<std::mutex> g(placeMu);
+        auto it = placeByIp.constFind(ip);
+        if (it == placeByIp.cend()) return {};
+        const PlaceZone& place = it.value();
+        if (place.cc.size() != 2) return {};
+        return place.cc + "|" + place.iana;
+    }
+
+    // Профиль времени «chain:<uid>» применяется, как только страна сервера
+    // этой цепочки станет известна. Повторно время не переставляем: помним,
+    // какой профиль уже применён.
+    void maybeApplyChainTime() {
+        QString prof;
+        { std::lock_guard<std::mutex> g(settingsMu); prof = GSettings.timeProfile.trimmed(); }
+        if (!prof.startsWith("chain:")) return;
+        bool on = false;
+        { std::lock_guard<std::mutex> g(S->mu); on = S->enabled; }
+        if (!on) return;
+        bool num = false;
+        const int uid = prof.mid(6).toInt(&num);
+        if (!num) return;
+        const QString want = chainPlaceProfile(uid);
+        if (want.isEmpty() || want == chainTimeApplied) return;
+        chainTimeApplied = want;
+        syncRegionTime(true);
+    }
+
     void refreshTimeMenu() {
         if (!timeZoneBox) return;
         GEOID homeId = GetUserGeoID(GEOCLASS_NATION);
@@ -2205,6 +2310,24 @@ public:
         QVector<Row> rows;
         rows.push_back({"native", "Местное время  " + QDateTime::currentDateTime().toString("HH:mm"), homeCc});
         rows.push_back({"auto", "По текущему серверу (авто)", ""});
+        // Время по конкретной цепочке: у разных цепочек последние серверы в
+        // разных странах, и часы удобнее привязать к нужной, а не к текущей.
+        {
+            std::vector<ChainCfg> chains;
+            { std::lock_guard<std::mutex> g(S->mu); chains = S->chains; }
+            for (const auto& c : chains) {
+                if (!c.enabled) continue;
+                const QString prof = chainPlaceProfile(c.uid);
+                const QString cc = prof.section('|', 0, 0);
+                const QString iana = prof.section('|', 1, 1);
+                QString text = QString("По цепочке «%1»").arg(c.name);
+                if (cc.size() == 2) {
+                    if (!iana.isEmpty()) text += "  " + zoneClock(iana, 0);
+                    fetchFlag(cc);
+                }
+                rows.push_back({"chain:" + QString::number(c.uid), text, cc});
+            }
+        }
         QSet<QString> seen;
         {
             std::lock_guard<std::mutex> g(placeMu);
@@ -2331,7 +2454,7 @@ public:
         column("Приложения", apps);
         column("Сайты", domains);
         column("IP-адреса", ips);
-        auto* rest = new QCheckBox("Весь остальной трафик, который не забрали маршруты выше");
+        auto* rest = new QCheckBox("Весь остальной трафик, который не забрали другие маршруты");
         rest->setChecked(false);
         {
             std::lock_guard<std::mutex> g(S->mu);
@@ -2578,7 +2701,7 @@ public:
                 if (h.choices.size() > 1) t += " +" + QString::number(h.choices.size() - 1);
                 return t;
             }
-        return "сервер убран";
+        return "сервер не найден";
     }
 
     static QString pingText(int ms) {
@@ -2644,6 +2767,7 @@ public:
                 {"max_skip_n", mpx::jnum(c.max_n)},
                 {"max_skip_m", mpx::jnum(c.max_m)},
                 {"fallback", mpx::jbool(c.fallback)},
+                {"enabled", mpx::jbool(c.enabled)},
                 {"entry", mpx::jobj({{"apps", jlist(c.entry.apps)},
                                       {"domains", jlist(c.entry.domains)},
                                       {"ips", jlist(c.entry.ips)}})},
@@ -2672,6 +2796,7 @@ public:
                 cfg.live_ok = true;
             }
             cfg.fallback = c.flag("fallback", false);
+            cfg.enabled = c.flag("enabled", true);
             cfg.skip_mode = QString::fromStdString(c.str("skip_mode", "auto"));
             cfg.max_n = (int)c.num("max_skip_n", 1);
             cfg.max_m = (int)c.num("max_skip_m", 2);
@@ -2771,14 +2896,14 @@ public:
         auto* maskBrowsers = new QCheckBox("Язык браузеров как у выбранной страны (нужен перезапуск браузера)");
         maskBrowsers->setChecked(cur.maskBrowsers);
         maskBrowsers->setToolTip("В Edge, Chrome, Яндекс Браузере и Firefox выставляется язык и регион выбранной страны. Уже открытый браузер применит это после перезапуска.");
-        auto* maskEnv = new QCheckBox("Настроить прокси для программ (нужен перезапуск программ)");
+        auto* maskEnv = new QCheckBox("Настроить прокси для программ (нужен перезапуск)");
         maskEnv->setChecked(cur.maskEnv);
         maskEnv->setToolTip("Пока маршрут подключён, программы вроде Node, curl и подобные узнают о прокси из настроек Windows. При отключении вернутся прежние значения.");
         auto* rotate = new QSpinBox;
         rotate->setRange(15, 600);
         rotate->setSuffix(" с");
         rotate->setValue(cur.reannounce);
-        rotate->setToolTip("Как часто менять сервер в звене, если серверов несколько.");
+        rotate->setToolTip("Как часто пересобирать маршрут и менять сервер в звене, если серверов несколько.");
         auto* ping = new QLineEdit(cur.pingHost);
         ping->setObjectName("field");
         ping->setPlaceholderText("Например, 1.1.1.1");
@@ -2793,7 +2918,7 @@ public:
         size->setRange(1, 512);
         size->setSuffix(" МБ");
         size->setValue((int)qMax<qint64>(1, cur.logMaxBytes / (1024 * 1024)));
-        auto* hint = new QLabel("Цифра «мс» рядом со статусом маршрута — время ответа проверочного адреса через этот маршрут. Проверка идёт раз в 15 секунд.");
+        auto* hint = new QLabel("Число «мс» рядом со статусом маршрута — время ответа проверочного адреса через этот маршрут. Проверка идёт раз в 15 секунд.");
         hint->setObjectName("muted");
         hint->setWordWrap(true);
         auto* box = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Close);
@@ -2805,7 +2930,7 @@ public:
         form->addRow(maskLocale);
         form->addRow(maskBrowsers);
         form->addRow(maskEnv);
-        form->addRow("Смена сервера", rotate);
+        form->addRow("Как часто менять сервер", rotate);
         form->addRow("Адрес для проверки связи", ping);
         form->addRow("Файл журнала", pathRow);
         form->addRow("Размер журнала", size);
@@ -2864,9 +2989,10 @@ public:
             "«Лазейка» направляет трафик через свои серверы. Слева — серверы, справа — маршруты из них. "
             "Нажмите «Подключить», чтобы сайты и программы пошли через маршрут; кнопка «Отключить» вернёт обычный интернет.\n\n"
             "Маршрут собирается из звеньев: чем больше звеньев, тем длиннее путь. Двойной щелчок по звену открывает его настройки. "
-            "У маршрута есть «Вход» — список программ, сайтов и адресов, которые через него пойдут.\n\n"
+            "Галочка «Включена» у маршрута отключает и снова включает его целиком, не удаляя настройки. "
+            "Карточка «Забирает» показывает, что через маршрут пойдёт: программы, сайты и адреса.\n\n"
             "Переключатель «Туннель» направляет через маршрут весь трафик компьютера, не настраивая прокси в каждой программе. "
-            "Он работает только когда подключение уже установлено и маршрут готов.\n\n"
+            "Он работает, только когда подключение уже установлено и маршрут готов.\n\n"
             "Журнал внизу показывает, что происходит. Время в журнале — по часам этого компьютера. "
             "Текст журнала можно выделять и копировать, он не пропадает при обновлении.");
         what->setObjectName("muted");
@@ -2971,7 +3097,7 @@ public:
         if (name.isEmpty()) return;
         auto list = loadPresetList();
         for (const auto& p : list)
-            if (p.name == name) { tell("Такое имя уже есть"); return; }
+            if (p.name == name) { tell("Такое название уже занято"); return; }
         std::vector<ChainCfg> chains;
         { std::lock_guard<std::mutex> g(S->mu); chains = S->chains; }
         Preset p;
@@ -2990,7 +3116,7 @@ public:
         QString name = askText("Переименовать", "Новое имя", list[row].name);
         if (name.isEmpty() || name == list[row].name) return;
         for (int i = 0; i < list.size(); i++)
-            if (i != row && list[i].name == name) { tell("Такое имя уже есть"); return; }
+            if (i != row && list[i].name == name) { tell("Такое название уже занято"); return; }
         list[row].name = name;
         storePresetList(list);
         fillPresets();
@@ -3065,6 +3191,7 @@ public:
         QString target = host.contains(':') ? host : host + ":80";
         std::vector<PingJob> jobs;
         for (const auto& c : chains) {
+            if (!c.enabled) { chainPingMs.insert(c.uid, -1); continue; }
             if (!c.ready || c.session.size() != 32 || c.hops.empty()) {
                 chainPingMs.insert(c.uid, -1);
                 continue;
@@ -3145,6 +3272,15 @@ public:
             marks.insert(cfg.uid, mark);
             auto* name = new QLineEdit(cfg.name);
             name->setObjectName("field");
+            // Включение цепочки: выключенная не используется для трафика,
+            // её выбор хранится в config.json и переживает перезапуск.
+            auto* onBox = new QCheckBox("Включена");
+            onBox->setChecked(cfg.enabled);
+            onBox->setObjectName(QString("en%1").arg(cfg.uid));
+            onBox->setToolTip(cfg.enabled
+                                  ? "Маршрут включён: трафик может идти через него."
+                                  : "Маршрут выключен: трафик через него не идёт. Включите, чтобы использовать.");
+            onBox->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
             // Профиль маскировки объявления: в «Авто» его выбирает узел.
             auto* prof = new QComboBox;
             prof->setObjectName("field");
@@ -3188,6 +3324,7 @@ public:
             del->setToolTip("Удалить этот маршрут.");
             head->addWidget(mark);
             head->addWidget(name, 1);
+            head->addWidget(onBox);
             head->addWidget(ageLab);
             head->addWidget(st);
             head->addWidget(ping);
@@ -3261,6 +3398,40 @@ public:
             connect(del, &QPushButton::clicked, this, [this, uid] { removeChain(uid); });
             connect(plus, &QPushButton::clicked, this, [this, uid] { addHop(uid); });
             connect(name, &QLineEdit::editingFinished, this, [this, name, uid] { renameChain(uid, name->text()); });
+            connect(onBox, &QCheckBox::toggled, this, [this, uid, onBox, cname = cfg.name](bool on) {
+                // Подсказку меняем сразу: состояние читается с самой строки.
+                onBox->setToolTip(on ? "Маршрут включён: трафик может идти через него."
+                                     : "Маршрут выключен: трафик через него не идёт. Включите, чтобы использовать.");
+                bool allOff = false, running = false;
+                {
+                    std::lock_guard<std::mutex> g(S->mu);
+                    ChainCfg* c = chainBy(uid);
+                    if (!c || c->enabled == on) return;
+                    c->enabled = on;
+                    if (!on) {
+                        c->ready = false;
+                        c->status = "Выключен";
+                        markPhase(*c, Face::Off, "выключен");
+                    } else if (S->enabled) {
+                        c->last_announce = {};
+                        c->next_try = {};
+                        markPhase(*c, Face::Init, "готовится к запуску");
+                        c->status = "Запуск";
+                    }
+                    running = S->enabled;
+                    allOff = running;
+                    for (const auto& other : S->chains)
+                        if (other.enabled) allOff = false;
+                    S->announce_now = running;
+                }
+                save_state();
+                logm(QString("«%1»: маршрут %2.").arg(cname, on ? QString("включён") : QString("выключен")));
+                if (!on && allOff)
+                    logm("Все маршруты выключены: трафик идёт обычным путём, мимо приложения.");
+                else if (on && running)
+                    logm(QString("«%1»: маршрут включён, собираю заново.").arg(cname));
+                uiGen++;
+            });
             connect(prof, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, uid, prof, cname = cfg.name](int) {
                 QString p = coverProfileNormalized(prof->currentData().toString());
                 {
@@ -3354,7 +3525,7 @@ public:
                 if (auto* lab = hopLines.value(QString("i%1_%2").arg(c.uid).arg(i), nullptr))
                     if (lab->text() != ip) lab->setText(ip);
             }
-            QString phase = !on ? QString("не подключён") : c.phase;
+            QString phase = !on ? QString("не подключён") : (!c.enabled ? QString("выключен") : c.phase);
             auto secs = c.face_since.time_since_epoch().count() == 0 ? 0
                 : std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - c.face_since).count();
             if (secs < 0) secs = 0;
@@ -3372,7 +3543,7 @@ public:
             if (auto* ag = findChild<QLabel*>(QString("age%1").arg(c.uid)))
                 if (ag->text() != age) ag->setText(age);
             if (auto* pg = findChild<QLabel*>(QString("pg%1").arg(c.uid))) {
-                QString pt = (!on || !c.ready) ? QString("—") : pingText(chainPingMs.value(c.uid, -1));
+                QString pt = (!on || !c.enabled || !c.ready) ? QString("—") : pingText(chainPingMs.value(c.uid, -1));
                 if (pg->text() != pt) pg->setText(pt);
             }
             bits << c.name + ": " + c.status;
@@ -3427,6 +3598,10 @@ public:
     std::chrono::steady_clock::time_point lastTzUi{};
     QNetworkAccessManager* geoNet = nullptr;
     QHash<QString, SrvLive> serverLive;
+    // Адрес, под которым сервер уже опрошен: по нему находится его страна
+    // (для времени «по цепочке», когда у сервера задан только домен).
+    QHash<QString, QString> ipByServerKey;
+    QString chainTimeApplied;
     QHash<QString, QPixmap> flagPx;
     QHash<QString, QString> ccByIp, countryByIp;
     QSet<QString> flagBusy;

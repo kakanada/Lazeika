@@ -152,6 +152,9 @@ void save_state() {
             {"max_skip_n", mpx::jnum(c.max_n)},
             {"max_skip_m", mpx::jnum(c.max_m)},
             {"fallback", mpx::jbool(c.fallback)},
+            // Включена ли цепочка: выключенная не используется для трафика,
+            // но остаётся в конфиге со всеми настройками.
+            {"enabled", mpx::jbool(c.enabled)},
             {"entry", mpx::jobj({{"apps", jlist(c.entry.apps)},
                                   {"domains", jlist(c.entry.domains)},
                                   {"ips", jlist(c.entry.ips)}})},
@@ -219,6 +222,7 @@ void load_state() {
                 cfg.live_ok = true;
             }
             cfg.fallback = c.flag("fallback", false);
+            cfg.enabled = c.flag("enabled", true);
             cfg.skip_mode = QString::fromStdString(c.str("skip_mode", "auto"));
             cfg.max_n = (int)c.num("max_skip_n", 1);
             cfg.max_m = (int)c.num("max_skip_m", 2);

@@ -5,6 +5,7 @@
 #include "client_chains.hpp"
 #include "client_sysproxy.hpp"
 #include "client_flows.hpp"
+#include "client_api.hpp"
 
 #ifdef _WIN32
 // ---------------------------------------------------------------------------
@@ -1186,63 +1187,93 @@ enum class TunRoute { kChain, kDirect };
 
 struct TunChoice {
     TunRoute route = TunRoute::kChain;
-    int uid = 0;      // >0 — цепочка, выбранная правилом; 0 — цепочка по умолчанию
+    int uid = 0;      // >0 — цепочка, выбранная правилами; 0 — цепочка по умолчанию
     QString name;     // имя маршрута для журнала
     QString host;     // имя сайта, если удалось узнать
+    QString proc;     // имя программы, если удалось узнать
 };
 
-// Решение по адресу назначения. Правила — те же, что в обычном режиме:
-// выключенные маршруты не рассматриваем, «остальной трафик» (fallback) —
-// как в прокси-режиме. В режиме «весь трафик» всегда маршрут.
-TunChoice tunChooseRoute(uint32_t ipBe) {
+// Есть ли у маршрута хоть одно правило: пустые строки и строки-заметки (#)
+// правилами не считаются.
+bool tunRuleHasEntries(const Rule& r) {
+    auto any = [](const QStringList& xs) {
+        for (const QString& s : xs)
+            if (!ruleToken(s).isEmpty()) return true;
+        return false;
+    };
+    return any(r.apps) || any(r.domains) || any(r.ips);
+}
+
+// Решение по соединению. Правила — те же, что в обычном режиме (ruleMatches
+// из client_flows.cpp): выключенные маршруты не рассматриваем, «остальной
+// трафик» (fallback) работает как в прокси-режиме. Программа приходит из
+// TUN-стека по паре «адрес:порт» приложения (см. openTcpFrom), поэтому
+// правила по программам в туннеле работают так же, как через системный прокси.
+TunChoice tunChooseRoute(uint32_t ipBe, const QString& proc) {
     TunChoice out;
+    out.proc = proc;
     out.host = g_tunNames.find(ipBe);
-    QString mode = "rules";
-    QString unknownMode = "chain";
     std::vector<ChainCfg> chains;
     {
         std::lock_guard<std::mutex> g(S->mu);
         if (!S->enabled) return out;
-        mode = S->tun_mode;
-        unknownMode = S->tun_unknown;
         chains = S->chains;
     }
-    if (mode != "rules") {
-        out.route = TunRoute::kChain;  // «весь трафик» — как раньше
-        return out;
-    }
+    // Что подставлять в правила: имя сайта, если оно известно из DNS-ответа,
+    // иначе сам адрес — правила по адресам работают всегда.
     const QString ipText = tunIpText(ipBe);
     const QString hostKey = out.host.isEmpty() ? ipText : out.host;
     int fallbackUid = 0;
+    QString fallbackName;
+    bool anyRules = false;
     for (const auto& c : chains) {
         if (!c.enabled) continue;
         if (c.fallback) {
-            if (fallbackUid == 0) fallbackUid = c.uid;
+            anyRules = true;
+            if (fallbackUid == 0) { fallbackUid = c.uid; fallbackName = c.name; }
             continue;
         }
-        // Программу в TUN не узнать, поэтому имя процесса пустое: правила по
-        // программам здесь не срабатывают (об этом сказано в журнале).
-        if (ruleMatches(c.entry, QString(), hostKey) ||
-            (!out.host.isEmpty() && ruleMatches(c.entry, QString(), ipText))) {
+        const bool has = tunRuleHasEntries(c.entry);
+        if (has) anyRules = true;
+        // Правило могло быть записано и адресом: проверяем и известное имя, и
+        // сам адрес. Проверка по адресу нужна в любом случае — она же ловит
+        // соединения без имени.
+        const bool hit = ruleMatches(c.entry, proc, hostKey) ||
+                         (!out.host.isEmpty() && ruleMatches(c.entry, proc, ipText));
+        if (hit) {
             out.route = TunRoute::kChain;
             out.uid = c.uid;
             out.name = c.name;
             return out;
         }
     }
-    // Ни одно правило не совпало.
-    if (!out.host.isEmpty()) {
-        out.route = TunRoute::kDirect;
+    // Ни в одном маршруте нет правил — через маршрут идёт всё. Иначе туннель
+    // не проводил бы ни одного соединения, хотя его для этого и включают.
+    if (!anyRules) {
+        out.route = TunRoute::kChain;
         return out;
     }
-    // Имя неизвестно (соединение по адресу без DNS-ответа в этом сеансе).
-    if (unknownMode == "direct") {
-        out.route = TunRoute::kDirect;
+    // Правил не совпало, но есть маршрут «весь остальной трафик».
+    if (fallbackUid != 0) {
+        out.route = TunRoute::kChain;
+        out.uid = fallbackUid;
+        out.name = fallbackName;
         return out;
     }
-    out.route = TunRoute::kChain;
-    out.uid = fallbackUid;
+    // Остальное — напрямую, обычным сокетом мимо туннеля (как в прокси-режиме).
+    out.route = TunRoute::kDirect;
     return out;
+}
+
+// Маршрут для DNS-запросов: верхний включённый, у которого стоит галочка «DNS
+// идёт через эту цепочку». 0 — галочки нигде нет, DNS идёт прежним путём.
+int tunDnsChainUid() {
+    std::lock_guard<std::mutex> g(S->mu);
+    for (const auto& c : S->chains) {
+        if (!c.enabled || !c.dns_via_chain) continue;
+        return c.uid;  // верхний по списку
+    }
+    return 0;
 }
 
 // Журнал от потоков прямых соединений: одинаковые строки не должны
@@ -1860,7 +1891,22 @@ void sweepBypass() {
     for (uint32_t ip : drop) svc_->bypass_ipv4(ip, false, nullptr, 1000);
 }
 
+bool openTcpFrom(const std::string& host, uint16_t port, uint32_t srcIp,
+                 uint16_t srcPort, lazeyka_tun::TcpFlow*& out) override {
+    // Программа-отправитель: по паре «адрес:порт» приложения в таблице
+    // соединений Windows (см. processNameByEndpoint). Именно так правила по
+    // программам работают в TUN — процесс определяется, а не угадывается.
+    return openTcpTo(host, port, processNameByEndpoint(srcIp, srcPort, false), out);
+}
+
 bool openTcp(const std::string& host, uint16_t port, lazeyka_tun::TcpFlow*& out) override {
+    // Путь без адреса приложения (синтетические пакеты самодиагностики):
+    // работают только правила по сайтам и адресам.
+    return openTcpTo(host, port, QString(), out);
+}
+
+bool openTcpTo(const std::string& host, uint16_t port, const QString& proc,
+               lazeyka_tun::TcpFlow*& out) {
     TunCbScope scope(kCbOpenTcp);
     out = nullptr;
     const auto openedAt = tunNow();
@@ -1870,7 +1916,7 @@ bool openTcp(const std::string& host, uint16_t port, lazeyka_tun::TcpFlow*& out)
     uint32_t ipBe = 0;
     TunChoice choice;
     if (tunParseIpText(QString::fromStdString(host), &ipBe)) {
-        choice = tunChooseRoute(ipBe);
+        choice = tunChooseRoute(ipBe, proc);
         noteRouteDecision(target, choice);
     }
     if (choice.route == TunRoute::kDirect) {
@@ -2044,7 +2090,17 @@ void tcpClose(lazeyka_tun::TcpFlow* flow) override {
     delete f;
 }
 
+bool openUdpFrom(const std::string& host, uint16_t port, uint32_t srcIp,
+                 uint16_t srcPort, lazeyka_tun::UdpFlow*& out) override {
+    return openUdpTo(host, port, processNameByEndpoint(srcIp, srcPort, true), out);
+}
+
 bool openUdp(const std::string& host, uint16_t port, lazeyka_tun::UdpFlow*& out) override {
+    return openUdpTo(host, port, QString(), out);
+}
+
+bool openUdpTo(const std::string& host, uint16_t port, const QString& proc,
+               lazeyka_tun::UdpFlow*& out) {
     TunCbScope scope(kCbOpenUdp);
     out = nullptr;
     // Правила — как и для TCP: совпало — через цепочку, нет — напрямую.
@@ -2053,7 +2109,7 @@ bool openUdp(const std::string& host, uint16_t port, lazeyka_tun::UdpFlow*& out)
     uint32_t ipBe = 0;
     TunChoice choice;
     if (tunParseIpText(QString::fromStdString(host), &ipBe)) {
-        choice = tunChooseRoute(ipBe);
+        choice = tunChooseRoute(ipBe, proc);
         noteRouteDecision(QString::fromStdString(host) + ":" +
                               QString::number(port) + " (UDP)",
                           choice);
@@ -2216,9 +2272,20 @@ int resolveDns(const uint8_t* query, int len, uint8_t* answer, int cap) override
         }
     }
     TunChainRef ref = ref_;
+    // Галочка «DNS идёт через эту цепочку»: запрос уходит через верхний
+    // включённый маршрут с этой галочкой, а не через маршрут по умолчанию.
+    // Нет галочек нигде — всё как раньше, через текущий маршрут.
+    {
+        const int dnsUid = tunDnsChainUid();
+        if (dnsUid > 0 && dnsUid != ref_.uid) {
+            for (const auto& r : refs_)
+                if (r.first == dnsUid && r.second.ok) { ref = r.second; break; }
+        }
+    }
     // Нет живого пула — сразу SERVFAIL, без единого ожидания. Для
     // самодиагностики это молчание маршрута, а не ответ цепочки.
-    if (!ref.ok || !ref.pool || !usable() || ref.session.size() != 32) {
+    if (!ref.ok || !ref.pool || ref.pool->aliveCount() == 0 ||
+        ref.session.size() != 32) {
         dnsFail_ = TunDnsFail::kSilent;
         traceLog(brief + " — нет живого пула, SERVFAIL");
         return 0;
@@ -2348,9 +2415,11 @@ void noteRouteDecision(const QString& target, const TunChoice& choice) {
                         choice.name.isEmpty()
                             ? QString()
                             : " «" + choice.name + "»");
-        if (choice.uid == 0 && choice.host.isEmpty())
-            text += " — имя неизвестно, в туннель по настройке";
+        if (choice.uid == 0)
+            text += " — правил в маршрутах нет, забираем весь трафик";
     }
+    if (!choice.proc.isEmpty())
+        text += " (программа " + choice.proc + ")";
     const auto now = tunNow();
     auto it = routeLog_.find(text);
     if (it != routeLog_.end() && now - it->second < std::chrono::seconds(30))
@@ -2837,7 +2906,6 @@ TunAttemptOutcome runAttempt(const std::vector<std::wstring>& ips,
     // могло указать на конкретную цепочку.
     cb.setService(&cli);
     cb.setChainRefs(tunChainRefsSnapshot());
-    logmTunRouteMode();
     g_tun.pool.store(1, std::memory_order_relaxed);
 
     lazeyka_tun::Stack stack;
@@ -3310,41 +3378,40 @@ void tunSetForcedError(bool on) { g_tunForcedError.store(on); }
 // иначе непонятно, почему один сайт открывается с адреса сервера, а другой —
 // с обычного.
 void logmTunRouteMode() {
-    QString mode = "rules";
-    QString unknown = "chain";
-    QStringList withRules;
+    QStringList withRules, withApps, dnsChains;
+    bool anyRules = false;
     {
         std::lock_guard<std::mutex> g(S->mu);
-        mode = S->tun_mode;
-        unknown = S->tun_unknown;
         for (const auto& c : S->chains) {
             if (!c.enabled) continue;
-            if (c.entry.apps.isEmpty() && c.entry.domains.isEmpty() &&
-                c.entry.ips.isEmpty())
-                continue;
-            withRules << c.name;
+            if (c.dns_via_chain && dnsChains.isEmpty()) dnsChains << c.name;
+            bool apps = false;
+            for (const QString& s : c.entry.apps)
+                if (!ruleToken(s).isEmpty()) apps = true;
+            const bool any = apps || c.fallback || tunRuleHasEntries(c.entry);
+            if (any) {
+                withRules << c.name;
+                anyRules = true;
+            }
+            if (apps) withApps << c.name;
         }
     }
-    if (mode != "rules") {
-        logm("Туннель: включён режим «весь трафик» — через маршрут идёт всё, "
-             "включая сайты вне списков.");
-        return;
+    if (!anyRules) {
+        logm("Туннель: в маршрутах нет правил «Забирает» — через маршрут идёт "
+             "весь трафик компьютера.");
+    } else {
+        QString text = "Туннель: через маршрут идёт то, что подходит под "
+                       "«Забирает» (" + withRules.join(", ") + ")";
+        text += ", остальное — напрямую, с обычного IP.";
+        if (!withApps.isEmpty())
+            text += " Правила по программам проверяются по таблице соединений "
+                    "Windows, как в обычном режиме.";
+        logm(text);
     }
-    QString text = "Туннель: только по правилам маршрута — через маршрут идёт "
-                   "то, что подходит под «Забирает»";
-    if (withRules.isEmpty())
-        text += " (правил нет), ";
-    else
-        text += " (" + withRules.join(", ") + "), ";
-    text += "остальное — напрямую, с обычного IP.";
-    if (unknown != "direct") {
-        text += " Адреса без имени (не было DNS-ответа) ведём через маршрут — "
-                "переключается в настройках.";
-    }
-    logm(text);
-    logm("Туннель: правила по программам здесь не проверяются — TUN не знает, "
-         "какая программа открыла соединение; работают правила по сайтам и "
-         "адресам.");
+    if (!dnsChains.isEmpty())
+        logm(QString("Туннель: DNS-запросы идут через «%1» (галочка «DNS идёт "
+                     "через эту цепочку»).")
+                 .arg(dnsChains.join(", ")));
 }
 
 // Запуск сеанса: системный прокси убираем только если он наш, затем поднимаем

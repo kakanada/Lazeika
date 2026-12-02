@@ -103,8 +103,6 @@ void save_state() {
     int rotate_sec = 0;
     int mux_conn = 3;
     bool bypass = true, insecure = true;
-    QString mode;
-    QString unknown;
     {
         std::lock_guard<std::mutex> g(S->mu);
         servers = S->servers;
@@ -115,8 +113,6 @@ void save_state() {
         mux_conn = S->mux_conn;
         bypass = S->bypass_global;
         insecure = S->insecure;
-        mode = S->tun_mode;
-        unknown = S->tun_unknown;
     }
     std::vector<mpx::J> sarr, carr;
     for (const auto& s : servers) {
@@ -159,9 +155,12 @@ void save_state() {
             // Включена ли цепочка: выключенная не используется для трафика,
             // но остаётся в конфиге со всеми настройками.
             {"enabled", mpx::jbool(c.enabled)},
+            // DNS-запросы через эту цепочку (галочка в «Забирает»). Старые
+            // конфиги поля не имеют — тогда false, то есть как раньше.
             {"entry", mpx::jobj({{"apps", jlist(c.entry.apps)},
                                   {"domains", jlist(c.entry.domains)},
-                                  {"ips", jlist(c.entry.ips)}})},
+                                  {"ips", jlist(c.entry.ips)},
+                                  {"dns", mpx::jbool(c.dns_via_chain)}})},
             {"hops", mpx::jarr(std::move(hops))}};
         // Необязательное поле: без него config.json остаётся прежним.
         if (c.profile != "auto" && coverProfileKnown(c.profile))
@@ -175,10 +174,7 @@ void save_state() {
                              {"rotate_sec", mpx::jnum(rotate_sec)},
                              {"mux_conn", mpx::jnum(mux_conn)},
                              {"bypass_global", mpx::jbool(bypass)},
-                             {"insecure_tls", mpx::jbool(insecure)},
-                             // TUN: выборочная маршрутизация (задача 86).
-                             {"tun_mode", mpx::jstr(mode.toStdString())},
-                             {"tun_unknown", mpx::jstr(unknown.toStdString())}});
+                             {"insecure_tls", mpx::jbool(insecure)}});
     QDir().mkpath(dataDir());
     QFile f(dataDir() + "/config.json");
     if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) f.write(root.dump().c_str());
@@ -238,6 +234,7 @@ void load_state() {
                 cfg.entry.apps = jlines(e->get("apps"));
                 cfg.entry.domains = jlines(e->get("domains"));
                 cfg.entry.ips = jlines(e->get("ips"));
+                cfg.dns_via_chain = e->flag("dns", false);
             }
             if (const mpx::J* hops = c.get("hops")) {
                 for (auto& h : hops->a) {
@@ -273,14 +270,10 @@ void load_state() {
     if (S->mux_conn < 2) S->mux_conn = 2;
     if (S->mux_conn > 6) S->mux_conn = 6;
     if (j.get("bypass_global")) S->bypass_global = j.flag("bypass_global", true);
-    // TUN: «только по правилам» (по умолчанию) или «весь трафик». Незнакомое
-    // значение не ломает конфиг: остаётся поведение по умолчанию.
-    {
-        const QString mode = QString::fromStdString(j.str("tun_mode", "rules"));
-        S->tun_mode = (mode == "all") ? "all" : "rules";
-        const QString unknown = QString::fromStdString(j.str("tun_unknown", "chain"));
-        S->tun_unknown = (unknown == "direct") ? "direct" : "chain";
-    }
+    // Поля tun_mode и tun_unknown из прежних сборок здесь намеренно не
+    // читаются: что забирать в туннель, решают только правила маршрутов
+    // («Забирает»). Старый config.json с этими ключами читается без ошибок —
+    // неизвестные поля пропускаются.
     if (S->reannounce < 15) S->reannounce = 15;
 }
 ServerInfo server_from_text(const QString& text) {

@@ -1074,8 +1074,13 @@ err_t Stack::Impl::handleAccept(struct tcp_pcb* pcb, err_t err)
         c->kind = Kind::kChain;
         TcpFlow* chain = nullptr;
         const std::string host = ip4ToString(pcb->local_ip);
+        // Приложение в TUN — это удалённая сторона соединения (10.77.0.2:port).
+        // По этой паре клиент находит процесс и применяет правила по программам.
+        const uint32_t app_ip = ip4_addr_get_u32(ip_2_ip4(&pcb->remote_ip));
+        const uint16_t app_port = pcb->remote_port;
         ++stats.cb_open_tcp;
-        if (!cb->openTcp(host, target_port, chain) || chain == nullptr) {
+        if (!cb->openTcpFrom(host, target_port, app_ip, app_port, chain) ||
+            chain == nullptr) {
             if (trace_on) {
                 tracef("accept id=%u: openTcp не открыл поток — RST", c->id);
             }
@@ -1771,7 +1776,10 @@ void Stack::Impl::handleUdpDatagram(const ip_addr_t& dst_ip, uint16_t dst_port,
         }
         UdpFlow* chain = nullptr;
         ++stats.cb_open_udp;
-        if (!cb->openUdp(ip4ToString(dst_ip), dst_port, chain) ||
+        // Как и для TCP, отдаём адрес приложения: по нему клиент находит
+        // программу-отправителя для правил обхода.
+        if (!cb->openUdpFrom(ip4ToString(dst_ip), dst_port,
+                             ip4_addr_get_u32(&src_ip), src_port, chain) ||
             chain == nullptr) {
             return;
         }

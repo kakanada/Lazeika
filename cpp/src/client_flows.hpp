@@ -10,6 +10,10 @@ extern std::atomic<uint64_t> trafficDown;
 
 // Имя процесса, открывшего локальное соединение (для правил обхода).
 QString clientProcessName(QTcpSocket* sock);
+// Имя процесса по локальной паре «адрес:порт» из таблицы соединений Windows.
+// Нужно TUN-стеку: у него нет сокета, есть только адрес приложения в туннеле
+// (10.77.0.2:порт). Адрес — в сетевом порядке, как у ip4_addr_get_u32.
+QString processNameByEndpoint(quint32 addr_be, quint16 port, bool udp);
 bool ruleMatches(const Rule& rule, const QString& proc, const QString& host);
 
 // Провести один локальный поток через общее соединение цепочки (v2).

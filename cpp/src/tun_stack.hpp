@@ -12,7 +12,9 @@
 //     считается «нашим» (для этого в lwIP внесены минимальные правки,
 //     см. cpp/third_party/lwip/patches/0001-any-dest.patch);
 //   * входящий TCP SYN на произвольный target открывает цепочный TCP-поток:
-//     openTcp() → tcpRead/tcpWrite/tcpClose;
+//     openTcp() → tcpRead/tcpWrite/tcpClose. Вместе с target стек отдаёт
+//     адрес и порт самого приложения (openTcpFrom/openUdpFrom): по ним клиент
+//     находит процесс-отправитель и применяет правила по программам;
 //   * входящая UDP-датаграмма на произвольный target открывает цепочный
 //     UDP-поток: openUdp() → udpRead/udpWrite/udpClose;
 //   * UDP/TCP на порт 53 не идут в цепочку как поток, а передаются в
@@ -110,6 +112,17 @@ public:
     virtual bool openTcp(const std::string& host, uint16_t port,
                          TcpFlow*& out) = 0;
 
+    // То же, но с адресом самого приложения в TUN (src_ip:src_port). По этой
+    // паре клиент находит процесс-отправитель в таблице соединений Windows и
+    // применяет правила по программам. По умолчанию пара не нужна и вызов
+    // уходит в openTcp(). src_ip — адрес в сетевом порядке (как у
+    // ip4_addr_get_u32), поэтому читается через tunIpText-подобный разбор.
+    virtual bool openTcpFrom(const std::string& host, uint16_t port,
+                             uint32_t /*src_ip*/, uint16_t /*src_port*/,
+                             TcpFlow*& out) {
+        return openTcp(host, port, out);
+    }
+
     // Прочитать данные из цепочного потока. >0 — прочитано байт, 0 — данных
     // пока нет (не ошибка), <0 — поток закрыт/сломан (tcpClose будет вызван).
     // Должен быть неблокирующим.
@@ -130,6 +143,14 @@ public:
     // (датаграмма отбрасывается).
     virtual bool openUdp(const std::string& host, uint16_t port,
                          UdpFlow*& out) = 0;
+
+    // То же с адресом приложения (см. openTcpFrom): по нему клиент узнаёт
+    // программу для правил обхода.
+    virtual bool openUdpFrom(const std::string& host, uint16_t port,
+                             uint32_t /*src_ip*/, uint16_t /*src_port*/,
+                             UdpFlow*& out) {
+        return openUdp(host, port, out);
+    }
 
     // Прочитать одну датаграмму. >0 — размер, 0 — датаграмм пока нет,
     // <0 — поток закрыт/сломан (udpClose будет вызван). Неблокирующий.

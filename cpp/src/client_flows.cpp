@@ -40,6 +40,128 @@ QString clientProcessName(QTcpSocket* sock) {
 QString clientProcessName(QTcpSocket*) { return {}; }
 #endif
 
+#ifdef _WIN32
+// Имя исполняемого файла по PID. Общая часть обоих способов определения
+// процесса: и здесь, и в clientProcessName имя получается одинаково.
+static QString processNameByPid(DWORD pid) {
+    if (pid == 0) return {};
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return {};
+    wchar_t path[MAX_PATH];
+    DWORD n = MAX_PATH;
+    QString name;
+    if (QueryFullProcessImageNameW(h, 0, path, &n))
+        name = QFileInfo(QString::fromWCharArray(path)).fileName();
+    CloseHandle(h);
+    return name;
+}
+
+// Подмножество таблицы соединений: только пары «локальный адрес и порт → PID».
+// Полная таблица OWNER_PID_ALL на этой машине — тысячи строк, а нам нужна одна,
+// поэтому разбор один и тот же для TCP и UDP.
+struct EndpointRow {
+    quint32 addr_be = 0;
+    quint16 port = 0;
+    DWORD pid = 0;
+    DWORD state = 0;  // для TCP: MIB_TCP_STATE_*, у UDP состояния нет
+};
+
+static quint32 ntohPort(DWORD p) { return (quint32)(((p & 0xff) << 8) | ((p >> 8) & 0xff)); }
+
+static std::vector<EndpointRow> endpointTable(bool udp) {
+    std::vector<EndpointRow> rows;
+    DWORD size = 0;
+    if (udp) {
+        GetExtendedUdpTable(nullptr, &size, FALSE, AF_INET, UDP_TABLE_OWNER_PID, 0);
+        if (size == 0) return rows;
+        std::vector<char> buf(size);
+        if (GetExtendedUdpTable(buf.data(), &size, FALSE, AF_INET, UDP_TABLE_OWNER_PID, 0) != NO_ERROR)
+            return rows;
+        auto* table = reinterpret_cast<MIB_UDPTABLE_OWNER_PID*>(buf.data());
+        for (DWORD i = 0; i < table->dwNumEntries; i++) {
+            const auto& row = table->table[i];
+            rows.push_back({(quint32)row.dwLocalAddr, (quint16)ntohPort(row.dwLocalPort),
+                            row.dwOwningPid, 0});
+        }
+    } else {
+        GetExtendedTcpTable(nullptr, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
+        if (size == 0) return rows;
+        std::vector<char> buf(size);
+        if (GetExtendedTcpTable(buf.data(), &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) != NO_ERROR)
+            return rows;
+        auto* table = reinterpret_cast<MIB_TCPTABLE_OWNER_PID*>(buf.data());
+        for (DWORD i = 0; i < table->dwNumEntries; i++) {
+            const auto& row = table->table[i];
+            rows.push_back({(quint32)row.dwLocalAddr, (quint16)ntohPort(row.dwLocalPort),
+                            row.dwOwningPid, row.dwState});
+        }
+    }
+    return rows;
+}
+
+// Небольшой кэш «пара → имя процесса»: TUN открывает поток на каждое
+// соединение приложения, а таблица читается целиком. Порт переиспользуется
+// системой, поэтому запись живёт считанные секунды.
+struct EndpointNameCache {
+    std::mutex mu;
+    struct Entry {
+        QString name;
+        std::chrono::steady_clock::time_point at;
+    };
+    std::map<quint64, Entry> items;
+};
+static EndpointNameCache g_endpointNames;
+
+QString processNameByEndpoint(quint32 addr_be, quint16 port, bool udp) {
+    if (port == 0) return {};
+    const quint64 key = ((quint64)(udp ? 1 : 0) << 48) | ((quint64)addr_be << 16) | port;
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> g(g_endpointNames.mu);
+        auto it = g_endpointNames.items.find(key);
+        if (it != g_endpointNames.items.end()) {
+            if (now - it->second.at < std::chrono::seconds(5)) return it->second.name;
+            g_endpointNames.items.erase(it);
+        }
+    }
+    const std::vector<EndpointRow> rows = endpointTable(udp);
+    // Точное совпадение адреса и порта: у соединённого сокета такая пара
+    // уникальна, поэтому это надёжный ответ.
+    DWORD pid = 0;
+    for (const auto& r : rows) {
+        if (r.port == port && r.addr_be == addr_be && r.pid != 0) { pid = r.pid; break; }
+    }
+    if (pid == 0) {
+        // Запасной путь: адрес в таблице мог оказаться 0.0.0.0 (сокет привязан
+        // до выхода через TUN). Такой ответ принимаем, только если он
+        // однозначен: одно соединение и один процесс на этом порту.
+        DWORD only = 0;
+        bool ambiguous = false;
+        for (const auto& r : rows) {
+            if (r.port != port || r.pid == 0) continue;
+            // Слушающий сокет занимает порт, но не открывал соединение —
+            // его не рассматриваем.
+            const bool listen = !udp && r.state == MIB_TCP_STATE_LISTEN;
+            if (listen) continue;
+            if (only == 0) only = r.pid;
+            else if (only != r.pid) { ambiguous = true; break; }
+        }
+        if (!ambiguous) pid = only;
+    }
+    QString name = processNameByPid(pid);
+    // Пустой ответ не запоминаем: пара могла ещё не появиться в таблице, и
+    // следующий запрос должен попробовать снова.
+    if (!name.isEmpty()) {
+        std::lock_guard<std::mutex> g(g_endpointNames.mu);
+        if (g_endpointNames.items.size() > 512) g_endpointNames.items.clear();
+        g_endpointNames.items[key] = {name, now};
+    }
+    return name;
+}
+#else
+QString processNameByEndpoint(quint32, quint16, bool) { return {}; }
+#endif
+
 bool ruleMatches(const Rule& rule, const QString& proc, const QString& host) {
     for (const QString& raw : rule.apps) {
         QString app = ruleToken(raw);

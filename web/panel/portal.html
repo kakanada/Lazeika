@@ -100,7 +100,14 @@
     .theme-switch button:hover { color:var(--text); }
     .theme-switch button.on { background:var(--btn); color:var(--btn-ink); }
 
-    /* ── третья тема, «Динамичная»: насыщенные градиенты и плавное движение. ── */
+    /* ── третья тема, «Динамичная».
+       По всему экрану непрерывно поворачивается цветовой перелив, поверх ходят
+       пятна света, по ободку карточки входа бежит светящаяся дуга. Фон крутится
+       поворотом готового слоя, а не пересчётом градиента (см. body::before).
+       Всё выключено в prefers-reduced-motion (см. ниже). ── */
+    @property --dyn-a { syntax:"<angle>"; inherits:false; initial-value:0deg; }
+    @keyframes dyn-a { to { --dyn-a:360deg; } }
+    @keyframes sheen { from { background-position:0% 50%; } to { background-position:100% 50%; } }
     html[data-theme="vivid"] {
       --bg:#080b1e; --panel:rgba(23,28,58,.88); --line:rgba(124,152,255,.30);
       --text:#eef2ff; --muted:#a9b4dd; --acc:#4fe3d0; --acc-ink:#04121a;
@@ -117,20 +124,61 @@
         var(--bg);
       background-attachment:fixed;
     }
+    /* Слой 1 — вращающийся перелив. Крутится не угол градиента, а готовый
+       слой целиком: квадрат со стороной 150vmax при любом повороте накрывает
+       экран, поэтому браузер не перерисовывает градиент каждый кадр. */
+    @keyframes dyn-spin { from { transform:rotate(0deg); } to { transform:rotate(360deg); } }
     html[data-theme="vivid"] body::before {
-      content:""; position:fixed; inset:-25% -25%; z-index:-1; pointer-events:none;
-      background:linear-gradient(115deg, rgba(67,232,208,.13), rgba(111,140,255,.19) 38%, rgba(197,107,255,.17) 68%, rgba(67,232,208,.13));
+      content:""; position:fixed; left:50%; top:50%; width:150vmax; height:150vmax;
+      margin:-75vmax 0 0 -75vmax; z-index:-2; pointer-events:none;
+      background:
+        linear-gradient(180deg, rgba(255,255,255,.07), rgba(255,255,255,0) 38%, rgba(255,255,255,.05) 66%, rgba(255,255,255,0)),
+        conic-gradient(from 0deg,
+          rgba(79,227,208,.32) 0deg, rgba(96,134,255,.22) 52deg, rgba(197,107,255,.31) 108deg,
+          rgba(8,11,30,0) 166deg, rgba(255,106,193,.24) 212deg, rgba(24,32,96,.19) 256deg,
+          rgba(79,227,208,.32) 320deg, rgba(79,227,208,.32) 344deg,
+          rgba(198,246,255,.55) 352deg, rgba(79,227,208,.32) 360deg);
       will-change:transform;
-      animation:aurora 34s ease-in-out infinite alternate;
+      animation:dyn-spin 16s linear infinite;
     }
-    @keyframes aurora {
-      from { transform:translate3d(-6%, -4%, 0) scale(1.06); }
-      to { transform:translate3d(6%, 4%, 0) scale(1.06); }
+    /* Слой 2 — пятна света, ходят по экрану (вся работа на композиторе). */
+    html[data-theme="vivid"] body::after {
+      content:""; position:fixed; inset:-18% -18%; z-index:-1; pointer-events:none;
+      background:
+        radial-gradient(closest-side at 32% 40%, rgba(79,227,208,.24), transparent 72%),
+        radial-gradient(closest-side at 68% 62%, rgba(197,107,255,.22), transparent 72%),
+        radial-gradient(closest-side at 50% 92%, rgba(96,134,255,.20), transparent 70%);
+      will-change:transform;
+      animation:dyn-drift 11s ease-in-out infinite alternate;
     }
-    @keyframes sheen { from { background-position:0% 50%; } to { background-position:100% 50%; } }
-    html[data-theme="vivid"] .card { box-shadow:0 14px 38px rgba(3,6,22,.42); background-image:linear-gradient(180deg, rgba(255,255,255,.05), rgba(255,255,255,0) 46%); }
-    html[data-theme="vivid"] button:not(.ghost):not([data-theme-set]) { background-size:200% 200%; animation:sheen 16s ease-in-out infinite alternate; }
+    @keyframes dyn-drift {
+      from { transform:translate3d(-5%,-4%,0) scale(1.08); }
+      to   { transform:translate3d(6%,5%,0) scale(1.16); }
+    }
+    /* Бегущая дуга по ободку карточки входа. */
+    html[data-theme="vivid"] .login { position:relative; }
+    html[data-theme="vivid"] .login::after {
+      content:""; position:absolute; inset:-1px; border-radius:inherit; pointer-events:none;
+      padding:1px;
+      background:conic-gradient(from var(--dyn-a),
+        rgba(79,227,208,0) 0deg, rgba(79,227,208,0) 168deg, #4fe3d0 210deg,
+        #c56bff 246deg, rgba(197,107,255,0) 288deg, rgba(79,227,208,0) 360deg);
+      -webkit-mask:linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      -webkit-mask-composite:xor; mask:linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); mask-composite:exclude;
+      animation:dyn-a 7s linear infinite;
+    }
+    /* Название переливается: градиент едет по буквам. */
+    @supports (-webkit-background-clip: text) {
+      html[data-theme="vivid"] .brand h1 {
+        background:var(--acc-grad); background-size:220% 100%;
+        -webkit-background-clip:text; background-clip:text;
+        -webkit-text-fill-color:transparent;
+        animation:sheen 9s ease-in-out infinite alternate;
+      }
+    }
     html[data-theme="vivid"] .pill { background:var(--pill); color:#cfd8ff; }
+    html[data-theme="vivid"] .card { box-shadow:0 14px 38px rgba(3,6,22,.42); background-image:linear-gradient(180deg, rgba(255,255,255,.05), rgba(255,255,255,0) 46%); }
+    html[data-theme="vivid"] button:not(.ghost):not([data-theme-set]) { background-size:200% 200%; animation:sheen 12s ease-in-out infinite alternate; }
     html[data-theme="vivid"] .pill.ok { background:rgba(95,230,171,.16); color:#8ff2c6; }
     html[data-theme="vivid"] .pill.wait { background:rgba(255,209,102,.16); color:#ffd98a; }
     html[data-theme="vivid"] .pill.bad { background:rgba(255,146,146,.16); color:#ffb8b8; }
@@ -139,6 +187,9 @@
     @media (prefers-reduced-motion: reduce) {
       * { animation-duration:.001s !important; animation-iteration-count:1 !important; transition-duration:.001s !important; }
       html[data-theme="vivid"] body::before,
+      html[data-theme="vivid"] body::after,
+      html[data-theme="vivid"] .login::after,
+      html[data-theme="vivid"] .brand h1,
       html[data-theme="vivid"] button:not(.ghost):not([data-theme-set]) { animation:none !important; }
     }
     @media (max-width: 680px) {

@@ -790,20 +790,21 @@ public:
         auto* serverTitle = new QLabel("Серверы");
         serverTitle->setObjectName("cardTitle");
         serverTitle->setToolTip("Серверы, из которых собираются звенья маршрутов. Правый щелчок добавляет или удаляет сервер. Сам список маршрут не меняет.");
-        servers = new QTableWidget(0, 5);
+        servers = new QTableWidget(0, 4);
         servers->setObjectName("servers");
         servers->setAttribute(Qt::WA_StyledBackground, true);
-        servers->setHorizontalHeaderLabels({"Флаг", "Название и домен", "Состояние", "Отклик", "Проверка"});
+        servers->setHorizontalHeaderLabels({"Флаг", "Название и домен", "Состояние", "Отклик"});
         servers->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
         servers->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
         servers->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Fixed);
         servers->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Fixed);
-        servers->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Fixed);
-        servers->setColumnWidth(0, 52);
-        servers->setColumnWidth(2, 96);
-        servers->setColumnWidth(3, 68);
-        servers->setColumnWidth(4, 104);
+        servers->setColumnWidth(0, 40);
+        servers->setColumnWidth(2, 84);
+        servers->setColumnWidth(3, 64);
         servers->horizontalHeader()->setStretchLastSection(false);
+        // Прокрутка вбок не нужна: «Название и домен» тянется, остальные
+        // колонки узкие и влезают в панель при любой разумной ширине окна.
+        servers->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         servers->verticalHeader()->hide();
         servers->setSelectionBehavior(QAbstractItemView::SelectRows);
         servers->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -813,12 +814,11 @@ public:
         servers->setTextElideMode(Qt::ElideRight);
         servers->setIconSize(QSize(28, 20));
         servers->setContextMenuPolicy(Qt::CustomContextMenu);
-        servers->setToolTip("Правый щелчок: добавить сервер из буфера обмена, файла или текста или удалить выбранный. Кнопка «Пингануть» проверяет связь сразу, не дожидаясь автоопроса.");
+        servers->setToolTip("Правый щелчок: добавить сервер, удалить или проверить связь сразу, не дожидаясь автоопроса.");
         if (auto* flagHead = servers->horizontalHeaderItem(0)) flagHead->setToolTip("Страна, где находится сервер");
         if (auto* nameHead = servers->horizontalHeaderItem(1)) nameHead->setToolTip("Название сервера, рядом — его доменное имя. Полное описание домена видно во всплывающей подсказке");
         if (auto* stateHead = servers->horizontalHeaderItem(2)) stateHead->setToolTip("Зелёный — сервер отвечает, красный — нет ответа");
-        if (auto* pingHead = servers->horizontalHeaderItem(3)) pingHead->setToolTip("Время ответа сервера. Проверяется через уже открытое соединение; новое открывается, только если его ещё нет");
-        if (auto* nowHead = servers->horizontalHeaderItem(4)) nowHead->setToolTip("Проверить связь с сервером прямо сейчас и сразу увидеть результат");
+        if (auto* pingHead = servers->horizontalHeaderItem(3)) pingHead->setToolTip("Время ответа сервера. Проверяется через уже открытое соединение; новое открывается, только если его ещё нет. Проверить сейчас — правый щелчок по строке");
         serverLay->addWidget(serverTitle);
         serverLay->addWidget(servers, 1);
         timeZoneBox = new QComboBox;
@@ -1557,6 +1557,34 @@ public:
         tray->showMessage("Лазейка", "Свёрнуто в трей. Чтобы выйти совсем, выберите «Закрыть» в меню иконки.", QSystemTrayIcon::Information, 2500);
     }
 
+    // Проверка раскладки таблицы серверов (LZ_UI_TRACE=1): видна ли
+    // горизонтальная прокрутка и сколько места досталось колонкам.
+    void resizeEvent(QResizeEvent* event) override {
+        QMainWindow::resizeEvent(event);
+        if (!qEnvironmentVariableIsSet("LZ_UI_TRACE") || !servers) return;
+        if (width() == traceLastW) return;
+        traceLastW = width();
+        // Раскладка пересчитывается после обработки изменения размера,
+        // поэтому меряем ещё раз с задержкой — уже установившееся состояние.
+        QTimer::singleShot(300, this, [this] { traceLayout("устоялось"); });
+        traceLayout("сразу");
+    }
+
+    void traceLayout(const char* when) {
+        auto* hb = servers->horizontalScrollBar();
+        int sum = 0;
+        for (int c = 0; c < servers->columnCount(); c++) sum += servers->columnWidth(c);
+        logm(QString("Раскладка серверов (%1): окно %2x%3, поле таблицы %4 px, сумма колонок %5 px, прокрутка вбок %6 (предел %7), колонки %8")
+                 .arg(QString::fromUtf8(when)).arg(width()).arg(height())
+                 .arg(servers->viewport()->width()).arg(sum)
+                 .arg(hb->isVisible() ? "видна" : "скрыта").arg(hb->maximum())
+                 .arg([this] {
+                     QStringList w;
+                     for (int c = 0; c < servers->columnCount(); c++) w << QString::number(servers->columnWidth(c));
+                     return w.join('/');
+                 }()));
+    }
+
     void dress(QWidget* w) {
         w->setObjectName("root");
         w->setAttribute(Qt::WA_StyledBackground, true);
@@ -1869,18 +1897,10 @@ public:
         servers->setItem(row, 1, name);
         servers->setItem(row, 2, st);
         servers->setItem(row, 3, ping);
-        // Кнопка ручной проверки: результат появляется сразу, ждать автоопрос
-        // (раз в 30–60 с) не нужно.
-        auto* now = new QPushButton(live.pinging ? "Проверяю…" : "Пингануть");
-        now->setObjectName("ghost");
-        now->setToolTip("Проверить связь с этим сервером прямо сейчас.");
-        now->setEnabled(!live.pinging);
-        connect(now, &QPushButton::clicked, this, [this, key] { pingServerNow(key); });
-        servers->setCellWidget(row, 4, now);
         servers->setRowHeight(row, 36);
     }
 
-    // Немедленная проверка связи по нажатию кнопки: сбрасываем срок
+    // Немедленная проверка связи из контекстного меню: сбрасываем срок
     // автоопроса и запускаем замер прямо сейчас.
     void pingServerNow(const QString& key) {
         ServerInfo target;
@@ -1915,10 +1935,6 @@ public:
         }
         if (auto* ping = servers->item(row, 3))
             ping->setText(live.ping >= 0 ? QString::number(live.ping) + " мс" : live.ping == -2 ? QString("нет") : QString("—"));
-        if (auto* btn = qobject_cast<QPushButton*>(servers->cellWidget(row, 4))) {
-            btn->setEnabled(!live.pinging);
-            btn->setText(live.pinging ? "Проверяю…" : "Пингануть");
-        }
     }
 
     void refillServers() {
@@ -2008,14 +2024,35 @@ public:
     }
 
     void serverMenu(const QPoint& pos) {
-        if (auto* it = servers->itemAt(pos)) servers->selectRow(it->row());
+        QTableWidgetItem* hit = servers->itemAt(pos);
+        if (hit) servers->selectRow(hit->row());
         QMenu menu(servers);
         menu.addAction("Добавить из буфера обмена", this, [this] { addFromClipboard(); });
         menu.addAction("Добавить из текстового файла", this, [this] { addFromFile(); });
         menu.addAction("Добавить из текста", this, [this] { addFromTextDialog(); });
         menu.addSeparator();
+        // Ручная проверка: результат появляется сразу, ждать автоопрос
+        // (раз в 30–60 с) не нужно.
+        QString key;
+        if (hit) {
+            if (auto* first = servers->item(hit->row(), 0)) key = first->data(Qt::UserRole).toString();
+        }
+        const bool pinging = !key.isEmpty() && serverLive.value(key).pinging;
+        QAction* check = menu.addAction(pinging ? QString("Проверяю…") : QString("Проверить связь"), this, [this, key] {
+            if (!key.isEmpty()) pingServerNow(key);
+        });
+        check->setEnabled(!key.isEmpty() && !pinging);
         QAction* del = menu.addAction("Удалить сервер", this, [this] { removeServer(); });
-        del->setEnabled(servers->currentRow() >= 0 && servers->itemAt(pos) != nullptr);
+        del->setEnabled(servers->currentRow() >= 0 && hit != nullptr);
+        // След для отладки (LZ_UI_TRACE=1): какие пункты предлагает меню.
+        if (qEnvironmentVariableIsSet("LZ_UI_TRACE")) {
+            QStringList seen;
+            for (auto* a : menu.actions())
+                seen << (a->isSeparator() ? QString("---")
+                                          : a->text() + (a->isEnabled() ? "" : " (недоступно)"));
+            logm(QString("Меню серверов: %1; строка выбрана %2")
+                     .arg(seen.join(", "), hit ? "да" : "нет"));
+        }
         menu.exec(servers->viewport()->mapToGlobal(pos));
     }
 
@@ -3632,6 +3669,7 @@ public:
     QLabel* state = nullptr;
     QLabel* serverLine = nullptr;
     QTableWidget* servers = nullptr;
+    int traceLastW = -1;
     QComboBox* timeZoneBox = nullptr;
     QString tzSig;
     std::chrono::steady_clock::time_point lastTzUi{};

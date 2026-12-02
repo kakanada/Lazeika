@@ -13,8 +13,8 @@ android {
         applicationId = "ru.lazeyka.panel"
         minSdk = 29
         targetSdk = 33
-        versionCode = 19
-        versionName = "0.19"
+        versionCode = 21
+        versionName = "0.21"
     }
 
     // Подпись — свой release-ключ CN=Lazeyka. Публичный отладочный ключ

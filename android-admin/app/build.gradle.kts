@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -11,29 +13,46 @@ android {
         applicationId = "ru.lazeyka.panel"
         minSdk = 29
         targetSdk = 33
-        versionCode = 18
-        versionName = "0.18"
+        versionCode = 19
+        versionName = "0.19"
     }
 
-    // Подпись — тот же публичный отладочный ключ (CN=Android Debug), что у
-    // клиентского приложения ru.lazeyka.app: у него есть репутация у Google,
-    // и Play Protect его не блокирует. Свой ключ CN=Lazeyka (0.14–0.15) давал
-    // блокировку установки как «неизвестного» приложения.
-    // Побочный плюс: все прошлые версии админки (0.5–0.13) подписаны этим же
-    // ключом, поэтому обновление ставится поверх любой из них без Lineage.
-    signingConfigs {
-        create("releaseDebugKey") {
-            storeFile = File(System.getProperty("user.home"), ".android/debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
+    // Подпись — свой release-ключ CN=Lazeyka. Публичный отладочный ключ
+    // (CN=Android Debug) в RELEASE-сборке (debuggable=false) — несогласованность,
+    // типичный признак перепакованного APK, за который цепляется Play Protect.
+    // Обновление поверх старых версий (0.5–0.18, подписаны debug-ключом)
+    // обеспечивает SigningCertificateLineage: сам APK подписывается с lineage
+    // отдельным шагом (apksigner sign --next-signer … --lineage secrets\lineage.bin),
+    // иначе Android отказал бы в установке.
+    //
+    // Ключ и пароли — только в secrets\ (каталог не коммитится) или в
+    // переменных окружения LAZEYKA_KEYSTORE / _PASS / _ALIAS. В репозитории
+    // паролей нет: без них release собирается неподписанным, а подпись
+    // ставится тем же apksigner с lineage.
+    val signProps = Properties().apply {
+        val f = rootProject.file("../secrets/signing.properties")
+        if (f.exists()) f.inputStream().use { load(it) }
+    }
+    fun signOption(env: String, prop: String, def: String?): String? =
+        System.getenv(env) ?: signProps.getProperty(prop) ?: def
+
+    val keystorePath = signOption("LAZEYKA_KEYSTORE", "keystore", null)
+    val keystorePass = signOption("LAZEYKA_KEYSTORE_PASS", "storePassword", null)
+    if (keystorePath != null && keystorePass != null) {
+        signingConfigs {
+            create("release") {
+                storeFile = File(keystorePath)
+                storePassword = keystorePass
+                keyAlias = signOption("LAZEYKA_KEY_ALIAS", "keyAlias", "lazeyka")
+                keyPassword = signOption("LAZEYKA_KEY_PASS", "keyPassword", keystorePass)
+            }
         }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("releaseDebugKey")
+            signingConfigs.findByName("release")?.let { signingConfig = it }
         }
     }
 

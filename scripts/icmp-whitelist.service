@@ -1,0 +1,8 @@
+[Unit]
+Description=Sync ICMP whitelist from karaul/ssh-guard lists
+After=network-online.target ufw.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/sync-icmp-whitelist.sh

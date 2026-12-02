@@ -317,6 +317,7 @@ bool admin_settings(HttpCtx& q) {
     const std::string old_host = trim(G->store.get("redirect_host"));
     const std::string old_port = G->store.get("redirect_port", "80");
     const std::string old_scheme = trim(G->store.get("redirect_scheme"));
+    const std::string old_filter = cover_filter_state();
     if (q.method == "POST") {
         const J in = q.json();
         // Сначала проверяем новые поля, чтобы не применить половину настроек.
@@ -328,6 +329,29 @@ bool admin_settings(HttpCtx& q) {
                     q.out.status = 400;
                     q.out.type = "application/json";
                     q.out.body = "{\"error\":\"bad redirect_scheme\"}";
+                    return true;
+                }
+                continue;
+            }
+            // Фильтр заглушки: списки разбираются тем же кодом, что и при
+            // проверке соединения, — что приняли, то и работает.
+            if (kv.first == "cover_mode" || kv.first == "cover_ip_allow" ||
+                kv.first == "cover_domain_allow" || kv.first == "cover_country_allow") {
+                const std::string text = kv.second.type == J::STR ? kv.second.s : std::string();
+                const std::string err = cover_filter_validate(kv.first, text);
+                if (!err.empty()) {
+                    q.out.status = 400;
+                    q.out.type = "application/json";
+                    q.out.body = "{\"error\":" + jstr(err).dump() + "}";
+                    return true;
+                }
+                continue;
+            }
+            if (kv.first == "cover_listen_all") {
+                if (kv.second.type != J::BOOL && kv.second.type != J::NUM) {
+                    q.out.status = 400;
+                    q.out.type = "application/json";
+                    q.out.body = "{\"error\":\"bad cover_listen_all\"}";
                     return true;
                 }
                 continue;
@@ -356,6 +380,11 @@ bool admin_settings(HttpCtx& q) {
                 G->store.set(kv.first, utf8_truncate(one_line(kv.second.s), 64));
             else if (kv.first == "cover_kind")
                 G->store.set(kv.first, kv.second.s);
+            else if (kv.first == "cover_mode")
+                G->store.set(kv.first, lower_copy(trim(kv.second.s)));
+            else if (kv.first == "cover_ip_allow" || kv.first == "cover_domain_allow" ||
+                     kv.first == "cover_country_allow")
+                G->store.set(kv.first, trim(kv.second.type == J::STR ? kv.second.s : ""));
             else if (kv.first == "redirect_scheme")
                 G->store.set(kv.first, lower_copy(trim(kv.second.type == J::STR ? kv.second.s : "")));
             else if (kv.second.type == J::BOOL)
@@ -368,7 +397,8 @@ bool admin_settings(HttpCtx& q) {
         if (old_cover != cover_kind() || old_name != cover_name() ||
             old_host != trim(G->store.get("redirect_host")) ||
             old_port != G->store.get("redirect_port", "80") ||
-            old_scheme != trim(G->store.get("redirect_scheme")))
+            old_scheme != trim(G->store.get("redirect_scheme")) ||
+            old_filter != cover_filter_state())
             log_cover_config();
         G->log_debug("Настройки узла изменены: " + q.client_ip());
     }
@@ -395,6 +425,15 @@ bool admin_settings(HttpCtx& q) {
       << ",\"redirect_scheme\":" << jstr(trim(G->store.get("redirect_scheme")))
       << ",\"cover_kind\":" << jstr(cover_kind())
       << ",\"cover_name\":" << jstr(cover_name())
+      // Фильтр заглушки: списки отдаём ровно как сохранили, чтобы панель
+      // показывала то же, что видит сервер.
+      << ",\"cover_listen_all\":" << (G->store.get("cover_listen_all", "1") != "0")
+      << ",\"cover_mode\":" << jstr(lower_copy(trim(G->store.get("cover_mode", "allow"))) == "deny"
+                                         ? "deny"
+                                         : "allow")
+      << ",\"cover_ip_allow\":" << jstr(G->store.get("cover_ip_allow"))
+      << ",\"cover_domain_allow\":" << jstr(G->store.get("cover_domain_allow"))
+      << ",\"cover_country_allow\":" << jstr(G->store.get("cover_country_allow"))
       << ",\"update_url\":" << jstr(G->store.get("update_url", "https://llight3d.ru:18443"))
       << ",\"version\":" << jstr(std::string(kServerVersion))
       // Ключ подключения мобильной админки. Отдаём только здесь: обработчик

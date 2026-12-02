@@ -139,10 +139,47 @@ bool looks_like_client_hello(const unsigned char* b, int n) {
     return rec >= 41 && rec <= 18432 && hs >= 41 && hs + 4 <= rec;
 }
 
+// Имя сервера (SNI) из ClientHello. Пустая строка — расширения нет или
+// заголовок пришёл не целиком. Нужно фильтру заглушки: по имени решается,
+// отвечать ли вообще.
+std::string client_hello_sni(const unsigned char* b, int n) {
+    size_t i = 5;  // заголовок записи TLS (5 байт)
+    if (n < 9 || b[i] != 0x01) return {};
+    const size_t hs_len = ((size_t)b[i + 1] << 16) | ((size_t)b[i + 2] << 8) | b[i + 3];
+    i += 4;
+    const size_t hs_end = std::min((size_t)n, i + hs_len);
+    i += 2 + 32;  // версия клиента и случайные 32 байта
+    if (i >= hs_end) return {};
+    i += 1 + (size_t)b[i];  // идентификатор сессии
+    if (i + 2 > hs_end) return {};
+    i += 2 + (((size_t)b[i] << 8) | b[i + 1]);  // наборы шифров
+    if (i + 1 > hs_end) return {};
+    i += 1 + (size_t)b[i];  // методы сжатия
+    if (i + 2 > hs_end) return {};
+    const size_t ext_end = std::min(hs_end, i + 2 + (((size_t)b[i] << 8) | b[i + 1]));
+    i += 2;
+    while (i + 4 <= ext_end) {
+        const unsigned type = ((unsigned)b[i] << 8) | b[i + 1];
+        const size_t len = ((size_t)b[i + 2] << 8) | b[i + 3];
+        i += 4;
+        if (i + len > ext_end) return {};
+        if (type == 0x0000 && len >= 5) {
+            // server_name: список, тип записи 0 — имя хоста.
+            const size_t name_len = ((size_t)b[i + 3] << 8) | b[i + 4];
+            if (b[i + 2] != 0 || 5 + name_len > len) return {};
+            return std::string((const char*)b + i + 5, name_len);
+        }
+        i += len;
+    }
+    return {};
+}
+
 // Ждём первые байты и решаем, звать ли SSL_accept. Не-TLS данные
 // обрабатываем здесь же. false — соединение уже закрыто.
-bool tls_preface_ok(int fd) {
-    unsigned char buf[9] = {};
+bool tls_preface_ok(int fd, std::string* sni) {
+    // Буфера хватает на обычный ClientHello: имя сервера лежит в первых
+    // расширениях, а весь заголовок записи читать не нужно.
+    unsigned char buf[2048] = {};
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kHandshakeTimeoutSec);
     int n = 0;
     for (;;) {
@@ -162,7 +199,14 @@ bool tls_preface_ok(int fd) {
             n = peeked;
             break;  // это не TLS
         }
-        if (peeked >= (int)sizeof(buf)) {
+        // Ждём запись целиком (или сколько влезло в буфер): обрывок
+        // ClientHello не даёт разобрать ни SNI, ни согласованность заголовков.
+        int want = 9;
+        if (peeked >= 5) {
+            want = ((int)buf[3] << 8 | buf[4]) + 5;
+            if (want > (int)sizeof(buf)) want = (int)sizeof(buf);
+        }
+        if (peeked >= want) {
             n = peeked;
             break;
         }
@@ -186,13 +230,31 @@ bool tls_preface_ok(int fd) {
         drain_input(fd);
         return false;
     }
+    if (sni) *sni = client_hello_sni(buf, n);
     return true;
 }
 
 void tls_client(SSL_CTX* ctx, int fd) {
     refresh_cookie.clear();
     req_ip = peer_ip(fd);
-    if (!tls_preface_ok(fd)) {
+    // Фильтр заглушки, первая половина: адрес клиента (IP, CIDR, страна).
+    // Не прошёл — молчим, как закрытый порт: не отдаём сертификат, ничего не
+    // отправляем. Недренированная очередь заставляет ядро ответить RST — то,
+    // что и делает порт, на котором никто не слушает.
+    std::string why;
+    if (!cover_filter_pass_ip(req_ip, &why)) {
+        G->log_debug("Фильтр заглушки: " + why + ", соединение закрыто (" + req_ip + ")");
+        ::close(fd);
+        return;
+    }
+    std::string sni;
+    if (!tls_preface_ok(fd, &sni)) {
+        ::close(fd);
+        return;
+    }
+    // Вторая половина: доменное имя из SNI.
+    if (!cover_filter_pass_name(sni, &why)) {
+        G->log_debug("Фильтр заглушки: " + why + ", соединение закрыто (" + req_ip + ")");
         ::close(fd);
         return;
     }

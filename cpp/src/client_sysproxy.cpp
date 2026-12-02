@@ -9,6 +9,110 @@
 void restoreSavedTime();
 void ensureProxyGuard();
 
+// --- аварийный перезапуск клиента ----------------------------------------
+// GUI и служба TUN связаны каналом: смерть процесса GUI рвёт канал (WSA 10054),
+// служба гасит режим и откатывает сеть. Сторож возвращает прокси, а если смерть
+// была аварийной — поднимает клиент заново с прежними аргументами (включая
+// --tun-on), чтобы туннель вернулся без участия пользователя.
+// Причина обрыва и замер — docs/журнал/crash-loop.md.
+
+static const int kMaxRestartAttempts = 3;     // попыток подряд
+static const qint64 kRestartWindowSec = 600;  // окно, за которое они считаются
+static const int kRestartDelayMs = 2500;      // пауза перед запуском
+
+QString cleanExitFlagPath() { return dataDir() + "/clean-exit.flag"; }
+QString restartAttemptsPath() { return dataDir() + "/restart-attempts.txt"; }
+
+// Аргументы GUI для перезапуска. Parse argv делает desktop.cpp, дальше они
+// живут здесь, пока ensureProxyGuard не передаст их сторожу.
+static QStringList g_guardArgs;
+// Перезапускать ли этот запуск вовсе. Ставится только окном: консольный режим
+// (--console) и восстановление по снимку сторож не перезапускает.
+static bool g_restartAllowed = false;
+
+void setRestartArgs(int argc, char** argv) {
+    g_guardArgs.clear();
+    for (int i = 1; i < argc; i++) g_guardArgs << QString::fromLocal8Bit(argv[i]);
+    // Окно без аргументов (двойной щелчок по ярлыку) — тоже окно, его
+    // перезапускать нужно, поэтому признак передаётся отдельно от списка args.
+    g_restartAllowed = true;
+    // Новый запуск начинается с чистого листа: флаг от прошлого выхода сюда
+    // относиться не может, иначе он подавил бы перезапуск после аварии.
+    QFile::remove(cleanExitFlagPath());
+}
+
+// Штатный выход: флаг пишется в aboutToQuit раньше остальной уборки. Сторож по
+// нему отличает «пользователь закрыл приложение» от аварийной смерти процесса.
+void markCleanExit() {
+    QDir().mkpath(dataDir());
+    QFile f(cleanExitFlagPath());
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) f.write("clean\n");
+    // Попытки считаются только подряд: после штатного выхода счётчик не нужен.
+    QFile::remove(restartAttemptsPath());
+}
+
+// Прочитать и снять флаг: он относится ровно к одному завершению процесса.
+static bool takeCleanExitFlag() {
+    if (!QFile::exists(cleanExitFlagPath())) return false;
+    QFile::remove(cleanExitFlagPath());
+    return true;
+}
+
+// Сколько перезапусков уже было за окно. Метки лежат в файле: каждый
+// перезапуск — это новый процесс, память сторожа между ними не переживает.
+static int recentRestartAttempts() {
+    QFile f(restartAttemptsPath());
+    if (!f.open(QIODevice::ReadOnly)) return 0;
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    int n = 0;
+    for (const QString& line : QString::fromUtf8(f.readAll()).split('\n')) {
+        bool ok = false;
+        const qint64 t = line.trimmed().toLongLong(&ok);
+        if (ok && now - t >= 0 && now - t < kRestartWindowSec) n++;
+    }
+    return n;
+}
+
+static void addRestartAttempt() {
+    QDir().mkpath(dataDir());
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    QStringList keep;
+    QFile in(restartAttemptsPath());
+    if (in.open(QIODevice::ReadOnly)) {
+        for (const QString& line : QString::fromUtf8(in.readAll()).split('\n')) {
+            const QString s = line.trimmed();
+            bool ok = false;
+            const qint64 t = s.toLongLong(&ok);
+            if (ok && now - t >= 0 && now - t < kRestartWindowSec) keep << QString::number(t);
+        }
+        in.close();
+    }
+    keep << QString::number(now);
+    QFile out(restartAttemptsPath());
+    if (out.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        out.write(keep.join('\n').toUtf8() + '\n');
+}
+
+// Работает ли уже окно клиента (кроме этого сторожа). Если пользователь успел
+// запустить приложение сам, второй экземпляр не нужен.
+static bool otherClientAlive(unsigned long selfPid) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe;
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if ((unsigned long)pe.th32ProcessID == selfPid) continue;
+            if (QString::fromWCharArray(pe.szExeFile).compare("myproxy.exe", Qt::CaseInsensitive) != 0) continue;
+            found = true;
+            break;
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
 static const wchar_t* kInetSettings = L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
 
 QString proxyBackupPath() { return dataDir() + "/proxy-backup.txt"; }
@@ -215,7 +319,12 @@ void ensureProxyGuard() {
     static bool guard = false;
     if (guard) return;
     guard = true;
-    QProcess::startDetached(QCoreApplication::applicationFilePath(), {"--proxy-guard", QString::number(GetCurrentProcessId())});
+    // Сторож получает PID и аргументы запуска: по ним он поднимет клиент после
+    // аварии (включая --tun-on, если туннель был включён). Метка --restart-args
+    // говорит «это окно, перезапускай», даже когда аргументов нет вовсе.
+    QStringList args{"--proxy-guard", QString::number(GetCurrentProcessId())};
+    if (g_restartAllowed) args << "--restart-args" << g_guardArgs;
+    QProcess::startDetached(QCoreApplication::applicationFilePath(), args);
 }
 
 std::atomic<bool> g_localProxyListening{false};
@@ -393,20 +502,32 @@ void releaseCaptureProxy() {
 
 // Сторож: ждёт, пока основной процесс исчезнет, и возвращает системный прокси
 // к сохранённому состоянию. Если снимка нет, чужие настройки не трогает.
-int proxyGuard(unsigned long pid) {
+// Аварийную смерть (флага штатного выхода нет) он лечит перезапуском клиента.
+// canRestart — окно ли это (консольный режим не перезапускается).
+int proxyGuard(unsigned long pid, const QStringList& restartArgs, bool canRestart) {
     HANDLE ph = nullptr;
     for (int i = 0; i < 100 && !ph; i++) {
-        ph = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
+        // Кроме ожидания нужно право на чтение кода выхода: без него в журнал
+        // попадёт «код неизвестен» вместо настоящего 0xc0000602.
+        ph = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+        if (!ph) ph = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
         if (ph) break;
         // Ждём, пока основной процесс появится в доступе; если его уже нет —
         // OpenProcess вернёт ERROR_INVALID_PARAMETER.
         if (GetLastError() == ERROR_INVALID_PARAMETER) break;
         Sleep(100);
     }
+    DWORD exitCode = 0;
+    bool haveExitCode = false;
     if (ph) {
         WaitForSingleObject(ph, INFINITE);
+        // Код нужен только для журнала: аварию отличает флаг штатного выхода,
+        // потому что падение потока Qt завершает процесс не всегда с нулём.
+        haveExitCode = GetExitCodeProcess(ph, &exitCode) != 0;
         CloseHandle(ph);
     }
+    // Флаг снимаем сразу после смерти процесса: он относится к этому запуску.
+    const bool cleanExit = takeCleanExitFlag();
     ProxyState snapshot;
     ProxyState current;
     bool valid = loadProxySnapshot(snapshot);
@@ -432,6 +553,52 @@ int proxyGuard(unsigned long pid) {
         setRestoreRunOnce(false);
     }
     restoreSavedTime();
+
+    // Прокси возвращён. Теперь решаем, поднимать ли клиент заново.
+    const QString codeText = haveExitCode ? QString("код 0x%1").arg(exitCode, 8, 16, QChar('0'))
+                                          : QString("код неизвестен");
+    if (cleanExit) {
+        // Штатный выход: пользователь сам закрыл приложение.
+        return 0;
+    }
+    if (GetSystemMetrics(SM_SHUTTINGDOWN) != 0) {
+        proxyLog(QString("Клиент завершился (%1) при завершении работы Windows; перезапуск не нужен.").arg(codeText));
+        return 0;
+    }
+    if (!restartOnCrashFromConfig()) {
+        proxyLog(QString("Клиент завершился аварийно (%1), перезапуск при сбое выключен в настройках.").arg(codeText));
+        return 0;
+    }
+    if (!canRestart) {
+        // Консольный режим (--console) и восстановление по снимку: это не окно
+        // клиента, перезапускать нечего.
+        proxyLog(QString("Клиент завершился аварийно (%1), этот режим запуска не перезапускается.").arg(codeText));
+        return 0;
+    }
+    if (otherClientAlive(GetCurrentProcessId())) {
+        proxyLog(QString("Клиент завершился аварийно (%1), но окно клиента уже открыто заново; перезапуск не нужен.").arg(codeText));
+        return 0;
+    }
+    const int done = recentRestartAttempts();
+    if (done >= kMaxRestartAttempts) {
+        // Постоянно падающий клиент не должен дать вечный цикл перезапусков.
+        proxyLog(QString("Перезапуск отменён: исчерпаны попытки (%1 из %2 за %3 минут).")
+                     .arg(done).arg(kMaxRestartAttempts).arg(kRestartWindowSec / 60));
+        return 0;
+    }
+    const QString exe = QCoreApplication::applicationFilePath();
+    if (exe.isEmpty()) {
+        proxyLog("Перезапуск отменён: не удалось определить путь к программе.");
+        return 0;
+    }
+    proxyLog(QString("Клиент завершился аварийно (%1), перезапускаю (попытка %2 из %3).")
+                 .arg(codeText).arg(done + 1).arg(kMaxRestartAttempts));
+    addRestartAttempt();
+    // Пауза: служба должна успеть погасить режим и откатить сеть по закрытому
+    // каналу, иначе новый клиент застанет сеанс ещё живым.
+    QThread::msleep(kRestartDelayMs);
+    if (!QProcess::startDetached(exe, restartArgs))
+        proxyLog("Не удалось перезапустить клиент.");
     return 0;
 }
 #endif  // _WIN32

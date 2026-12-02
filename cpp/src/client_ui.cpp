@@ -1035,6 +1035,10 @@ public:
         maskTimer->start(700);
         watchNetwork();
         connect(qApp, &QApplication::aboutToQuit, this, [] {
+            // Штатный выход помечается флагом первым же действием: по нему
+            // сторож прокси отличает выход пользователя от аварии и не
+            // перезапускает клиент.
+            markCleanExit();
             // При выходе при включённом TUN обязательно гасим стек и службу:
             // иначе маршруты всего ПК остались бы без транспорта.
             tunStopSync(20000);
@@ -2907,6 +2911,13 @@ public:
         autoStart->setChecked(cur.autostart);
         auto* connectNow = new QCheckBox("Подключаться сразу после запуска приложения");
         connectNow->setChecked(cur.connectOnStart);
+        auto* restartCrash = new QCheckBox("Перезапускать клиент при сбое");
+        restartCrash->setChecked(restartOnCrash());
+        restartCrash->setToolTip("Если приложение аварийно завершится, оно запустится снова и восстановит туннель.");
+        auto* restartHint = new QLabel("Если приложение аварийно завершится, оно запустится снова и восстановит туннель. "
+                                       "При обычном выходе кнопкой «Закрыть» перезапуска не будет.");
+        restartHint->setObjectName("muted");
+        restartHint->setWordWrap(true);
         auto* allowBypass = new QCheckBox("Пробовать следующий сервер, если этот не отвечает");
         allowBypass->setChecked(cur.allowBypass);
         allowBypass->setToolTip("Если сервер не отвечает, подключение может уйти через следующий сервер. Точные пределы задаются в настройках звена.");
@@ -2946,6 +2957,8 @@ public:
         box->button(QDialogButtonBox::Close)->setText("Закрыть");
         form->addRow(autoStart);
         form->addRow(connectNow);
+        form->addRow(restartCrash);
+        form->addRow(restartHint);
         form->addRow(allowBypass);
         form->addRow(maskLocale);
         form->addRow(maskBrowsers);
@@ -2976,6 +2989,7 @@ public:
             next.logPath = file == dataDir() + "/qt.log" ? QString() : file;
             next.logMaxBytes = (qint64)size->value() * 1024 * 1024;
             { std::lock_guard<std::mutex> g(settingsMu); GSettings = next; }
+            setRestartOnCrash(restartCrash->isChecked());
             {
                 std::lock_guard<std::mutex> g(S->mu);
                 S->reannounce = next.reannounce;
@@ -3701,6 +3715,9 @@ int runGuiClient(int argc, char** argv, bool tunOn) {
     app.setWindowIcon(QIcon(":/myproxy.ico"));
     QCoreApplication::setOrganizationName("myproxy");
     QCoreApplication::setApplicationName("myproxy");
+    // Аргументы запуска передаются сторожу: по ним он поднимет клиент заново
+    // после аварийной смерти, включая --tun-on, если туннель был включён.
+    setRestartArgs(argc, argv);
     static State state;
     S = &state;
     loadAppSettings();

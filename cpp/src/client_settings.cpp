@@ -95,6 +95,23 @@ mpx::J jlist(const QStringList& xs) {
     for (const QString& s : xs) a.push_back(mpx::jstr(s.toStdString()));
     return mpx::jarr(std::move(a));
 }
+
+// Перезапуск после аварии: настройка живёт в config.json рядом с маршрутами.
+// Атомарная, потому что её читают и окно, и сторож прокси из другого процесса.
+static std::atomic<bool> g_restartOnCrash{true};
+bool restartOnCrash() { return g_restartOnCrash.load(); }
+void setRestartOnCrash(bool on) { g_restartOnCrash.store(on); }
+
+// Сторожу State недоступен, поэтому он читает один этот ключ из файла.
+// Файла нет или он битый — поведение по умолчанию (перезапускать).
+bool restartOnCrashFromConfig() {
+    QFile f(dataDir() + "/config.json");
+    if (!f.open(QIODevice::ReadOnly)) return true;
+    bool ok = false;
+    mpx::J j = mpx::J::parse(withoutBom(f.readAll()).toStdString(), &ok);
+    if (!ok) return true;
+    return j.flag("restart_on_crash", true);
+}
 void save_state() {
     std::vector<ServerInfo> servers;
     std::vector<ChainCfg> chains;
@@ -174,7 +191,10 @@ void save_state() {
                              {"rotate_sec", mpx::jnum(rotate_sec)},
                              {"mux_conn", mpx::jnum(mux_conn)},
                              {"bypass_global", mpx::jbool(bypass)},
-                             {"insecure_tls", mpx::jbool(insecure)}});
+                             {"insecure_tls", mpx::jbool(insecure)},
+                             // Поднимать ли клиент заново после аварийной смерти
+                             // (переключатель в настройках окна).
+                             {"restart_on_crash", mpx::jbool(restartOnCrash())}});
     QDir().mkpath(dataDir());
     QFile f(dataDir() + "/config.json");
     if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) f.write(root.dump().c_str());
@@ -270,6 +290,9 @@ void load_state() {
     if (S->mux_conn < 2) S->mux_conn = 2;
     if (S->mux_conn > 6) S->mux_conn = 6;
     if (j.get("bypass_global")) S->bypass_global = j.flag("bypass_global", true);
+    // Перезапускать ли клиент после аварии. Старый config.json поля не имеет —
+    // тогда включено, как и раньше (просто раньше перезапуска не было вовсе).
+    setRestartOnCrash(j.flag("restart_on_crash", true));
     // Поля tun_mode и tun_unknown из прежних сборок здесь намеренно не
     // читаются: что забирать в туннель, решают только правила маршрутов
     // («Забирает»). Старый config.json с этими ключами читается без ошибок —

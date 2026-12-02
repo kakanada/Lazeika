@@ -2,6 +2,9 @@
 //
 // Здесь только разбор режимов командной строки и передача управления модулям:
 //   --proxy-guard <pid>  — сторож системного прокси (запускается клиентом);
+//                          после pid идёт метка --restart-args (значит, что
+//                          это окно и его надо поднимать после аварии) и сами
+//                          аргументы запуска;
 //   --restore-proxy      — тихо вернуть прокси и время по снимкам и выйти
 //                          (крючок RunOnce на случай аварийного завершения);
 //   --console            — без окна: локальный прокси, API и объявление;
@@ -27,12 +30,28 @@ int main(int argc, char** argv) {
     bool restoreProxy = false;
     bool tunOn = false;
     unsigned long guardPid = 0;
+    QStringList guardRestartArgs;
+    bool guardCanRestart = false;
     for (int i = 1; i < argc; i++) {
         QString a = QString::fromLocal8Bit(argv[i]);
         if (a == "--console") console = true;
         if (a == "--restore-proxy") restoreProxy = true;
         if (a == "--tun-on") tunOn = true;
-        if (a == "--proxy-guard" && i + 1 < argc) guardPid = QString::fromLocal8Bit(argv[++i]).toULong();
+        if (a == "--proxy-guard" && i + 1 < argc) {
+            guardPid = QString::fromLocal8Bit(argv[++i]).toULong();
+            // Всё, что идёт после pid, — признаки перезапуска. Разбор
+            // закончен: остальные режимы сюда не примешиваются.
+            guardRestartArgs.clear();
+            guardCanRestart = false;
+            for (int k = i + 1; k < argc; k++) {
+                const QString rest = QString::fromLocal8Bit(argv[k]);
+                // Метка ставится окном даже при пустом списке аргументов:
+                // без неё сторож не отличил бы окно от консольного режима.
+                if (rest == "--restart-args") { guardCanRestart = true; continue; }
+                guardRestartArgs << rest;
+            }
+            break;
+        }
     }
 #ifdef _WIN32
     // Сторож, восстановление по снимку и тихий режим работают с Qt (QFile,
@@ -43,7 +62,7 @@ int main(int argc, char** argv) {
         QCoreApplication::setOrganizationName("myproxy");
         QCoreApplication::setApplicationName("myproxy");
         QCoreApplication app(argc, argv);
-        return proxyGuard(guardPid);
+        return proxyGuard(guardPid, guardRestartArgs, guardCanRestart);
     }
     if (restoreProxy) {
         // Тихий режим для RunOnce: только вернуть прокси по снимку и выйти.

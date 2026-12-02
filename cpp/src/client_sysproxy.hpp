@@ -39,4 +39,13 @@ bool dropOurProxyIfAny();
 bool localProxyListening();
 
 // Сторож: дождаться исчезновения основного процесса и вернуть прокси.
-int proxyGuard(unsigned long pid);
+// restartArgs — аргументы GUI, с которыми его надо поднять после аварии;
+// canRestart — окно ли это (консольный режим не перезапускается).
+int proxyGuard(unsigned long pid, const QStringList& restartArgs, bool canRestart);
+
+// Запомнить аргументы запуска GUI: сторож передаёт их перезапускаемому клиенту.
+// Консольный режим (--console) не вызывает: его перезапускать не нужно.
+void setRestartArgs(int argc, char** argv);
+
+// Штатный выход: поставить флаг, чтобы сторож не принял его за аварию.
+void markCleanExit();

@@ -42,5 +42,12 @@ mpx::J jlist(const QStringList& xs);
 void save_state();
 void load_state();
 
+// «Перезапускать клиент при сбое» (config.json, по умолчанию включено).
+bool restartOnCrash();
+void setRestartOnCrash(bool on);
+
+// То же, но чтением файла: сторож прокси работает без State и настроек.
+bool restartOnCrashFromConfig();
+
 ServerInfo server_from_text(const QString& text);
 void upsert_server(ServerInfo info);

@@ -6,6 +6,7 @@
 //
 // Здесь только Windows-часть: реестр, файлы браузеров, системное время.
 #include "client_types.hpp"
+#include <functional>
 
 #ifdef _WIN32
 
@@ -101,6 +102,14 @@ bool applyRegionTime(const wchar_t* zone, GEOID geo);
 
 QString autoMaskProfile();
 void setAutoMaskProfile(const QString& v);
+// Профиль времени может быть привязан к конкретной цепочке («chain:<uid>»).
+// Окно знает, какой сервер стоит последним в цепочке, а этот модуль — как из
+// страны получить часовой пояс: разрешение идёт через переданную функцию.
+using ChainTimeProfileFn = std::function<QString(int)>;
+void setChainTimeProfileResolver(ChainTimeProfileFn fn);
+// «auto», «chain:<uid>» или готовый «страна|зона» → «страна|зона» (пусто,
+// если страна ещё не определилась).
+QString resolveTimeProfile(const QString& raw);
 bool maskBrowserFilesApplied(const QString& tag);
 QString maskProfileTag();
 void maskBrowserTick();

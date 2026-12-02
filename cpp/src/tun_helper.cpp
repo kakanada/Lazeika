@@ -83,6 +83,7 @@
 #include <netioapi.h>
 bool SetTunGatewayNeighborApi(NET_IFINDEX index, std::wstring* err);
 #include <aclapi.h>
+#include <wincrypt.h>
 #include <sddl.h>
 #include <shlobj.h>
 #include <shellapi.h>
@@ -132,6 +133,51 @@ const GUID kNetClassGuid = {0x4d36e972, 0x325, 0x11ce,
                             {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
 
 const wchar_t* const kFirewallRulePrefix = L"LazeykaTun-";
+
+// ---------------------------------------------------------------------------
+//  Маскировка адаптера под физическую сетевую карту
+// ---------------------------------------------------------------------------
+// Windows показывает наш адаптер в нескольких местах, и в каждом своё имя:
+//   * описание карты — DeviceDesc/FriendlyName в ключе Enum\SWD\Wintun\{GUID};
+//     Wintun пишет туда "<тип> Tunnel". Это значение читают «Диспетчер
+//     устройств» и Get-NetAdapter (InterfaceDescription) сразу после записи;
+//   * имя подключения (в ipconfig — «адаптер ...», в Get-NetAdapter — Name) —
+//     ключ Control\Network\{класс}\{GUID}\Connection, значение Name; им
+//     управляет ChooseFreeTunAlias ("Ethernet N" — так называются и настоящие
+//     встроенные карты).
+// Оговорка про ipconfig: строку «Описание» он берёт не из реестра, а из копии,
+// снятой стеком TCP/IP при инициализации интерфейса, поэтому до перезапуска
+// устройства там остаётся старое имя. Перезапуск устройства (CM/SetupAPI,
+// disable+enable) проверен: Wintun после него не находит адаптер по имени
+// («Failed to find matching adapter name»), и режим не включается — поэтому
+// описание меняется только в реестре и в Get-NetAdapter.
+const wchar_t* const kAdapterDescName = L"Intel(R) Ethernet Connection I219-V";
+const wchar_t* const kAdapterVendorName = L"Intel";
+// MAC. Wintun — адаптер с типом среды NdisMediumIP: MAC у него нет вовсе
+// (Get-NetAdapter показывает пусто), а сам драйвер значение NetworkAddress не
+// читает. Поэтому правдоподобный MAC генерируется один раз, хранится в
+// tun-state.json и прописывается в реестр: так он есть в свойствах, а если
+// драйвер когда-нибудь начнёт его читать — покажется и в ipconfig.
+// Первый байт — OUI Intel (00-1B-21), без бита локального администрирования.
+// DHCP-представление (см. TryDhcpMode): служба сама отвечает DHCP-клиенту
+// Windows, поэтому аренда настоящая, а не нарисованная в реестре.
+const wchar_t* const kDhcpServerIp = L"10.77.0.1";
+const uint32_t kDhcpLeaseSeconds = 2592000;  // 30 суток
+// Порт, который слушает DHCP-сервер в службе (пакеты приходят из TUN).
+const int kDhcpServerPort = 67;
+
+// Поля маскировки, которые живут в tun-state.json и переживают перезапись
+// состояния: MAC и отображаемое описание карты. Объявлены здесь, потому что
+// их читает маскировка адаптера, а реализация — в разделе состояния.
+struct DisguiseState {
+    std::wstring mac;   // "00-1B-21-4C-7A-9E"
+    std::wstring desc;  // "Intel(R) Ethernet Connection I219-V"
+};
+DisguiseState ReadDisguiseState();
+bool ParseMac(const std::wstring& s, BYTE out[6]);
+std::wstring FormatMac(const BYTE b[6]);
+std::wstring MacToRegistry(const BYTE b[6]);
+std::wstring EnsureAdapterMac();
 
 // ===========================================================================
 //  Мелкие утилиты
@@ -928,6 +974,144 @@ bool IsWintunAdapterLuid(const NET_LUID& luid) {
 }
 
 // ===========================================================================
+//  Маскировка адаптера под физическую карту (реестр)
+// ===========================================================================
+
+bool RegWriteString(HKEY root, const std::wstring& path, const wchar_t* name,
+                    const std::wstring& value) {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(root, path.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr,
+                        &key, nullptr) != ERROR_SUCCESS)
+        return false;
+    const DWORD rc = RegSetValueExW(
+        key, name, 0, REG_SZ, (const BYTE*)value.c_str(),
+        (DWORD)((value.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+    return rc == ERROR_SUCCESS;
+}
+
+bool RegWriteDword(HKEY root, const std::wstring& path, const wchar_t* name,
+                   DWORD value) {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(root, path.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr,
+                        &key, nullptr) != ERROR_SUCCESS)
+        return false;
+    const DWORD rc =
+        RegSetValueExW(key, name, 0, REG_DWORD, (const BYTE*)&value, sizeof(value));
+    RegCloseKey(key);
+    return rc == ERROR_SUCCESS;
+}
+
+void RegDeleteValueIfPresent(HKEY root, const std::wstring& path,
+                             const wchar_t* name) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(root, path.c_str(), 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS)
+        return;
+    RegDeleteValueW(key, name);
+    RegCloseKey(key);
+}
+
+std::wstring WintunEnumKey(const std::wstring& guid) {
+    return L"SYSTEM\\CurrentControlSet\\Enum\\SWD\\Wintun\\" + guid;
+}
+
+std::wstring TcpipInterfaceKey(const std::wstring& guid) {
+    return std::wstring(kTcpipInterfacesKey) + guid;
+}
+
+// Описание карты: DeviceDesc и FriendlyName в ключе устройства. Их читают
+// «Диспетчер устройств» и Get-NetAdapter (InterfaceDescription). Ключ Enum
+// принадлежит системе, поэтому писать может только служба (SYSTEM).
+bool SetAdapterDescription(const AdapterInfo& tun, const std::wstring& desc) {
+    if (!tun.has_guid) return false;
+    const std::wstring key = WintunEnumKey(GuidToString(tun.guid));
+    const bool dev = RegWriteString(HKEY_LOCAL_MACHINE, key, L"DeviceDesc", desc);
+    const bool friendly =
+        RegWriteString(HKEY_LOCAL_MACHINE, key, L"FriendlyName", desc);
+    // Mfg: у настоящей карты там производитель, а не «WireGuard LLC».
+    const bool mfg =
+        RegWriteString(HKEY_LOCAL_MACHINE, key, L"Mfg", kAdapterVendorName);
+    if (dev && friendly)
+        LogInfo(L"disguise: описание адаптера -> \"%ls\"", desc.c_str());
+    else
+        LogWarn(L"disguise: описание записать не удалось (DeviceDesc=%d, "
+                L"FriendlyName=%d, Mfg=%d)",
+                (int)dev, (int)friendly, (int)mfg);
+    return dev && friendly;
+}
+
+// MAC в реестре адаптера. Драйвер Wintun значение NetworkAddress не читает
+// (проверено: в wintun.sys такой строки нет), но оно есть в свойствах и
+// остаётся верным, если драйвер появится с поддержкой.
+bool SetAdapterMac(const AdapterInfo& tun, const BYTE mac[6]) {
+    if (!tun.has_guid) return false;
+    const std::wstring hex = MacToRegistry(mac);
+    const std::wstring guid = GuidToString(tun.guid);
+    bool ok = RegWriteString(HKEY_LOCAL_MACHINE, TcpipInterfaceKey(guid),
+                             L"NetworkAddress", hex);
+    ok = RegWriteString(HKEY_LOCAL_MACHINE, WintunEnumKey(guid), L"NetworkAddress",
+                        hex) &&
+         ok;
+    LogInfo(L"disguise: MAC %ls", FormatMac(mac).c_str());
+    return ok;
+}
+
+// DHCP-поля ключа интерфейса. Это «витрина» на случай, если настоящую аренду
+// получить не удалось: EnableDHCP при этом остаётся 0, иначе стек Windows
+// снимает наш статический адрес 10.77.0.2 и уходит в 169.254 (проверено).
+// Домен не пишем специально: суффикс поиска в DNS замедляет разрешение имён
+// через цепочку.
+void WriteDhcpPresentation(const std::wstring& guid) {
+    const std::wstring key = TcpipInterfaceKey(guid);
+    const time_t now = time(nullptr);
+    RegWriteString(HKEY_LOCAL_MACHINE, key, L"DhcpIPAddress", kTunIp);
+    RegWriteString(HKEY_LOCAL_MACHINE, key, L"DhcpSubnetMask", L"255.255.255.0");
+    RegWriteString(HKEY_LOCAL_MACHINE, key, L"DhcpServer", kDhcpServerIp);
+    RegWriteString(HKEY_LOCAL_MACHINE, key, L"DhcpNameServer", kDnsIp);
+    RegWriteString(HKEY_LOCAL_MACHINE, key, L"DhcpDefaultGateway", kTunGateway);
+    RegWriteDword(HKEY_LOCAL_MACHINE, key, L"LeaseObtainedTime", (DWORD)now);
+    RegWriteDword(HKEY_LOCAL_MACHINE, key, L"LeaseTerminatesTime",
+                  (DWORD)(now + kDhcpLeaseSeconds));
+    RegWriteDword(HKEY_LOCAL_MACHINE, key, L"T1", (DWORD)(now + kDhcpLeaseSeconds / 2));
+    RegWriteDword(HKEY_LOCAL_MACHINE, key, L"T2",
+                  (DWORD)(now + kDhcpLeaseSeconds * 7 / 8));
+    RegWriteDword(HKEY_LOCAL_MACHINE, key, L"EnableDHCP", 0);
+}
+
+void ClearDhcpPresentation(const std::wstring& guid) {
+    const std::wstring key = TcpipInterfaceKey(guid);
+    const wchar_t* names[] = {L"DhcpIPAddress",    L"DhcpSubnetMask",
+                              L"DhcpServer",       L"DhcpNameServer",
+                              L"DhcpDefaultGateway", L"DhcpDomain",
+                              L"LeaseObtainedTime", L"LeaseTerminatesTime",
+                              L"T1",               L"T2",
+                              L"NetworkAddress"};
+    for (const wchar_t* n : names)
+        RegDeleteValueIfPresent(HKEY_LOCAL_MACHINE, key, n);
+}
+
+// Полная маскировка адаптера: описание, MAC, DHCP-поля.
+bool ApplyAdapterDisguise(const AdapterInfo& tun) {
+    if (!tun.has_guid) {
+        LogWarn(L"disguise: у адаптера нет GUID — маскировка пропущена");
+        return false;
+    }
+    const std::wstring guid = GuidToString(tun.guid);
+    DisguiseState ds = ReadDisguiseState();
+    if (ds.desc.empty()) ds.desc = kAdapterDescName;
+    BYTE mac[6] = {0};
+    std::wstring macText = ds.mac;
+    if (!ParseMac(macText, mac)) {
+        macText = EnsureAdapterMac();
+        ParseMac(macText, mac);
+    }
+    bool ok = SetAdapterDescription(tun, ds.desc);
+    ok = SetAdapterMac(tun, mac) && ok;
+    WriteDhcpPresentation(guid);
+    return ok;
+}
+
+// ===========================================================================
 //  Маршруты (IP Helper, active store)
 // ===========================================================================
 
@@ -1533,13 +1717,103 @@ bool DirtyFlagExists() { return FileExists(DirtyPath()); }
 void DeleteDirtyFlag() { DeleteFileW(DirtyPath().c_str()); }
 void DeleteBackupFile() { DeleteFileW(BackupPath().c_str()); }
 
+// Поля маскировки, которые живут в tun-state.json и переживают перезапись
+// состояния (объявление структуры — в начале файла, рядом с константами).
+DisguiseState ReadDisguiseState() {
+    DisguiseState ds;
+    std::string text;
+    if (!FileExists(StatePath()) || !ReadFileUtf8(StatePath(), &text, nullptr))
+        return ds;
+    bool ok = false;
+    mpx::J j = mpx::J::parse(text, &ok);
+    if (!ok || j.type != mpx::J::OBJ) return ds;
+    ds.mac = Utf8ToWide(j.str("mac"));
+    ds.desc = Utf8ToWide(j.str("adapter_desc"));
+    return ds;
+}
+
+// Разбор и проверка MAC: шесть байт, первый не multicast и не locally
+// administered (иначе карта выглядит виртуальной).
+bool ParseMac(const std::wstring& s, BYTE out[6]) {
+    BYTE b[6] = {0};
+    int found = 0;
+    for (size_t i = 0; i < s.size() && found < 6;) {
+        unsigned v = 0;
+        int digits = 0;
+        while (i < s.size() && digits < 2) {
+            const wchar_t c = towupper(s[i]);
+            int d = -1;
+            if (c >= L'0' && c <= L'9') d = c - L'0';
+            else if (c >= L'A' && c <= L'F') d = c - L'A' + 10;
+            else break;
+            v = v * 16 + (unsigned)d;
+            digits++;
+            i++;
+        }
+        if (digits == 0) { i++; continue; }
+        b[found++] = (BYTE)v;
+    }
+    if (found != 6) return false;
+    if (b[0] & 0x01) return false;  // multicast
+    if (b[0] & 0x02) return false;  // locally administered
+    bool allZero = true;
+    for (int i = 0; i < 6; i++)
+        if (b[i]) allZero = false;
+    if (allZero) return false;  // незаполненный MAC
+    for (int i = 0; i < 6; i++) out[i] = b[i];
+    return true;
+}
+
+std::wstring FormatMac(const BYTE b[6]) {
+    return WFormat(L"%02X-%02X-%02X-%02X-%02X-%02X", b[0], b[1], b[2], b[3], b[4],
+                   b[5]);
+}
+
+std::wstring MacToRegistry(const BYTE b[6]) {
+    return WFormat(L"%02X%02X%02X%02X%02X%02X", b[0], b[1], b[2], b[3], b[4], b[5]);
+}
+
+// MAC для этого адаптера: из состояния, если он там есть, иначе новый —
+// OUI известного производителя плюс три случайных байта. Генерируется один
+// раз: между запусками MAC не должен меняться, иначе карта «дёргается».
+std::wstring EnsureAdapterMac() {
+    DisguiseState ds = ReadDisguiseState();
+    BYTE mac[6] = {0};
+    if (ParseMac(ds.mac, mac)) return FormatMac(mac);
+    HCRYPTPROV prov = 0;
+    BYTE rnd[3] = {0};
+    if (CryptAcquireContextW(&prov, nullptr, nullptr, PROV_RSA_FULL,
+                             CRYPT_VERIFYCONTEXT)) {
+        CryptGenRandom(prov, sizeof(rnd), rnd);
+        CryptReleaseContext(prov, 0);
+    } else {
+        LARGE_INTEGER q;
+        QueryPerformanceCounter(&q);
+        rnd[0] = (BYTE)(q.QuadPart);
+        rnd[1] = (BYTE)(q.QuadPart >> 8);
+        rnd[2] = (BYTE)(q.QuadPart >> 16);
+    }
+    // OUI берём постоянный (Intel), чтобы MAC не менял вендора между запусками.
+    const BYTE oui[3] = {0x00, 0x1B, 0x21};
+    for (int i = 0; i < 3; i++) mac[i] = oui[i];
+    for (int i = 0; i < 3; i++) mac[3 + i] = rnd[i];
+    return FormatMac(mac);
+}
+
 bool WriteStateFile(bool active, const std::wstring& adapter,
                     const std::vector<std::wstring>& serverIps,
                     const std::wstring& since, DWORD clientPid) {
+    // MAC и описание карты не теряются при перезаписи состояния: их читает
+    // ApplyAdapterDisguise при каждом включении режима.
+    DisguiseState ds = ReadDisguiseState();
+    if (ds.mac.empty()) ds.mac = EnsureAdapterMac();
+    if (ds.desc.empty()) ds.desc = kAdapterDescName;
     mpx::J root = JObj();
     JAdd(root, "version", JNum(1));
     JAdd(root, "active", JBool(active));
     JAdd(root, "adapter", JStr(WideToUtf8(adapter)));
+    JAdd(root, "adapter_desc", JStr(WideToUtf8(ds.desc)));
+    JAdd(root, "mac", JStr(WideToUtf8(ds.mac)));
     JAdd(root, "since", JStr(WideToUtf8(since)));
     JAdd(root, "client_pid", JNum((int64_t)clientPid));
     mpx::J ips = JArr();
@@ -2322,7 +2596,68 @@ bool ConfigureTunAddress(const AdapterInfo& tun, std::wstring* err) {
     return false;
 }
 
-// MTU. Выставлять его в момент назначения адреса бессмысленно: адаптер ещё
+// DHCP вместо статического адреса — ради правдоподобной карточки в
+// ipconfig. Порядок: адрес и маршруты уже стоят (сеть рабочая), затем
+// интерфейс переключается в режим DHCP, служба отвечает на DISCOVER/REQUEST
+// (см. BuildDhcpReply), и адрес 10.77.0.2/24 приезжает уже настоящей арендой.
+//
+// Если аренды не будет за отведённое время, интерфейс возвращается к
+// прежнему статическому адресу — ровно тому, что записал ConfigureTunAddress.
+// Так худший исход = текущее поведение, и рабочий туннель не теряется.
+bool RestoreStaticTunAddress(const AdapterInfo& tun) {
+    // Сначала netsh: он же снимает режим DHCP. Если его не вышло (например,
+    // интерфейс в этот момент уже удаляют), пробуем IP Helper напрямую —
+    // адрес важнее, чем способ его вернуть.
+    for (int attempt = 0; attempt < 3; attempt++) {
+        CmdResult r;
+        const std::wstring args = L"interface ipv4 set address name=" +
+                                  NetshInterfaceArg(tun) + L" source=static address=" +
+                                  kTunIp + L" mask=255.255.255.0 gateway=none";
+        if (RunNetsh(args, &r) && r.exit_code == 0) return true;
+        Sleep(250);
+    }
+    std::wstring e;
+    return ConfigureTunAddress(tun, &e);
+}
+
+bool TryDhcpMode(const AdapterInfo& tun, std::wstring* err) {
+    const std::wstring arg = NetshInterfaceArg(tun);
+    CmdResult r;
+    if (!RunNetsh(L"interface ipv4 set address name=" + arg + L" source=dhcp", &r) ||
+        r.exit_code != 0) {
+        if (err) *err = L"netsh не переключил адаптер в DHCP: " + CmdOutShort(r);
+        return false;
+    }
+    LogInfo(L"dhcp: адаптер переключён в режим DHCP, жду аренду");
+    uint32_t want = 0;
+    ParseIpv4(kTunIp, &want);
+    for (int i = 0; i < 60; i++) {  // до 9 секунд
+        PMIB_UNICASTIPADDRESS_TABLE table = nullptr;
+        bool leased = false;
+        if (GetUnicastIpAddressTable(AF_INET, &table) == NO_ERROR && table) {
+            for (ULONG k = 0; k < table->NumEntries; k++) {
+                const MIB_UNICASTIPADDRESS_ROW& row2 = table->Table[k];
+                if (row2.InterfaceLuid.Value != tun.luid.Value) continue;
+                if (row2.Address.Ipv4.sin_addr.S_un.S_addr != want) continue;
+                if (row2.OnLinkPrefixLength == (UINT8)kTunPrefixLength) leased = true;
+            }
+            FreeMibTable(table);
+        }
+        if (leased) {
+            LogInfo(L"dhcp: аренда %ls/%d получена", kTunIp, kTunPrefixLength);
+            return true;
+        }
+        Sleep(150);
+    }
+    LogWarn(L"dhcp: аренды нет — возвращаю статический адрес");
+    if (!RestoreStaticTunAddress(tun)) {
+        if (err) *err = L"не удалось вернуть статический адрес после DHCP";
+        return false;
+    }
+    if (err) *err = L"аренда DHCP не пришла, оставлен статический адрес";
+    return false;
+}
+
 // Down, а netsh по имени свежесозданный адаптер не находит. Поэтому ставим
 // после WaitAdapterUp: netsh строго по ifIndex плюс SetIpInterfaceEntry, и
 // проверяем фактический NlMtu IPv4 — именно он определяет MTU IPv4-трафика.
@@ -2843,6 +3178,10 @@ bool RollbackNetwork(const Backup& b, std::wstring* err) {
     GUID guid{};
     if (GuidFromString(b.adapter_guid, &guid)) RemoveWintunDevice(guid);
     if (tunFound) RemoveWintunDevice(tun.guid);
+    // 4b. Убрать за собой «витрину» DHCP и MAC: ключ интерфейса остаётся в
+    //     системе после удаления устройства, и мусор в нём видели бы другие
+    //     адаптеры с тем же GUID при следующем включении.
+    ClearDhcpPresentation(b.adapter_guid);
     // 5. Флаг снимаем только при успехе критичной части; снимок после
     //    успешного отката больше не нужен (чтобы не переприменять его
     //    повторно и не затирать DNS, который пользователь поменял позже).
@@ -2946,6 +3285,8 @@ struct Session {
     WINTUN_ADAPTER_HANDLE tun_adapter = nullptr;
     WINTUN_SESSION_HANDLE tun_session = nullptr;
     NET_LUID tun_luid{};
+    AdapterInfo tun_info;
+    bool dhcp_flip_pending = false;
     std::wstring adapter_alias;
     Backup backup;
     bool backup_written = false;
@@ -3107,6 +3448,9 @@ bool StartTunSession(WintunApi* api, const std::vector<uint32_t>& serverIpsBe,
         RollbackNetwork(ses->backup, nullptr);
         return false;
     }
+    // 6b. Маскировка под физическую карту: описание устройства, MAC и
+    //     DHCP-поля в реестре. Делаем до сессии Wintun и до назначения адреса.
+    ApplyAdapterDisguise(tunInfo);
     bool addressOk = false;
     std::wstring addressErr;
     for (int attempt = 0; attempt < 10 && !addressOk; attempt++) {
@@ -3164,6 +3508,10 @@ bool StartTunSession(WintunApi* api, const std::vector<uint32_t>& serverIpsBe,
     //     поднятом адаптере: до Up Wintun не принимает MTU, а ARP-записи
     //     Windows отбрасывает. Без соседа IPv4-трафик не уходит в драйвер —
     //     это и был диагноз «маршруты есть, пакетов из TUN нет».
+    //     Маскировка и переход на DHCP стоят перед ними: смена адреса
+    //     сбрасывает соседей, а MTU ставится уже на «арендованное» состояние.
+    ses->tun_info = tunInfo;
+    ses->dhcp_flip_pending = true;
     {
         std::wstring mtuErr;
         bool mtuOk = ConfigureTunMtu(tunInfo, &mtuErr);
@@ -3304,6 +3652,172 @@ bool TeardownTunSession(Session* ses) {
 }
 
 // ===========================================================================
+//  DHCP-сервер внутри службы
+// ===========================================================================
+//
+// Зачем. Windows показывает «DHCP включён: Да», «Аренда получена/истекает»,
+// «Сервер DHCP» и DNS только тогда, когда адрес действительно получен от
+// DHCP-сервера: эти поля живут в стеке TCP/IP и в dhcp-клиенте, а не в
+// реестре (проверено опытами: записи DhcpIPAddress и EnableDHCP=1 без
+// настоящего сервера дают 169.254 и потерю рабочего адреса). Служба и так
+// держит канал пакетов, поэтому она же отвечает на DHCP-запросы, которые
+// приходят из адаптера: адрес 10.77.0.2/24, шлюз 10.77.0.1 и DNS 10.77.0.1
+// выдаются штатной арендой на 30 суток.
+//
+// Пакеты DHCP идут широковещательной UDP с 0.0.0.0 на 255.255.255.255:67 и
+// до клиентского стека (userspace) не доходят: их перехватывает эта служба.
+
+uint32_t Csum16(const BYTE* data, size_t len, uint32_t sum) {
+    for (size_t i = 0; i + 1 < len; i += 2)
+        sum += ((uint32_t)data[i] << 8) | data[i + 1];
+    if (len & 1) sum += ((uint32_t)data[len - 1] << 8);
+    return sum;
+}
+
+uint16_t FoldSum(uint32_t sum) {
+    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+    return (uint16_t)(~sum);
+}
+
+bool ParseUdpToPort(const BYTE* pkt, size_t len, int port, size_t* udpOff,
+                    const BYTE** payload, size_t* payloadLen) {
+    if (len < 20 || (pkt[0] >> 4) != 4) return false;
+    const size_t ihl = (size_t)(pkt[0] & 0x0F) * 4;
+    if (ihl < 20 || len < ihl + 8) return false;
+    if (pkt[9] != 17) return false;  // UDP
+    const size_t frag = ((size_t)(pkt[6] & 0x1F) << 8) | pkt[7];
+    if (frag & 0x1FFF) return false;  // фрагменты DHCP не бывают такими
+    const size_t off = ihl;
+    const uint16_t dport = (uint16_t)(((uint16_t)pkt[off + 2] << 8) | pkt[off + 3]);
+    if (dport != port) return false;
+    const size_t ulen = ((size_t)pkt[off + 4] << 8) | pkt[off + 5];
+    if (ulen < 8 || off + ulen > len) return false;
+    *udpOff = off;
+    *payload = pkt + off + 8;
+    *payloadLen = ulen - 8;
+    return true;
+}
+
+// Собрать ответ на DHCP-запрос. Возвращает длину пакета или 0, если это не
+// запрос (DISCOVER/REQUEST) или он разобран не полностью.
+size_t BuildDhcpReply(const BYTE* pkt, size_t len, BYTE* out, size_t cap) {
+    size_t udpOff = 0, dhcpLen = 0;
+    const BYTE* dhcp = nullptr;
+    if (!ParseUdpToPort(pkt, len, kDhcpServerPort, &udpOff, &dhcp, &dhcpLen))
+        return 0;
+    // BOOTP: op(1) htype(1) hlen(1) hops(1) xid(4) secs(2) flags(2)
+    //       ciaddr(4) yiaddr(4) siaddr(4) giaddr(4) chaddr(16) sname(64)
+    //       file(128) — это 236 байт, дальше cookie(4) и параметры с 240.
+    if (dhcpLen < 240) return 0;
+    if (dhcp[0] != 1) return 0;  // BOOTREQUEST
+    if (dhcp[236] != 0x63 || dhcp[237] != 0x82 || dhcp[238] != 0x53 ||
+        dhcp[239] != 0x63)
+        return 0;
+    const BYTE* opts = dhcp + 240;
+    const size_t optsLen = dhcpLen - 240;
+    int msgType = 0;
+    const BYTE* clientId = nullptr;
+    size_t clientIdLen = 0;
+    size_t i = 0;  // opts уже указывает на первый параметр, после cookie
+    while (i < optsLen) {
+        const BYTE code = opts[i];
+        if (code == 255) break;
+        if (code == 0) { i++; continue; }
+        if (i + 1 >= optsLen) break;
+        const size_t olen = opts[i + 1];
+        if (i + 2 + olen > optsLen) break;
+        if (code == 53 && olen >= 1) msgType = opts[i + 2];
+        if (code == 61 && olen > 0) {
+            clientId = opts + i + 2;
+            clientIdLen = olen;
+        }
+        i += 2 + olen;
+    }
+    BYTE replyType = 0;
+    if (msgType == 1) replyType = 2;       // DISCOVER -> OFFER
+    else if (msgType == 3) replyType = 5;  // REQUEST  -> ACK
+    else return 0;  // RELEASE/DECLINE и прочее нам не нужны
+
+    const size_t total = 20 + 8 + 240 + 64;
+    if (cap < total) return 0;
+    std::memset(out, 0, total);
+    BYTE* ip = out;
+    BYTE* udp = out + 20;
+    BYTE* bo = out + 28;
+
+    // BOOTP
+    bo[0] = 2;        // BOOTREPLY
+    bo[1] = dhcp[1];  // htype
+    bo[2] = dhcp[2];  // hlen
+    bo[3] = 0;
+    std::memcpy(bo + 4, dhcp + 4, 4);    // xid
+    std::memcpy(bo + 8, dhcp + 8, 4);    // secs + flags
+    std::memcpy(bo + 12, dhcp + 12, 4);  // ciaddr
+    uint32_t yiaddr = 0;
+    ParseIpv4(kTunIp, &yiaddr);
+    std::memcpy(bo + 16, &yiaddr, 4);
+    uint32_t serverId = 0;
+    ParseIpv4(kDhcpServerIp, &serverId);
+    std::memcpy(bo + 20, &serverId, 4);
+    std::memcpy(bo + 28, dhcp + 28, 16);  // chaddr
+    bo[236] = 0x63; bo[237] = 0x82; bo[238] = 0x53; bo[239] = 0x63;
+
+    uint32_t netmask = 0;
+    ParseIpv4(L"255.255.255.0", &netmask);
+    uint32_t dns = 0;
+    ParseIpv4(kDnsIp, &dns);
+    uint32_t gw = 0;
+    ParseIpv4(kTunGateway, &gw);
+    BYTE* o = bo + 240;
+    *o++ = 53; *o++ = 1; *o++ = replyType;
+    *o++ = 54; *o++ = 4; std::memcpy(o, &serverId, 4); o += 4;
+    *o++ = 51; *o++ = 4;
+    { const uint32_t v = htonl(kDhcpLeaseSeconds); std::memcpy(o, &v, 4); o += 4; }
+    *o++ = 58; *o++ = 4;
+    { const uint32_t v = htonl(kDhcpLeaseSeconds / 2); std::memcpy(o, &v, 4); o += 4; }
+    *o++ = 59; *o++ = 4;
+    { const uint32_t v = htonl(kDhcpLeaseSeconds * 7 / 8); std::memcpy(o, &v, 4); o += 4; }
+    *o++ = 1; *o++ = 4; std::memcpy(o, &netmask, 4); o += 4;
+    *o++ = 3; *o++ = 4; std::memcpy(o, &gw, 4); o += 4;
+    *o++ = 6; *o++ = 4; std::memcpy(o, &dns, 4); o += 4;
+    *o++ = 28; *o++ = 4;
+    { const uint32_t v = 0xFFFFFFFF; std::memcpy(o, &v, 4); o += 4; }
+    // Идентификатор клиента возвращаем как был: по RFC 2131 сервер обязан
+    // повторить его в ответе, а клиент Windows сверяет.
+    if (clientId && clientIdLen >= 2 && total - (size_t)(o - out) > clientIdLen + 2) {
+        *o++ = 61;
+        *o++ = (BYTE)clientIdLen;
+        std::memcpy(o, clientId, clientIdLen);
+        o += clientIdLen;
+    }
+    *o++ = 255;
+    const size_t boLen = (size_t)(o - bo);
+
+    // UDP: из 10.77.0.1:67 широковещательно в 255.255.255.255:68
+    const size_t udpLen = 8 + boLen;
+    udp[0] = 0; udp[1] = 67;
+    udp[2] = 0; udp[3] = 68;
+    udp[4] = (BYTE)(udpLen >> 8); udp[5] = (BYTE)udpLen;
+    udp[6] = 0; udp[7] = 0;  // контрольная сумма UDP в IPv4 необязательна
+    // IPv4
+    const size_t ipLen = 20 + udpLen;
+    ip[0] = 0x45;
+    ip[1] = 0;
+    ip[2] = (BYTE)(ipLen >> 8); ip[3] = (BYTE)ipLen;
+    ip[4] = 0; ip[5] = 0;  // id
+    ip[6] = 0; ip[7] = 0;  // flags/frag
+    ip[8] = 64;            // TTL
+    ip[9] = 17;            // UDP
+    ip[10] = 0; ip[11] = 0;
+    std::memcpy(ip + 12, &serverId, 4);  // src
+    const uint32_t dst = 0xFFFFFFFF;     // широковещательный
+    std::memcpy(ip + 16, &dst, 4);
+    const uint16_t ipSum = FoldSum(Csum16(ip, 20, 0));
+    ip[10] = (BYTE)(ipSum >> 8); ip[11] = (BYTE)ipSum;
+    return ipLen;
+}
+
+// ===========================================================================
 //  Потоки сессии: канал пакетов -> TUN и TUN -> канал пакетов
 // ===========================================================================
 
@@ -3344,8 +3858,6 @@ DWORD WINAPI SessionReaderThread(LPVOID param) {
             SendFrameSocket(ses->sock, &ses->write_cs, kFramePong,
                             payload.data(), payload.size());
         } else if (type == kFrameStop) {
-            // STOP штатно идёт по pipe; сюда он может попасть только от
-            // самопроверок — считаем остановкой.
             LogInfo(L"канал: STOP по сокету пакетов");
             break;
         } else if (type == kFrameStart) {
@@ -3357,12 +3869,45 @@ DWORD WINAPI SessionReaderThread(LPVOID param) {
         }
     }
     } catch (...) {
-        // Не даём исключению убить службу: считаем сессию аварийной,
-        // supervisor выполнит откат, а «грязный флаг» страхует перезапуск.
         LogErr(L"канал: необработанное исключение в потоке чтения пакетов");
     }
     SetEvent(ses->session_stop);
     LogInfo(L"канал: поток чтения пакетов завершён");
+    return 0;
+}
+
+// Переключение адаптера на DHCP. Запускается отдельным потоком уже после
+// того, как подняты рабочие потоки сессии: отвечать на DHCP-запросы может
+// только поток чтения Wintun (BuildDhcpReply), а до его старта Windows успела
+// бы уйти в 169.254. После получения аренды адрес тот же (10.77.0.2/24),
+// поэтому маршруты 0/1 и 128/1 остаются рабочими; соседа и маршруты
+// проверяем и при необходимости восстанавливаем.
+DWORD WINAPI DhcpFlipThread(LPVOID param) {
+    Session* ses = static_cast<Session*>(param);
+    std::wstring err;
+    if (!TryDhcpMode(ses->tun_info, &err)) {
+        LogWarn(L"dhcp: %ls — оставлен статический %ls", err.c_str(), kTunIp);
+        return 0;
+    }
+    LogInfo(L"dhcp: аренда %ls/%d, шлюз %ls, DNS %ls", kTunIp, kTunPrefixLength,
+            kTunGateway, kDnsIp);
+    // Смена адреса сбрасывает соседей и может уронить on-link маршрут:
+    // возвращаем соседа и проверяем 0/1 + 128/1 на месте.
+    std::wstring nbErr;
+    if (!AddStaticNeighbors(ses->tun_info, &nbErr))
+        LogWarn(L"dhcp: сосед после аренды не прописан — %ls", nbErr.c_str());
+    for (const auto& plan : ses->backup.routes) {
+        if (!plan.via_tun) continue;
+        SOCKADDR_INET dest;
+        if (!MakeSockaddr(plan.dest, &dest)) continue;
+        MIB_IPFORWARD_ROW2 row{};
+        if (!FindRoute(dest, plan.prefix, &ses->tun_luid, &row)) {
+            LogWarn(L"dhcp: маршрут %ls/%d пропал после аренды — возвращаю",
+                    plan.dest.c_str(), plan.prefix);
+            std::wstring e;
+            AddPlannedRoute(plan, ses->tun_luid, ses->tun_luid, 0, &e);
+        }
+    }
     return 0;
 }
 
@@ -3386,6 +3931,24 @@ DWORD WINAPI SessionTunThread(LPVOID param) {
                         (unsigned long long)n, (unsigned long)size);
             }
             if (size > 0 && size <= kMaxFramePayload) {
+                // DHCP-запросы гасим здесь же: ответ уходит обратно в
+                // адаптер, клиенту они не нужны.
+                BYTE dhcpReply[512];
+                const size_t replyLen = BuildDhcpReply(pkt, size, dhcpReply,
+                                                      sizeof(dhcpReply));
+                if (replyLen) {
+                    BYTE* out = ses->api->AllocateSendPacket(ses->tun_session,
+                                                             (DWORD)replyLen);
+                    if (out) {
+                        std::memcpy(out, dhcpReply, replyLen);
+                        ses->api->SendPacket(ses->tun_session, out);
+                        LogInfo(L"dhcp: ответ клиенту (%lu байт)", (unsigned long)replyLen);
+                    } else {
+                        LogWarn(L"dhcp: нет буфера для ответа");
+                    }
+                    ses->api->ReleaseReceivePacket(ses->tun_session, pkt);
+                    continue;
+                }
                 const ULONGLONG sendStart = GetTickCount64();
                 // Одна отправка с дедлайном вместо цикла повторов: прежний
                 // цикл (200 x 10 мс) при обрыве канала держал поток до двух
@@ -3685,6 +4248,14 @@ DWORD WINAPI PipeServerThread(LPVOID /*param*/) {
                     break;
                 }
                 LogInfo(L"канал: обмен пакетами пошёл через TCP");
+                // Теперь рабочий поток Wintun жив, и можно перевести адаптер
+                // на DHCP: служба сама ответит на запрос (см. DhcpFlipThread).
+                if (ses->dhcp_flip_pending) {
+                    ses->dhcp_flip_pending = false;
+                    HANDLE t = CreateThread(nullptr, 0, DhcpFlipThread, ses, 0,
+                                            nullptr);
+                    if (t) CloseHandle(t);
+                }
                 continue;
             }
             const ULONGLONG now = GetTickCount64();

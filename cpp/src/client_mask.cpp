@@ -1052,6 +1052,30 @@ void setAutoMaskProfile(const QString& v) {
     gAutoProfile = v;
 }
 
+namespace {
+std::mutex gChainProfMu;
+ChainTimeProfileFn gChainProfile;
+}
+
+void setChainTimeProfileResolver(ChainTimeProfileFn fn) {
+    std::lock_guard<std::mutex> g(gChainProfMu);
+    gChainProfile = std::move(fn);
+}
+
+QString resolveTimeProfile(const QString& raw) {
+    if (raw == "auto") return autoMaskProfile();
+    if (!raw.startsWith("chain:")) return raw;
+    bool num = false;
+    const int uid = raw.mid(6).toInt(&num);
+    if (!num) return {};
+    ChainTimeProfileFn fn;
+    {
+        std::lock_guard<std::mutex> g(gChainProfMu);
+        fn = gChainProfile;
+    }
+    return fn ? fn(uid) : QString();
+}
+
 bool maskBrowserFilesApplied(const QString& tag) {
     const QString selected = browserSelectedLanguages(tag);
     const QString accept = browserAcceptLanguages(tag);
@@ -1100,7 +1124,7 @@ QString maskProfileTag() {
         want = GSettings.maskBrowsers;
     }
     if (!want || profile.isEmpty() || profile == "native") return {};
-    if (profile == "auto") profile = autoMaskProfile();
+    profile = resolveTimeProfile(profile);
     if (profile.isEmpty()) return {};
     return bcp47ForCountry(profile.section('|', 0, 0));
 }
@@ -1152,9 +1176,9 @@ void syncRegionTime(bool connected) {
         restoreSavedTime();
         return;
     }
-    if (profile == "auto") {
-        profile = autoMaskProfile();
-        if (profile.isEmpty()) return;  // страна текущего узла ещё не определилась
+    if (profile == "auto" || profile.startsWith("chain:")) {
+        profile = resolveTimeProfile(profile);
+        if (profile.isEmpty()) return;  // страна нужного сервера ещё не определилась
     }
     QString cc = profile.section('|', 0, 0);
     QString iana = profile.section('|', 1, 1);

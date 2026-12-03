@@ -20,6 +20,16 @@ cpp-src.tar
 /tools/
 /backup/
 
+# Скрипты с живыми паролями узлов и кабинета. Тот же список, что в AGENTS.md §6.
+# Пути перечислены точно, шаблонов нет намеренно: в cpp/ уже лежат в git
+# check-dash.sh, check-delete2.sh и check-delete3.sh без паролей, и шаблон
+# cpp/check-*.sh прятал бы новые безобидные проверки.
+/cpp/check-delete.sh
+/cpp/check-panel.sh
+/cpp/create-demo.sh
+/cpp/make-slot.sh
+/scripts/remote-bootstrap.sh
+
 # Мусор отладки. Раньше эти файлы и каталоги собирались в корне; теперь
 # такие шаблоны сюда не попадают (список уборки 03.12.2026).
 state.tmp.json

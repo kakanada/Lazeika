@@ -19,9 +19,26 @@ cpp/src/app_build.txt
 cpp-src.tar
 /tools/
 /backup/
+
+# Мусор отладки. Раньше эти файлы и каталоги собирались в корне; теперь
+# такие шаблоны сюда не попадают (список уборки 03.12.2026).
 state.tmp.json
-/shots/
-/tmp-capture/
 screen.png
 ui.txt
 ui.xml
+crash-timeline.csv
+tmp-*.py
+/shots/
+/tmp-capture/
+/tmp-repro/
+/build-tmp/
+/build-check/
+/.tmp-wip/
+/co-check/
+/gource-viz/
+/ui-parity/
+/_release018/
+/viz/
+
+# departments/ и legacy/ коммитятся намеренно: передача проекта и история
+# раннего Go-прототипа должны лежать в git, а не только на диске.

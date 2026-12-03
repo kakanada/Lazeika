@@ -32,14 +32,12 @@ cpp/             сервер и Windows-клиент   server-kit/     уста
 web/             панель, кабинет, заглушка scripts/        служебные скрипты
 docs/            документация             departments/    отделы и их журналы
 secrets/         пароли и ключи (gitignored)
-legacy/          ранний Go-сервер и Docker-план, не развивать
 tools/, backup/  JDK, adb, локальный архив (в git не входят)
 ```
 
-Ранний Go-прототип и Docker-план лежат в `legacy/` — `cmd/`, `internal/`,
-`Dockerfile`, `docker-compose.yml`, `go.mod`, `opencode.json` (см.
-`legacy/README.md`). Рабочий сервер — C++ в `cpp/`. Этим каталогам не
-следовать.
+Сервер — только C++ в `cpp/`. Ранний Go-прототип и Docker-план удалены из
+дерева 04.12.2026: они не используются и не должны, история осталась в прошлых
+коммитах git.
 
 ## Текущие версии
 

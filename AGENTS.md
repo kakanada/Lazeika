@@ -89,11 +89,10 @@
 | Android-клиент | `android/` | 0.9 / код 8, раздаётся всеми узлами |
 | Android-админка | `android-admin/` | 0.21 / код 21, раздаётся всеми узлами |
 
-Go-код и Docker-план (`legacy/cmd/`, `legacy/internal/`, `legacy/Dockerfile`,
-`legacy/docker-compose.yml`) — ранний legacy, не развивать. Рабочий сервер —
-C++. Отдельно от клиента собирается Android-админка узлов (`android-admin/`,
-пакет `ru.lazeyka.panel`) — свой APK, своя подпись (release-ключ `CN=Lazeyka`
-плюс lineage) и свой цикл выпуска.
+Сервер — только C++ (`cpp/`). Ранний Go-прототип удалён из дерева 04.12.2026,
+его история осталась в прошлых коммитах git. Отдельно от клиента собирается
+Android-админка узлов (`android-admin/`, пакет `ru.lazeyka.panel`) — свой APK,
+своя подпись (release-ключ `CN=Lazeyka` плюс lineage) и свой цикл выпуска.
 
 Текущие версии задаются только файлами-источниками (`cpp/src/update.cpp`,
 `server-kit/VERSION`, `cpp/src/app_build.txt` + `cpp/build-win/app_version.h`,
@@ -116,11 +115,10 @@ C++. Отдельно от клиента собирается Android-адми�
 8. `docs/АГЕНТЫ.md` — правила для агентов по серверу и документации.
 
 `docs/DECISIONS.md` и `docs/НАСТРОЙКА.md` описывают ранний план (Go-сервер,
-Docker, SOCKS5) и оставлены как история; сам тот код лежит в `legacy/`
-(`legacy/cmd/`, `legacy/internal/`, `legacy/Dockerfile`, `legacy/README.md`).
-Им **не** следовать: если старый документ противоречит файлам выше, правы
-они. Числовые факты (версии, порты, имена) проверяются по коду и узлам, а не
-по памяти документа.
+Docker, SOCKS5) и оставлены как история; того кода в дереве больше нет —
+удалён 04.12.2026, история в git. Им **не** следовать: если старый документ
+противоречит файлам выше, правы они. Числовые факты (версии, порты, имена)
+проверяются по коду и узлам, а не по памяти документа.
 
 ---
 
@@ -198,9 +196,6 @@ scripts/                 служебные скрипты (часть — с п
                          sync-icmp-whitelist.sh, icmp-*.sh, tun-live-test.ps1
 secrets/                 секреты, в git не входит: secrets/ДОСТУП.txt,
                          ключи слотов, keystore и signing.properties
-legacy/                  ранний Go-прототип и Docker-план: cmd/, internal/,
-                         Dockerfile, docker-compose.yml, go.mod, opencode.json.
-                         Не развивать, оставлено как история — legacy/README.md
 tools/                   JDK, platform-tools, adb (в git не входит)
 backup/                  локальный архив репозитория (в git не входит)
 ```
@@ -401,7 +396,6 @@ docs/КЛИЕНТ-WINDOWS.md.
 | Известные баги телефона | `docs/ТЕЛЕФОН.md` §10 |
 | Кто чем занимается, роли и модели, передача поколения | `docs/КОМАНДА.md`, `docs/ПРОМТЫ.md`, `docs/HANDOFF.md` |
 | Работа по конкретному отделу | `departments/<отдел>/README.md`, `departments/<отдел>/JOURNAL.md` |
-| Ранний Go-прототип (история, не развивать) | `legacy/`, `legacy/README.md` |
 
 Порядок работы, критерии готовности и обязательные доказательства по этим
 задачам — плейбук (таблица в начале файла, `docs/ПЛЕЙБУК.md`).

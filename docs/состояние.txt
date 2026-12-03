@@ -57,9 +57,6 @@ build-win/app_version.h); версии Android — на экранах «Обн�
   scripts/        служебные скрипты (часть — с паролями, в git не входят)
   secrets/        секреты в git не входят: secrets/ДОСТУП.txt, ключи слотов,
                   lazeyka-release.keystore, lineage.bin, signing.properties
-  legacy/         ранний Go-прототип и Docker-план: cmd/, internal/,
-                  Dockerfile, docker-compose.yml, go.mod, opencode.json.
-                  Не развивать, оставлено как история (legacy/README.md)
   tools/          JDK, platform-tools, adb (в git не входит)
   backup/         локальный архив репозитория (в git не входит)
 
@@ -297,7 +294,9 @@ docs/как-продолжить.txt.
 и как передавать смену поколения: docs/КОМАНДА.md, готовые промты —
 docs/ПРОМТЫ.md, шаблон передачи — docs/HANDOFF.md.
 
-Ранний Go-прототип и Docker-план переехали в legacy/ — им не следовать.
+Сервер — только C++. Ранний Go-прототип и Docker-план удалены из дерева
+04.12.2026 (не используются и не должны), история осталась в прошлых
+коммитах git.
 
 docs/НАСТРОЙКА.md и docs/DECISIONS.md описывают ранний план. Им не следовать.
 

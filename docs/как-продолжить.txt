@@ -379,7 +379,7 @@ tunnel-clean на следующем запуске говорит, что пр�
 Чего не коммитить
 -----------------
 
-ДОСТУП.txt, каталоги сборки, cpp/src/app_build.txt, tools/, backup/,
+secrets/ДОСТУП.txt, каталоги сборки, cpp/src/app_build.txt, tools/, backup/,
 и скрипты с живыми паролями: cpp/check-delete.sh, cpp/check-panel.sh,
 cpp/create-demo.sh, cpp/make-slot.sh, scripts/remote-bootstrap.sh.
 Пароль администратора на диск узла открытым текстом не писать.

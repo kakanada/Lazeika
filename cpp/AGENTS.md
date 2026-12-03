@@ -13,8 +13,8 @@
 | Сервер | `src/server.cpp` (точка входа) и модули `src/*.cpp`/`*.hpp` (`app`, `net`, `chains`, `proxy_h2`, `admin_api`, `portal`, `update`, …), `src/wire.cpp`, `src/crypto.cpp`, `src/store.cpp`, `src/h2client.cpp` | Рабочий, можно менять для нужд телефона |
 | Windows-клиент | `src/desktop.cpp` (точка входа, только разбор argv) и модули `src/client_*.cpp` (`client_ui`, `client_tun`, `client_chains`, `client_mask`, `client_sysproxy`, `client_settings`, `client_flows`, `client_log`, `client_api`, `client_version`), `src/tun_stack.cpp` (userspace TCP/UDP/DNS), `src/tun_helper.cpp` (служба `LazeykaTun`), `build-win/myproxy.exe` | Правится по прямой просьбе пользователя |
 
-Сервер развёрнут на трёх узлах. Go-код в `cmd/` и `internal/` — ранний
-legacy, не развивать.
+Сервер развёрнут на трёх узлах. Go-код в `legacy/cmd/` и `legacy/internal/` —
+ранний legacy, не развивать (`legacy/README.md`).
 
 ---
 
@@ -69,7 +69,7 @@ Windows-клиент собирается на этом компьютере:
 админки через `~/myproxy/data/update-self.sh`.
 
 Ключи SSH — вне репозитория, в `C:\Users\Denis\Documents\ssh\`. Пароли — в
-`ДОСТУП.txt`, не в git.
+`secrets/ДОСТУП.txt`, не в git.
 
 Порядок на узле:
 
@@ -141,9 +141,10 @@ tcp/18443 стоит MSS 500; правило не в systemd и после пе�
   helper-функций и стиля `server.cpp`.
 - Не переформатировать файлы целиком. Правка должна быть локальной.
 - Для крипто/векторов в каталоге есть отдельные проверки: `src/cryptotest.cpp`
-  (C++, печатает векторы) и `vectest.go` (Go, сверяется с `internal/cryptox`;
-  рядом лежит собранный `vectest.exe`). Если меняете крипто или кадры —
-  прогоните их и опишите результат.
+  (C++, печатает векторы) и `vectest.go` (Go, сверяется с
+  `legacy/internal/cryptox`, модуль `legacy/go.mod`; рядом лежит собранный
+  `vectest.exe`). Если меняете крипто или кадры — прогоните их и опишите
+  результат.
 - После правки сервера минимум: `make -j1` без ошибок, запуск, объявление
   цепочки, `kData` через цепочку. Если есть доступ к узлу — проверить на
   одном узле, не на обоих сразу.

@@ -85,7 +85,7 @@
 | Часть | Где | Состояние |
 |---|---|---|
 | Сервер | `cpp/src/server.cpp` + модули `cpp/src/*.cpp` | Рабочий, 0.5.11 на всех трёх узлах |
-| Windows-клиент | `cpp/src/desktop.cpp` + модули `cpp/src/client_*.cpp`, `cpp/build-win/myproxy.exe` | Правится по просьбе пользователя, 01.95 |
+| Windows-клиент | `cpp/src/desktop.cpp` + модули `cpp/src/client_*.cpp`, `cpp/build-win/myproxy.exe` | Правится по просьбе пользователя, 02.05 |
 | Android-клиент | `android/` | 0.9 / код 8, раздаётся всеми узлами |
 | Android-админка | `android-admin/` | 0.21 / код 21, раздаётся всеми узлами |
 

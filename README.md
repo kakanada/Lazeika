@@ -44,7 +44,7 @@ tools/, backup/  JDK, adb, локальный архив (в git не входя
 | Компонент | Версия | Где задаётся |
 |---|---|---|
 | Сервер | 0.5.11 | `cpp/src/update.cpp` (`kServerVersion`), `server-kit/VERSION` |
-| ПК-клиент | 01.95 | `cpp/build-win/app_version.h` (`APP_VERSION`), счётчик `cpp/src/app_build.txt` |
+| ПК-клиент | 02.05 | `cpp/build-win/app_version.h` (`APP_VERSION`), счётчик `cpp/src/app_build.txt` |
 | Android-клиент | 0.9 / код 8 | `android/app/build.gradle.kts` |
 | Android-админка | 0.21 / код 21 | `android-admin/app/build.gradle.kts` |
 

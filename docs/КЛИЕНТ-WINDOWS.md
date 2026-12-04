@@ -182,11 +182,26 @@ TCP/UDP/DNS на lwIP) и общий пул цепочки v2. На время T
 потока и при зависании штатно гасит режим, а при неудаче — аварийный
 `--restore` через UAC.
 
+Канальный уровень живёт **в службе**, а не в клиенте: `cpp/src/tap_device.hpp`
+(кадры Ethernet, ARP, `TAP_IOCTL_*`) подключён в `tun_helper.cpp`. Причина —
+клиент перезапускается, и ARP в нём пропадал бы при каждом перезапуске.
+Контракт кадров `kFramePacket` не менялся: клиент по-прежнему получает чистые
+IPv4-пакеты, поэтому `tun_stack.cpp` и протокол MPX1 не тронуты.
+
+**Требуется установленный драйвер TAP-Windows6** (9.27.0, WHQL): адаптер не
+создаётся кодом, а находится по `NetCfgInstanceId`. Без драйвера TUN не
+включается. Простой прокси-режим работает и без него.
+
+Потоки `TunDirectTcp`/`TunDirectUdp` удаляются только после выхода:
+`waitThenDeleteThread()` ждёт вышедший поток (9000 мс для TCP, 3000 мс для
+UDP) и отсоединяет живой. `delete` работающего `QThread` — это `qFatal`, то
+есть fail-fast `0xc0000602` и смерть процесса; так и выглядели прежние
+обрывы TUN (`docs/журнал/crash-loop.md`).
+
 API модуля: `tunBusy/tunStopAsync/tunStopSync`, `tunServiceStatus`,
 `tunChainHints`, `tunDnsProbeStart` (по `LZ_DNS_PROBE=1`), а для окна —
 `tunStartSession`, `tunDiagView`, `tunThreadRunning`, `tunSetForcedError`.
-Устройство и ограничения — `docs/TUN-РЕЖИМ.md`. В этой правке TUN не
-включался (сеть не резали).
+Устройство и ограничения — `docs/TUN-РЕЖИМ.md`.
 
 ---
 
@@ -217,11 +232,23 @@ $env:PATH = 'C:\Qt\Tools\mingw1310_64\bin;' + $env:PATH
 cmake --build cpp\build-win --config Release
 ```
 
+Сборка идёт на **Qt 6.8.3 LTS mingw** из `C:\Qt68\6.8.3\mingw_64` (дерево
+`cpp\build-win` настроено на неё в кеше). При пересоздании кеша:
+`cmake -S cpp -B cpp\build-win -G Ninja -DCMAKE_PREFIX_PATH=C:/Qt68/6.8.3/mingw_64`.
+Компилятор — прежний `C:\Qt\Tools\mingw1310_64` (13.1.0 posix-seh): Qt 6.8.3
+собрана тем же 13.1.0, рантайм-библиотеки MinGW совпадают побайтово.
+**На Qt 6.11.1 не собирать:** на этой машине она даёт падения потоков
+`0xc0000005` в `Qt6Core.dll+0x26988c` (разбор — `docs/журнал/crash-loop.md`),
+каталог `C:\Qt\6.11.1\mingw_64` оставлен только для откатa.
+
 Перед линковкой остановить работающий `myproxy.exe` (файл занят). После
-сборки `myproxy.exe` лежит в `cpp/build-win`. Зависимости: Qt 6.11.1 mingw,
-nghttp2 (вендорен), lwIP и wintun (TUN), OpenSSL-плагин Qt (`tls/` рядом с
-exe ставит windeployqt). Версия — в `cpp/src/app_build.txt`: каждый билд
-увеличивает счётчик, `build-win/app_version.h` получает `APP_VERSION`
+сборки `myproxy.exe` лежит в `cpp/build-win`. Зависимости: Qt 6.8.3 mingw,
+nghttp2 (вендорен), lwIP и OpenSSL 3 (`libcrypto-3-x64.dll`,
+`libssl-3-x64.dll` — они не часть Qt, их версия от Qt не зависит),
+плагины Qt (`platforms`, `styles`, `imageformats`, `iconengines`, `generic`,
+`networkinformation`, `tls`). Плагины обязаны быть от той же Qt, что и DLL:
+при смене Qt их копируют из `C:\Qt68\6.8.3\mingw_64\plugins`. Версия — в
+`cpp/src/app_build.txt`: каждый билд увеличивает счётчик, `build-win/app_version.h` получает `APP_VERSION`
 (`185` → `01.85`; так было и с `105` → `01.05`, `106` → `01.06`). Текущая
 собранная версия — `01.85`, штамп `2026-12-02 17:18`; актуальное значение
 смотрите в `cpp/build-win/app_version.h`, а не здесь.

@@ -92,6 +92,9 @@ bool SetTunGatewayNeighborApi(NET_IFINDEX index, std::wstring* err);
 #include <strsafe.h>
 #include <wintun.h>
 
+// Канальный уровень TAP-Windows6: устройство, Ethernet-кадры, ARP.
+#include "tap_device.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cstdarg>
@@ -136,6 +139,11 @@ const GUID kTunAdapterGuid = {0x7e1f3c9a, 0x2b4d, 0x4e6f,
 // тянуть devguid.h и его DEFINE_GUID.
 const GUID kNetClassGuid = {0x4d36e972, 0x325, 0x11ce,
                             {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
+// Тот же класс строкой: по ней ключ экземпляра устройства (Enum\ROOT\NET\NNNN,
+// значение Driver) указывает на ключ класса, где лежат NetCfgInstanceId и
+// DriverDesc. См. FindTapAdapterGuid.
+const wchar_t* const kNetClassKeyText =
+    L"{4d36e972-e325-11ce-bfc1-08002be10318}";
 
 const wchar_t* const kFirewallRulePrefix = L"LazeykaTun-";
 
@@ -183,6 +191,9 @@ bool ParseMac(const std::wstring& s, BYTE out[6]);
 std::wstring FormatMac(const BYTE b[6]);
 std::wstring MacToRegistry(const BYTE b[6]);
 std::wstring EnsureAdapterMac();
+// GUID интерфейса установленного TAP-устройства (реализация — в разделе
+// реестра ниже, объявление нужно опознанию «нашего» адаптера).
+bool FindTapAdapterGuid(GUID* out);
 
 // ===========================================================================
 //  Мелкие утилиты
@@ -970,13 +981,33 @@ bool FindOurTunAdapter(const std::wstring& alias, AdapterInfo* out) {
         *out = a;
         return true;
     }
+    // TAP-адаптер: устройство постоянное, живёт всё время, даже когда режим
+    // выключен. Ищем по GUID интерфейса из реестра (по имени и описанию нельзя:
+    // имя задаёт пользователь, а описание переписано маскировкой).
+    GUID tapGuid{};
+    if (FindTapAdapterGuid(&tapGuid)) {
+        for (const auto& a : list) {
+            if (a.has_guid && IsEqualGUID(a.guid, tapGuid)) {
+                *out = a;
+                return true;
+            }
+        }
+    }
     return false;
 }
 
-bool IsWintunAdapterLuid(const NET_LUID& luid) {
+// Наш виртуальный адаптер? Им может быть Wintun (прежний драйвер) или
+// установленный TAP: оба не должны попасть ни в поиск физического линка, ни в
+// обходные /32 — иначе шлюзом станет наш же туннель.
+bool IsOurTunAdapterLuid(const NET_LUID& luid) {
     AdapterInfo ai;
     if (!FindAdapterByLuid(luid, &ai)) return false;
-    return ai.wintun;
+    if (ai.wintun) return true;
+    GUID tapGuid{};
+    if (ai.has_guid && FindTapAdapterGuid(&tapGuid) &&
+        IsEqualGUID(ai.guid, tapGuid))
+        return true;
+    return false;
 }
 
 // ===========================================================================
@@ -1023,6 +1054,76 @@ std::wstring WintunEnumKey(const std::wstring& guid) {
 
 std::wstring TcpipInterfaceKey(const std::wstring& guid) {
     return std::wstring(kTcpipInterfacesKey) + guid;
+}
+
+// ---------------------------------------------------------------------------
+//  TAP-Windows6: поиск уже установленного устройства
+// ---------------------------------------------------------------------------
+// У Wintun адаптер создавался драйвером и жил в Enum\SWD\Wintun\{GUID}. TAP
+// устанавливается один раз и живёт в Enum\ROOT\NET\<NNNN>; искать его по
+// описанию нельзя — маскировка переписывает описание на "Intel(R) ...", и
+// адаптер перестал бы находиться. Поэтому идём по реестру:
+//   Enum\ROOT\NET\<NNNN>\Driver = "{4d36e972-...}\0018"
+//     -> ключ класса ...\Class\{4d36e972-...}\0018
+//       -> NetCfgInstanceId = GUID интерфейса
+//         -> \\.\Global\{GUID}.tap
+bool RegReadSzLocal(HKEY root, const std::wstring& path, const wchar_t* name,
+                    std::wstring* out) {
+    HKEY h = nullptr;
+    if (RegOpenKeyExW(root, path.c_str(), 0, KEY_READ, &h) != ERROR_SUCCESS)
+        return false;
+    wchar_t buf[512];
+    DWORD size = sizeof(buf);
+    DWORD type = 0;
+    LONG rc = RegQueryValueExW(h, name, nullptr, &type, (LPBYTE)buf, &size);
+    RegCloseKey(h);
+    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ))
+        return false;
+    buf[ARRAYSIZE(buf) - 1] = 0;
+    if (out) *out = buf;
+    return true;
+}
+
+// Ключ класса нашего TAP-адаптера (там DriverDesc, Manufacturer, NetworkAddress).
+bool FindTapClassKeyPath(std::wstring* out) {
+    const std::wstring enumRoot = L"SYSTEM\\CurrentControlSet\\Enum\\ROOT\\NET";
+    HKEY h = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, enumRoot.c_str(), 0, KEY_READ, &h) !=
+        ERROR_SUCCESS)
+        return false;
+    bool found = false;
+    for (DWORD i = 0; !found; i++) {
+        wchar_t sub[256];
+        DWORD subLen = ARRAYSIZE(sub);
+        if (RegEnumKeyExW(h, i, sub, &subLen, nullptr, nullptr, nullptr,
+                          nullptr) != ERROR_SUCCESS)
+            break;
+        std::wstring driver;
+        if (!RegReadSzLocal(HKEY_LOCAL_MACHINE, enumRoot + L"\\" + sub, L"Driver",
+                            &driver))
+            continue;
+        if (_wcsnicmp(driver.c_str(), kNetClassKeyText,
+                      wcslen(kNetClassKeyText)) != 0)
+            continue;
+        if (out)
+            *out = std::wstring(L"SYSTEM\\CurrentControlSet\\Control\\Class\\") +
+                   driver;
+        found = true;
+    }
+    RegCloseKey(h);
+    return found;
+}
+
+// GUID интерфейса TAP-устройства — то, по чему открывается \\.\Global\{GUID}.tap.
+bool FindTapAdapterGuid(GUID* out) {
+    if (!out) return false;
+    std::wstring classKey;
+    if (!FindTapClassKeyPath(&classKey)) return false;
+    std::wstring guidText;
+    if (!RegReadSzLocal(HKEY_LOCAL_MACHINE, classKey, L"NetCfgInstanceId",
+                        &guidText))
+        return false;
+    return GuidFromString(guidText, out);
 }
 
 // Описание карты: DeviceDesc и FriendlyName в ключе устройства. Их читают
@@ -1115,6 +1216,153 @@ bool ApplyAdapterDisguise(const AdapterInfo& tun) {
     ok = SetAdapterMac(tun, mac) && ok;
     WriteDhcpPresentation(guid);
     return ok;
+}
+
+// Маскировка TAP-адаптера. Отличие от Wintun: описание карты лежит не в ключе
+// устройства (Enum\SWD\Wintun\{GUID}), а в ключе класса (DriverDesc) — его
+// Get-NetAdapter читает сразу, без перезапуска устройства (проверено,
+// см. docs/журнал/tap-driver.md).
+//
+// MAC не подменяем: у TAP он настоящий, его выдаёт драйвер, и он же виден в
+// свойствах и в «Сведениях». Записываем в NetworkAddress ровно этот MAC, чтобы
+// реестр и драйвер не расходились; перезапуск устройства для этого не нужен.
+bool ApplyTapDisguise(const AdapterInfo& tun, const BYTE mac[6]) {
+    std::wstring classKey;
+    if (!FindTapClassKeyPath(&classKey)) {
+        LogWarn(L"disguise: ключ класса TAP не найден — маскировка пропущена");
+        return false;
+    }
+    const std::wstring desc = kAdapterDescName;
+    bool ok = RegWriteString(HKEY_LOCAL_MACHINE, classKey, L"DriverDesc", desc);
+    RegWriteString(HKEY_LOCAL_MACHINE, classKey, L"Manufacturer",
+                   kAdapterVendorName);
+    RegWriteString(HKEY_LOCAL_MACHINE, classKey, L"NetworkAddress",
+                   MacToRegistry(mac));
+    if (ok)
+        LogInfo(L"disguise: описание TAP -> \"%ls\", MAC %ls", desc.c_str(),
+                FormatMac(mac).c_str());
+    else
+        LogWarn(L"disguise: DriverDesc TAP записать не удалось");
+    if (tun.has_guid) WriteDhcpPresentation(GuidToString(tun.guid));
+    return ok;
+}
+
+// Имя подключения (видно в ncpa.cpl и в `ipconfig`) — это НЕ значение реестра
+// Control\Network\{класс}\{GUID}\Connection\Name: оно читается один раз при
+// установке системы и запись в него на живую ничего не меняет. Проверено
+// 04.12.2026: записали Name = "Ethernet 5", перезапустили само устройство
+// (devcon restart) — `Get-NetAdapter` и `ipconfig` по-прежнему показывают
+// «Подключение по локальной сети». Работает только настоящая переименовка
+// через NetSetup: `netsh interface set interface name=… newname=…` (та же
+// операция, что Rename-NetAdapter; обе проверены, см. docs/журнал/tap-driver.md).
+//
+// Заводское имя нашего TAP — «Подключение по локальной сети»: так Windows
+// называет карту, которую не узнала, и это последнее место, где маскировка
+// себя выдавала. Настоящие встроенные карты Windows называет «Ethernet N»,
+// поэтому берём свободное имя из того же ряда, что ChooseFreeTunAlias.
+bool RenameAdapterAlias(const std::wstring& from, const std::wstring& to) {
+    if (from.empty() || to.empty()) return false;
+    const std::wstring cmd = L"netsh interface set interface name=\"" + from +
+                             L"\" newname=\"" + to + L"\"";
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+    buf.push_back(0);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        LogWarn(L"disguise: netsh не запустился (%lu)", (unsigned long)GetLastError());
+        return false;
+    }
+    const DWORD wr = WaitForSingleObject(pi.hProcess, 15000);
+    DWORD code = (DWORD)-1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (wr != WAIT_OBJECT_0 || code != 0) {
+        LogWarn(L"disguise: netsh rename вернул %lu (ожидание %lu)", (unsigned long)code,
+                (unsigned long)wr);
+        return false;
+    }
+    return true;
+}
+
+bool ApplyTapAlias(const AdapterInfo& tun) {
+    if (!tun.has_guid) return false;
+    if (IsOurTunAliasName(tun.alias)) return true;  // уже переименован
+    std::wstring alias = ChooseFreeTunAlias();
+    if (alias.empty()) {
+        LogWarn(L"disguise: нет свободного имени для подключения");
+        return false;
+    }
+    if (!RenameAdapterAlias(tun.alias, alias)) return false;
+    LogInfo(L"disguise: имя подключения \"%ls\" -> \"%ls\"", tun.alias.c_str(),
+            alias.c_str());
+    return true;
+}
+
+// Открыть уже установленный TAP-адаптер. В отличие от Wintun устройство не
+// создаётся: драйвер ставится один раз при установке службы, а служба при
+// каждом включении режима только открывает его, включает среду и снимает MAC.
+bool OpenTapAdapter(tap::Device* dev, std::wstring* usedAlias, NET_LUID* outLuid,
+                    AdapterInfo* outInfo, BYTE mac[6], std::wstring* err) {
+    if (!dev) return false;
+    GUID guid{};
+    if (!FindTapAdapterGuid(&guid)) {
+        if (err)
+            *err = L"не найден TAP-адаптер: установите драйвер TAP-Windows6 "
+                   L"(порядок — docs/журнал/tap-driver.md)";
+        return false;
+    }
+    AdapterInfo ai;
+    bool have = false;
+    for (int i = 0; i < 50 && !have; i++) {
+        if (FindAdapterByGuid(guid, &ai))
+            have = true;
+        else
+            Sleep(100);
+    }
+    if (!have) {
+        if (err) *err = L"TAP-адаптер есть в реестре, но не виден системе";
+        return false;
+    }
+    std::wstring openErr;
+    if (!dev->Open(GuidToString(guid), &openErr)) {
+        if (err) *err = openErr;
+        return false;
+    }
+    if (!dev->GetMac(mac)) {
+        if (err) *err = L"не удалось прочитать MAC TAP-адаптера";
+        dev->Close();
+        return false;
+    }
+    LogInfo(L"adapter: TAP \"%ls\" (GUID=%ls), MAC %ls, драйвер %ls",
+            ai.alias.c_str(), GuidToString(guid).c_str(),
+            FormatMac(mac).c_str(), dev->Version().c_str());
+    // Маскировка описания, MAC и имени подключения — ДО включения среды.
+    // `ipconfig` берёт строку «Описание» не из реестра, а из копии, снятой
+    // стеком TCP/IP при инициализации интерфейса, поэтому запись после
+    // SetMedia в `ipconfig` уже не видна (см. docs/журнал/tap-driver.md).
+    ApplyTapDisguise(ai, mac);
+    ApplyTapAlias(ai);
+    // Имя после `netsh` Windows применяет не мгновенно — перечитываем, чтобы в
+    // снимок и в состояние попало настоящее.
+    for (int i = 0; i < 20; i++) {
+        AdapterInfo again;
+        if (FindAdapterByGuid(guid, &again)) {
+            ai = again;
+            if (IsOurTunAliasName(ai.alias)) break;
+        }
+        Sleep(100);
+    }
+    // Статус среды: пока он выключен, для системы адаптер «отключён» — окно
+    // «Состояние» не строится и кадры не ходят.
+    if (!dev->SetMedia(true))
+        LogWarn(L"adapter: TAP не подтвердил статус среды (SetMedia)");
+    if (outLuid) *outLuid = ai.luid;
+    if (usedAlias) *usedAlias = ai.alias;
+    if (outInfo) *outInfo = ai;
+    return true;
 }
 
 // ===========================================================================
@@ -1272,7 +1520,7 @@ bool FindPhysicalDefaultRoute(PhysicalLink* out, std::wstring* err) {
         if (row.DestinationPrefix.PrefixLength != 0) continue;
         if (row.Loopback) continue;
         if (row.InterfaceLuid.Value == 0) continue;
-        if (IsWintunAdapterLuid(row.InterfaceLuid)) continue;
+        if (IsOurTunAdapterLuid(row.InterfaceLuid)) continue;
         AdapterInfo ai;
         if (!FindAdapterByLuid(row.InterfaceLuid, &ai)) continue;
         if (ai.index == 0) continue;
@@ -1781,7 +2029,7 @@ bool RemoveBypassRouteAnywhere(uint32_t ipBe, std::wstring* err) {
         MIB_IPFORWARD_ROW2 row = table->Table[i];
         if (row.DestinationPrefix.PrefixLength != 32) continue;
         if (!PrefixEqual(row.DestinationPrefix.Prefix, dest)) continue;
-        if (IsWintunAdapterLuid(row.InterfaceLuid)) continue;  // это не наш обход
+        if (IsOurTunAdapterLuid(row.InterfaceLuid)) continue;  // это не наш обход
         DWORD rc = DeleteIpForwardEntry2(&row);
         if (rc == NO_ERROR || rc == ERROR_NOT_FOUND) {
             removed = true;
@@ -1892,6 +2140,36 @@ bool ParseMac(const std::wstring& s, BYTE out[6]) {
     for (int i = 0; i < 6; i++)
         if (b[i]) allZero = false;
     if (allZero) return false;  // незаполненный MAC
+    for (int i = 0; i < 6; i++) out[i] = b[i];
+    return true;
+}
+
+// Разбор MAC без проверок маскировки: шесть байт из строки вида
+// "02-00-00-00-00-01" или "020000000001". Нужен для MAC виртуального шлюза:
+// ParseMac нарочно отбрасывает локально администрируемые адреса (бит 0x02 в
+// первом байте), потому что поддельная карта не должна так выглядеть, а шлюз
+// как раз виртуальный — на этом и был обнулён MAC (ARP и DHCP уходили с
+// нулевым источником, Windows их отбрасывала).
+bool ParseMacLenient(const std::wstring& s, BYTE out[6]) {
+    BYTE b[6] = {0};
+    int found = 0;
+    for (size_t i = 0; i < s.size() && found < 6;) {
+        unsigned v = 0;
+        int digits = 0;
+        while (i < s.size() && digits < 2) {
+            const wchar_t c = towupper(s[i]);
+            int d = -1;
+            if (c >= L'0' && c <= L'9') d = c - L'0';
+            else if (c >= L'A' && c <= L'F') d = c - L'A' + 10;
+            else break;
+            v = v * 16 + (unsigned)d;
+            digits++;
+            i++;
+        }
+        if (digits == 0) { i++; continue; }
+        b[found++] = (BYTE)v;
+    }
+    if (found != 6) return false;
     for (int i = 0; i < 6; i++) out[i] = b[i];
     return true;
 }
@@ -3277,6 +3555,16 @@ bool RollbackNetwork(const Backup& b, std::wstring* err) {
                      FindAdapterByGuid(phys.guid, &phys);
     bool tunFound = !b.adapter_alias.empty() &&
                     FindAdapterByAlias(b.adapter_alias, &tun);
+    // Имя подключения может смениться между записью снимка и откатом (мы сами
+    // его маскируем, а Windows применяет переименование не мгновенно). Тогда
+    // поиск по имени промахнётся и маршруты TUN остались бы висеть без
+    // транспорта, поэтому запасной путь — по GUID адаптера из снимка.
+    if (!tunFound && !b.adapter_guid.empty() && GuidFromString(b.adapter_guid, &tun.guid) &&
+        FindAdapterByGuid(tun.guid, &tun)) {
+        tunFound = true;
+        LogWarn(L"rollback: адаптер найден по GUID (имя \"%ls\" не совпало)",
+                b.adapter_alias.c_str());
+    }
     // 1. Свои маршруты — точно по списку, до удаления адаптера.
     for (const auto& plan : b.routes) {
         SOCKADDR_INET dest;
@@ -3309,7 +3597,9 @@ bool RollbackNetwork(const Backup& b, std::wstring* err) {
     //    DIF_REMOVE по нашему GUID (и по имени, если GUID не совпал).
     GUID guid{};
     if (GuidFromString(b.adapter_guid, &guid)) RemoveWintunDevice(guid);
-    if (tunFound) RemoveWintunDevice(tun.guid);
+    // TAP-устройство постоянное: его нельзя удалять, иначе режим перестанет
+    // включаться, пока драйвер не установят заново. Удаляем только Wintun.
+    if (tunFound && tun.wintun) RemoveWintunDevice(tun.guid);
     // 4b. Убрать за собой «витрину» DHCP и MAC: ключ интерфейса остаётся в
     //     системе после удаления устройства, и мусор в нём видели бы другие
     //     адаптеры с тем же GUID при следующем включении.
@@ -3420,8 +3710,16 @@ struct Session {
     DWORD tun_thread_id = 0;
     HANDLE tun_read_event = nullptr;
     WintunApi* api = nullptr;
-    WINTUN_ADAPTER_HANDLE tun_adapter = nullptr;
-    WINTUN_SESSION_HANDLE tun_session = nullptr;
+    // Устройство канального уровня (TAP-Windows6) и состояние L2.
+    tap::Device tap;
+    bool tap_open = false;
+    BYTE tap_mac[6] = {0};    // MAC нашего устройства (источник наших кадров)
+    BYTE gw_mac[6] = {0};     // MAC виртуального шлюза 10.77.0.1
+    BYTE host_mac[6] = {0};   // MAC стороны Windows (адресат наших кадров)
+    bool host_mac_known = false;
+    uint32_t tun_ip_be = 0;   // адрес адаптера: на ARP про него не отвечаем
+    // Буфер отложенного чтения из устройства: между вызовами он должен жить.
+    BYTE frame_buf[tap::kMaxFrameLen] = {0};
     NET_LUID tun_luid{};
     AdapterInfo tun_info;
     bool dhcp_flip_pending = false;
@@ -3617,40 +3915,34 @@ bool StartTunSession(WintunApi* api, const std::vector<uint32_t>& serverIpsBe,
     ses->phys_luid = phys.luid;
     ses->phys_next_hop_be = phys.next_hop_be;
     LogInfo(L"tun: снимок сети сохранён (%ls)", BackupPath().c_str());
-    // 6. Адаптер.
-    WINTUN_ADAPTER_HANDLE adapter = nullptr;
+    // 6. Устройство TAP (уже установлено, не создаём).
     NET_LUID luid{};
     std::wstring usedAlias;
-    if (!CreateTunAdapter(api, &usedAlias, &adapter, &luid, err)) {
+    AdapterInfo tunInfo;
+    if (!OpenTapAdapter(&ses->tap, &usedAlias, &luid, &tunInfo, ses->tap_mac,
+                        err)) {
         RollbackNetwork(ses->backup, nullptr);
         return false;
     }
-    ses->tun_adapter = adapter;
+    ses->tap_open = true;
     ses->tun_luid = luid;
     ses->adapter_alias = usedAlias;
-    if (usedAlias != b.adapter_alias) {
+    // В снимке должен лежать GUID настоящего адаптера: по нему откат чистит
+    // DHCP-витрину и MAC в ключе интерфейса. Раньше здесь был GUID Wintun.
+    if (tunInfo.has_guid) ses->backup.adapter_guid = GuidToString(tunInfo.guid);
+    if (usedAlias != b.adapter_alias || tunInfo.has_guid) {
         ses->backup.adapter_alias = usedAlias;
         WriteBackupFile(ses->backup, nullptr);  // лучшее усилие, до сети
     }
-    AdapterInfo tunInfo;
-    bool haveTun = false;
-    for (int i = 0; i < 50; i++) {
-        if (FindAdapterByLuid(luid, &tunInfo)) {
-            haveTun = true;
-            break;
-        }
-        Sleep(100);
+    // MAC виртуального шлюза — тот, который уже прописан статическим соседом
+    // (kTunGatewayMac). Им же подписываем ответы ARP: иначе arp -a, «Сведения»
+    // и наши кадры расходились бы между собой.
+    if (!ParseMacLenient(kTunGatewayMac, ses->gw_mac)) {
+        LogWarn(L"adapter: не разобран MAC шлюза \"%ls\"", kTunGatewayMac);
     }
-    if (!haveTun) {
-        if (err) *err = L"TUN-адаптер создан, но не появился в системе";
-        api->CloseAdapter(adapter);
-        ses->tun_adapter = nullptr;
-        RollbackNetwork(ses->backup, nullptr);
-        return false;
-    }
-    // 6b. Маскировка под физическую карту: описание устройства, MAC и
-    //     DHCP-поля в реестре. Делаем до сессии Wintun и до назначения адреса.
-    ApplyAdapterDisguise(tunInfo);
+    // 6b. Маскировка под физическую карту (описание, MAC, имя подключения и
+    // DHCP-поля) уже сделана в OpenTapAdapter — до включения среды, иначе
+    // `ipconfig` показывает прежнее описание из кеша стека.
     bool addressOk = false;
     std::wstring addressErr;
     for (int attempt = 0; attempt < 10 && !addressOk; attempt++) {
@@ -3659,35 +3951,19 @@ bool StartTunSession(WintunApi* api, const std::vector<uint32_t>& serverIpsBe,
     }
     if (!addressOk) {
         if (err) *err = addressErr;
-        api->CloseAdapter(adapter);
-        ses->tun_adapter = nullptr;
+        ses->tap.SetMedia(false);
+        ses->tap.Close();
+        ses->tap_open = false;
         RollbackNetwork(ses->backup, nullptr);
         return false;
     }
+    if (!ParseIpv4(kTunIp, &ses->tun_ip_be)) ses->tun_ip_be = 0;
     LogInfo(L"tun: адрес %ls/%d, шлюз %ls (%ls), MTU %u", kTunIp,
             kTunPrefixLength, kTunGateway, kTunGatewayMac, kTunMtu);
     LogAdapterState(L"adapter: TUN после назначения адреса", luid);
-    // 7. Сессия Wintun.
-    ses->tun_session = api->StartSession(adapter, 0x400000 /* 4 MiB */);
-    if (!ses->tun_session) {
-        if (err)
-            *err = L"не удалось открыть сессию Wintun: " +
-                   WinErrText(GetLastError());
-        api->CloseAdapter(adapter);
-        ses->tun_adapter = nullptr;
-        RollbackNetwork(ses->backup, nullptr);
-        return false;
-    }
-    ses->tun_read_event = api->GetReadWaitEvent(ses->tun_session);
-    if (!ses->tun_read_event) {
-        if (err) *err = L"не удалось получить событие чтения Wintun";
-        api->EndSession(ses->tun_session);
-        ses->tun_session = nullptr;
-        api->CloseAdapter(adapter);
-        ses->tun_adapter = nullptr;
-        RollbackNetwork(ses->backup, nullptr);
-        return false;
-    }
+    // 7. Устройство уже открыто и его среда включена (OpenTapAdapter): сессии
+    //    отдельного драйвера, как у Wintun, здесь нет — кадры читаются прямо
+    //    из устройства.
     // 7b. Дождаться рабочего состояния адаптера ДО маршрутов. Раньше маршруты
     //     добавлялись сразу; если устройство ещё не поднялось, 0/1+128/1
     //     висели на Down-адаптере и трафик в TUN не шёл (в журнале — «пакетов
@@ -3696,10 +3972,9 @@ bool StartTunSession(WintunApi* api, const std::vector<uint32_t>& serverIpsBe,
         std::wstring upErr;
         if (!WaitAdapterUp(luid, 8000, &upErr)) {
             if (err) *err = upErr;
-            api->EndSession(ses->tun_session);
-            ses->tun_session = nullptr;
-            api->CloseAdapter(adapter);
-            ses->tun_adapter = nullptr;
+            ses->tap.SetMedia(false);
+            ses->tap.Close();
+            ses->tap_open = false;
             RollbackNetwork(ses->backup, nullptr);
             return false;
         }
@@ -3745,10 +4020,9 @@ bool StartTunSession(WintunApi* api, const std::vector<uint32_t>& serverIpsBe,
     LogAdapterState(L"adapter: TUN перед маршрутами", luid);
     // 8. Маршруты + DNS.
     if (!ApplyNetwork(ses->backup, luid, tunInfo, phys.luid, phys, err)) {
-        api->EndSession(ses->tun_session);
-        ses->tun_session = nullptr;
-        api->CloseAdapter(adapter);
-        ses->tun_adapter = nullptr;
+        ses->tap.SetMedia(false);
+        ses->tap.Close();
+        ses->tap_open = false;
         RollbackNetwork(ses->backup, nullptr);
         return false;
     }
@@ -3852,13 +4126,13 @@ bool TeardownTunSession(Session* ses) {
         closesocket(ses->listener);
         ses->listener = INVALID_SOCKET;
     }
-    if (ses->api && ses->tun_session) {
-        ses->api->EndSession(ses->tun_session);
-        ses->tun_session = nullptr;
-    }
-    if (ses->api && ses->tun_adapter) {
-        ses->api->CloseAdapter(ses->tun_adapter);
-        ses->tun_adapter = nullptr;
+    // Устройство TAP: сначала снимаем среду (для системы адаптер «отключён»,
+    // как при выключенном кабеле), затем закрываем. Само устройство остаётся
+    // в системе — оно установлено постоянно, в отличие от Wintun.
+    if (ses->tap_open) {
+        ses->tap.SetMedia(false);
+        ses->tap.Close();
+        ses->tap_open = false;
     }
     if (ses->backup_written) {
         std::wstring rerr;
@@ -3867,7 +4141,6 @@ bool TeardownTunSession(Session* ses) {
         }
         ses->backup_written = false;
     }
-    if (ses->tun_read_event) ses->tun_read_event = nullptr;
     return true;
 }
 
@@ -4041,6 +4314,63 @@ size_t BuildDhcpReply(const BYTE* pkt, size_t len, BYTE* out, size_t cap) {
 //  Потоки сессии: канал пакетов -> TUN и TUN -> канал пакетов
 // ===========================================================================
 
+// Надеть Ethernet-заголовок на IP-пакет и отдать кадр в устройство.
+// Адресат — сторона Windows: её MAC запоминается из пришедших кадров. Пока ни
+// одного кадра не видели (например, самый первый DHCP-ответ идёт на
+// широковещательный запрос), шлём широковещательно: такой кадр примет любой
+// получатель.
+bool SendToAdapter(Session* ses, const uint8_t* ip, size_t len) {
+    if (!ses || !ses->tap_open || !ip || len == 0) return false;
+    BYTE dst[6];
+    if (ses->host_mac_known)
+        std::memcpy(dst, ses->host_mac, 6);
+    else
+        std::memset(dst, 0xFF, 6);
+    std::vector<uint8_t> frame;
+    if (!tap::BuildEther(dst, ses->tap_mac, tap::kEtherTypeIpv4, ip, len,
+                         &frame))
+        return false;
+    return ses->tap.WriteFrame(frame.data(), frame.size());
+}
+
+// Ответ на ARP-запрос.
+//
+// Зачем это обязательно: в L2 система, прежде чем отправить первый IPv4-пакет,
+// спрашивает «кто имеет адрес шлюза», и без ответа не отправит ничего —
+// маршруты будут стоять, а трафика не будет. Wintun этого не требовал: он
+// отдавал уже готовые IP-пакеты, и роль ARP играла статическая запись соседа.
+//
+// Отвечаем MAC виртуального шлюза (kTunGatewayMac) за тот адрес, о котором
+// спросили: у нас точка-точка, и объявлять себя за любой адрес безопасно —
+// кадры всё равно приходят только в это устройство. Исключение — собственный
+// адрес адаптера: ответ на него Windows приняла бы за конфликт IP-адресов и
+// выключила бы интерфейс.
+bool HandleArpFrame(Session* ses, const uint8_t* frame, size_t len) {
+    uint16_t ethertype = 0;
+    const uint8_t* payload = nullptr;
+    size_t payloadLen = 0;
+    if (!tap::ParseEther(frame, len, &ethertype, &payload, &payloadLen, nullptr,
+                         nullptr))
+        return false;
+    if (ethertype != tap::kEtherTypeArp) return false;
+    tap::ArpPacket req;
+    if (!tap::ParseArp(payload, payloadLen, &req)) return false;
+    if (req.oper != 1) return false;  // нас интересуют только запросы
+    if (ses->tun_ip_be != 0 && req.tpa == ses->tun_ip_be) return false;
+    std::vector<uint8_t> reply;
+    if (!tap::BuildArpReply(frame, len, ses->gw_mac, req.tpa, &reply))
+        return false;
+    if (!ses->tap.WriteFrame(reply.data(), reply.size())) {
+        ses->errors.fetch_add(1, std::memory_order_relaxed);
+        LogWarn(L"arp: ответ не отправлен");
+        return false;
+    }
+    const uint32_t claimed = req.tpa;
+    LogInfo(L"arp: ответ для %ls -> %ls", FormatIpv4(claimed).c_str(),
+            FormatMac(ses->gw_mac).c_str());
+    return true;
+}
+
 // Приём кадров из TCP-канала пакетов. Как и раньше для pipe, это отдельный
 // поток: служба не ждёт пакеты и не мешает идти командам по pipe.
 DWORD WINAPI SessionReaderThread(LPVOID param) {
@@ -4064,15 +4394,13 @@ DWORD WINAPI SessionReaderThread(LPVOID param) {
                         (unsigned long)payload.size());
                 continue;
             }
-            BYTE* buf = ses->api->AllocateSendPacket(
-                ses->tun_session, (DWORD)payload.size());
-            if (!buf) {
+            // Клиент присылает IPv4-пакет; в устройство он уходит кадром.
+            if (!SendToAdapter(ses, payload.data(), payload.size())) {
                 ses->errors.fetch_add(1, std::memory_order_relaxed);
-                LogWarn(L"tun: SendPacket buffer full, пакет отброшен");
+                LogWarn(L"tun: кадр в TAP не отправлен (%lu байт)",
+                        (unsigned long)payload.size());
                 continue;
             }
-            std::memcpy(buf, payload.data(), payload.size());
-            ses->api->SendPacket(ses->tun_session, buf);
             ses->tx_packets.fetch_add(1, std::memory_order_relaxed);
         } else if (type == kFramePing) {
             SendFrameSocket(ses->sock, &ses->write_cs, kFramePong,
@@ -4133,13 +4461,35 @@ DWORD WINAPI DhcpFlipThread(LPVOID param) {
 
 DWORD WINAPI SessionTunThread(LPVOID param) {
     Session* ses = static_cast<Session*>(param);
-    LogInfo(L"tun: поток чтения Wintun запущен");
-    HANDLE waits[2] = {ses->session_stop, ses->tun_read_event};
+    LogInfo(L"tun: поток чтения TAP запущен");
     try {
     for (;;) {
-        DWORD size = 0;
-        BYTE* pkt = ses->api->ReceivePacket(ses->tun_session, &size);
-        if (pkt) {
+        // Один Ethernet-кадр. Таймаут нужен, чтобы поток просыпался и видел
+        // остановку, даже когда кадров нет.
+        const int got = ses->tap.ReadFrame(ses->frame_buf,
+                                           (DWORD)sizeof(ses->frame_buf),
+                                           ses->session_stop, 1000);
+        if (got < 0) break;      // остановка или устройство закрыто
+        if (got == 0) continue;  // кадров нет — проверяем остановку
+        const size_t frameLen = (size_t)got;
+        uint16_t ethertype = 0;
+        const uint8_t* ip = nullptr;
+        size_t ipLen = 0;
+        const uint8_t* srcMac = nullptr;
+        if (!tap::ParseEther(ses->frame_buf, frameLen, &ethertype, &ip, &ipLen,
+                             nullptr, &srcMac))
+            continue;
+        // MAC стороны Windows — адресат наших кадров (см. SendToAdapter).
+        std::memcpy(ses->host_mac, srcMac, 6);
+        ses->host_mac_known = true;
+        if (ethertype == tap::kEtherTypeArp) {
+            HandleArpFrame(ses, ses->frame_buf, frameLen);
+            continue;
+        }
+        if (ethertype != tap::kEtherTypeIpv4) continue;  // IPv6 не поддерживаем
+        const DWORD size = (DWORD)ipLen;
+        const uint8_t* pkt = ip;
+        {
             const uint64_t n =
                 ses->rx_packets.fetch_add(1, std::memory_order_relaxed) + 1;
             if (n == 1) {
@@ -4157,23 +4507,19 @@ DWORD WINAPI SessionTunThread(LPVOID param) {
                 const size_t replyLen = BuildDhcpReply(pkt, size, dhcpReply,
                                                       sizeof(dhcpReply));
                 if (replyLen) {
-                    BYTE* out = ses->api->AllocateSendPacket(ses->tun_session,
-                                                             (DWORD)replyLen);
-                    if (out) {
-                        std::memcpy(out, dhcpReply, replyLen);
-                        ses->api->SendPacket(ses->tun_session, out);
-                        LogInfo(L"dhcp: ответ клиенту (%lu байт)", (unsigned long)replyLen);
+                    if (SendToAdapter(ses, dhcpReply, replyLen)) {
+                        LogInfo(L"dhcp: ответ клиенту (%lu байт)",
+                                (unsigned long)replyLen);
                     } else {
-                        LogWarn(L"dhcp: нет буфера для ответа");
+                        LogWarn(L"dhcp: ответ не отправлен");
                     }
-                    ses->api->ReleaseReceivePacket(ses->tun_session, pkt);
                     continue;
                 }
                 const ULONGLONG sendStart = GetTickCount64();
                 // Одна отправка с дедлайном вместо цикла повторов: прежний
                 // цикл (200 x 10 мс) при обрыве канала держал поток до двух
                 // секунд, и всё это время write_cs не отпускался, а пакеты из
-                // Wintun не забирались.
+                // адаптера не забирались.
                 const bool sent = SendFrameSocket(
                     ses->sock, &ses->write_cs, kFramePacket, pkt, size,
                     kPacketSendBudgetMs, ses->session_stop);
@@ -4193,34 +4539,18 @@ DWORD WINAPI SessionTunThread(LPVOID param) {
                                 SocketErrText(WSAGetLastError()).c_str());
                         ses->errors.fetch_add(1, std::memory_order_relaxed);
                     }
-                    ses->api->ReleaseReceivePacket(ses->tun_session, pkt);
                     break;
                 }
             } else {
                 ses->errors.fetch_add(1, std::memory_order_relaxed);
             }
-            ses->api->ReleaseReceivePacket(ses->tun_session, pkt);
-            continue;
         }
-        DWORD e = GetLastError();
-        if (e == ERROR_NO_MORE_ITEMS) {
-            DWORD w = WaitForMultipleObjects(2, waits, FALSE, 1000);
-            if (w == WAIT_OBJECT_0) break;
-            continue;
-        }
-        if (e == ERROR_HANDLE_EOF) {
-            LogInfo(L"tun: адаптер завершает работу");
-            break;
-        }
-        ses->errors.fetch_add(1, std::memory_order_relaxed);
-        LogWarn(L"tun: WintunReceivePacket: %ls", WinErrText(e).c_str());
-        break;
     }
     } catch (...) {
-        LogErr(L"tun: необработанное исключение в потоке чтения Wintun");
+        LogErr(L"tun: необработанное исключение в потоке чтения TAP");
     }
     SetEvent(ses->session_stop);
-    LogInfo(L"tun: поток чтения Wintun завершён");
+    LogInfo(L"tun: поток чтения TAP завершён");
     return 0;
 }
 

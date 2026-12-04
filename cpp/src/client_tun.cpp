@@ -1276,6 +1276,34 @@ int tunDnsChainUid() {
     return 0;
 }
 
+// Остановка рабочего потока без права удалить его живым.
+//
+// `delete` у работающего QThread — это не утечка и не «подождать ещё»: Qt на
+// такой delete отвечает qFatal("QThread: Destroyed while thread is still
+// running"), а qFatal на Windows = fail-fast 0xc0000602, то есть гибель всего
+// процесса (и обрыв TUN, см. docs/журнал/crash-loop.md). Поэтому: ждём
+// заведомо дольше самой длинной блокировки потока, а если он всё равно жив —
+// отсоединяем и оставляем умирать самому. Возвращает true, если поток
+// удалён, и false, если оставлен живым.
+template <typename T>
+bool waitThenDeleteThread(T*& th, int timeoutMs, const char* what) {
+    if (!th) return true;
+    if (th->wait(timeoutMs)) {
+        delete th;
+        th = nullptr;
+        return true;
+    }
+    T* orphan = th;
+    th = nullptr;
+    orphan->setParent(nullptr);  // владелец больше никто: удалится сам
+    QObject::connect(orphan, &QThread::finished, orphan, &QObject::deleteLater);
+    logm(QString("Туннель: поток «%1» не завершился за %2 мс — оставлен "
+                 "доживать сам (удалять работающий QThread нельзя).")
+             .arg(QString::fromLatin1(what))
+             .arg(timeoutMs));
+    return false;
+}
+
 // Журнал от потоков прямых соединений: одинаковые строки не должны
 // заполонить журнал при частых отказах.
 void logThrottled(const QString& text) {
@@ -1336,12 +1364,25 @@ private:
         QTcpSocket sock;
         sock.setProxy(QNetworkProxy::NoProxy);
         sock.connectToHost(QHostAddress(tunIpText(ip_)), port_);
-        if (!sock.waitForConnected(kConnectMs)) {
-            logThrottled(QString("Туннель: %1:%2 не открывается напрямую (%3) — "
-                                 "соединение сброшено.")
-                             .arg(tunIpText(ip_))
-                             .arg(port_)
-                             .arg(sock.errorString()));
+        // Ожидание соединения разбито на шаги по kConnectStepMs с проверкой
+        // stop_: иначе остановка режима ждала бы сокет целиком (до kConnectMs),
+        // а поток, который не успел выйти, нельзя ни удалить, ни завершить.
+        const auto connectDeadline = tunNow() + std::chrono::milliseconds(kConnectMs);
+        while (!stop_.load()) {
+            if (sock.waitForConnected(kConnectStepMs)) break;
+            if (sock.state() != QAbstractSocket::ConnectingState &&
+                sock.state() != QAbstractSocket::HostLookupState)
+                break;  // отказ или уже подключён — ждать нечего
+            if (tunNow() >= connectDeadline) break;
+        }
+        if (stop_.load() || sock.state() != QAbstractSocket::ConnectedState) {
+            if (!stop_.load())
+                logThrottled(QString("Туннель: %1:%2 не открывается напрямую (%3) — "
+                                     "соединение сброшено.")
+                                 .arg(tunIpText(ip_))
+                                 .arg(port_)
+                                 .arg(sock.errorString()));
+            sock.abort();
             done_.store(true);
             return;
         }
@@ -1381,15 +1422,15 @@ private:
 
     void stopThread() {
         stop_.store(true);
-        if (th_) {
-            th_->wait(1500);
-            delete th_;
-            th_ = nullptr;
-        }
+        // kConnectMs — самая длинная блокировка потока (шаг = kConnectStepMs,
+        // поэтому реально выходит за ~0.3 с), kStopWaitMs взят с запасом.
+        waitThenDeleteThread(th_, kStopWaitMs, "прямой TCP");
     }
 
     static constexpr size_t kMaxBuf = 1u << 20;  // 1 МиБ в каждую сторону
     static constexpr int kConnectMs = 8000;
+    static constexpr int kConnectStepMs = 250;  // шаг ожидания с проверкой stop_
+    static constexpr int kStopWaitMs = 9000;    // > kConnectMs
 
     uint32_t ip_ = 0;
     uint16_t port_ = 0;
@@ -1477,12 +1518,12 @@ private:
 
     void stopThread() {
         stop_.store(true);
-        if (th_) {
-            th_->wait(1000);
-            delete th_;
-            th_ = nullptr;
-        }
+        // Тело цикла просыпается каждые 5 мс и проверяет stop_, поэтому такой
+        // запас времени заведомо достаточен; живой поток всё равно не удаляем.
+        waitThenDeleteThread(th_, kStopWaitMs, "прямой UDP");
     }
+
+    static constexpr int kStopWaitMs = 3000;
 
     uint32_t ip_ = 0;
     uint16_t port_ = 0;
